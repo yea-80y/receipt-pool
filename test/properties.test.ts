@@ -8,6 +8,7 @@ import {
   ENTRY_SIZE,
   buildDoorView,
   buildSlotTree,
+  concat,
   deriveEvent,
   filler,
   leaf,
@@ -18,6 +19,13 @@ import {
   slotHash,
   slotPath,
   stampEntry,
+  bmtRoot,
+  keccak256,
+  segmentProof,
+  spanLE,
+  verifySegmentProof,
+  verifySlotOpening,
+  verifyStampItem,
   type Bytes,
 } from "../src/index.ts";
 import { CTX, K, Scenario, testBytes32 } from "../scripts/lib/fixtures.ts";
@@ -44,6 +52,29 @@ test("every slot path verifies, for N = 1..40; i >= N and wrong lengths are refu
     }
     assert.equal(rootFromPath(N, N, leaves[0]!, slotPath(tree, 0)), null);
   }
+});
+
+test("a slot opening verifies against its own root only, compared in full", () => {
+  const ek = testBytes32("prop/opening");
+  const d = deriveEvent(ek, testBytes32("prop/opening/kE"), [1, 2, 3, 4, 5].map((c) => makeAttrs(c)));
+  for (const o of d.openings) {
+    const path = slotPath(d.tree, o.index);
+    assert.ok(verifySlotOpening(ek, 5, d.tree.root, o, path));
+    assert.ok(!verifySlotOpening(ek, 5, concat(d.tree.root, new Uint8Array(1)), o, path), "a longer root");
+    assert.ok(!verifySlotOpening(ek, 5, d.tree.root.slice(0, 31), o, path), "a shorter root");
+    assert.ok(!verifySlotOpening(ek, 5, d.tree.root, { ...o, attrs: makeAttrs(9) }, path), "other attrs");
+  }
+});
+
+test("a stamp list is one chunk: an intermediate chunk's child references are not items", () => {
+  // An intermediate chunk of a larger file: span = the file's size (past 4,096), payload = child addresses.
+  const children = [testBytes32("prop/child/0"), testBytes32("prop/child/1")];
+  const payload = concat(...children);
+  const span = 8000;
+  const address = keccak256(concat(spanLE(span), bmtRoot(payload)));
+  const path = segmentProof(payload, 1);
+  assert.ok(verifySegmentProof(address, span, 1, children[1]!, path), "the raw BMT check accepts it");
+  assert.ok(!verifyStampItem(address, span, 1, children[1]!, path));
 });
 
 test("any one-bit change to an entry's iv or body makes it unreadable", () => {

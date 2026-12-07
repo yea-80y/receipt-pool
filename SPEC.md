@@ -100,7 +100,8 @@ Refuse(bytes32 eventKey,uint32 slot,uint32 epoch)               signed by the ac
         or the till that signed the promise. A door may take it from any channel; it can only refuse.
 ```
 
-**Ticket QR payload** (QR byte mode; 94 bytes, or 202 with a promise; every ticket should carry its promise):
+**Ticket QR payload** (the payload bytes; the QR mode that carries them is fixed once scans from screens and paper
+are tested; 94 bytes, or 202 with a promise; every ticket should carry its promise):
 ```
 0        version = 1
 1        parts: bit 0 = promise present; other bits 0
@@ -117,8 +118,10 @@ Refuse(bytes32 eventKey,uint32 slot,uint32 epoch)               signed by the ac
 
 **Batch.** 25 entries = 4,000 bytes. `root = keccak256(span || bmtRoot)`, span = 4000 as 8-byte little-endian,
 bmtRoot over the payload zero-padded to 4,096 bytes, 32-byte segments, pairwise keccak256: Swarm's content-addressed
-chunk address. One entry is proved inside a batch by a BMT path of depth 7; verifiers refuse any other depth. Swarm
-copies go through `POST /chunks` (span + payload), never `/bytes`.
+chunk address. One 32-byte segment is proved inside a batch by a BMT path of depth 7; verifiers refuse any other
+depth. A stamp is proved by its tag segment (segment 5 x offset). A ticket entry is proved by its five segments: the
+tag segment alone proves only that the tag is there. Swarm copies go through `POST /chunks` (span + payload), never
+`/bytes`.
 
 **Terms** = the canonical ABI encoding of (P):
 ```
@@ -256,9 +259,13 @@ Bounds.     "<=" everywhere; no zero means "none". maxMoves counts per epoch; re
 On a rollup, "a finalised block" means one whose data is in a finalised block of the chain it settles to.
 
 Readings the test vectors fix where the text above needs one:
-- Two slots with the same slotHash are read through the lower index: its class and its place in a till's range
-  decide.
-- A return's state is owner RETURN with the return entry's flags; a void's state is owner 0, flags 0.
+- Two slots with the same slotHash are read through the lowest index among all of the event's slots with that
+  slotHash: its class and its place in a till's range decide. A reader holding only some openings cannot see a lower
+  index it does not hold: it checks the leaf list for its slotHash, and where none is published the lead door
+  device's reading counts. Software that creates an event refuses a tree with a repeated slotHash.
+- After a claim, move or reissue the state's owner and flags are the entry's (a return: owner RETURN and the return
+  entry's flags); after a void both are 0.
+- A payload that is not 4,000 bytes counts as missing.
 - `transferCutoff` binds returns too; only `maxMoves` exempts them.
 - The extension rule counts every version: one shadowed by another with the same `fromBatch`, and one at
   `fromBatch` = count with no batch after it yet.
@@ -278,7 +285,18 @@ and hashes of the terms versions and of the key history.
 - A terms version or account key that the pass does not pin is not used until the organiser accepts it on the lead
   device, which then pins it. Until then the device says that the event changed after the pass was made, and
   answers "cannot confirm" for any ticket whose state or promise depends on a batch at or after that version's or
-  key's fromBatch. Two RPC operators agreeing is never enough to add or remove a signer.
+  key's fromBatch (f). Two RPC operators agreeing is never enough to add or remove a signer.
+  - A ticket's state depends on a batch at or after f when any such batch holds an entry at a tag the slot awaited,
+    as the device reads the stream under the versions and keys it has accepted, whether or not the entry was
+    applied. A counting refusal still refuses.
+  - A promise that is live and fills the slot is refused on its signer or its slot's class only if it fails both
+    under the accepted versions and keys and under the latest the chain shows; otherwise it is "cannot confirm".
+  - A version the device has not accepted that makes the event or the slot's class unsupported makes the ticket
+    "cannot confirm" now, so accepting it can only grey a verdict, never the reverse.
+  - If the pass pins a version or key the chain does not show, the sync is older than the pass: f is the first
+    batch, and a promise that is live and fills the slot is never refused on its signer. A slot no entry touched
+    reads the same under any versions and keys, so a ticket without a promise on it keeps its verdict.
+  - Unpinned data never admits.
 - It reads the stream's `head()` and the registry at one finalised block from two RPC operators, which must agree.
   Bytes may come from anywhere (either RPC, a mirror by root): they are checked against the roots.
 - If the finalised block's time is more than 30 minutes from the device clock, every verdict carries the note
@@ -288,15 +306,16 @@ and hashes of the terms versions and of the key history.
   n + 1), and nothing else. A counting refusal always refuses.
 
 **Scanner checks, in order; every failure names its reason.**
-1. Length 94 or 202, version 1, no unknown parts bits.
-2. Event matches the pass; slot < N; event not cancelled; the slot's class supported (unsupported is grey
-   "cannot confirm", never "no ticket").
+1. Length 94 or 202, version 1, no unknown parts bits, and the promise bit set exactly when the length is 202.
+2. Event matches the pass; slot < N; event not cancelled; the slot's class supported, under the accepted versions
+   and under every version the chain shows (unsupported is grey "cannot confirm", never "no ticket").
 3. The DoorPass signature recovers `owner`; it and the Promise signature follow the signature rules of entries (§4).
 4. State `owned` with owner_s = owner: refuse if a counting refusal exists for (slot, the state's n); otherwise
    admit ("on chain").
-5. Otherwise, with a promise: no counting refusal for (slot, the promise's epoch); its signer is the account's
-   current key, or (epoch 0 only) a till in the terms in force with device time <= notAfter and the slot in its
-   range, or (epoch >= 1 only) a delegate with REISSUE and device time <= notAfter; device time <= expiresAt; and
+5. Otherwise, with a promise: no counting refusal for (slot, the promise's epoch); the slot's class is in the terms
+   in force; its signer is the account's current key, or (epoch 0 only) a till in the terms in force with device
+   time <= notAfter and the slot in its range, or (epoch >= 1 only) a delegate with REISSUE and device time <=
+   notAfter; device time <= expiresAt; and
    (unclaimed, n = 0, epoch = 0) or (returned or void, epoch = n + 1): admit ("by promise"). Otherwise refuse
    ("refused by the organiser" / "another owner" / "no ticket").
 6. One admission per slot.
@@ -304,6 +323,8 @@ and hashes of the terms versions and of the key history.
 
 **A refusal for (slot, e) counts** if signed by the account's current key, by a delegate with VOID in the terms in
 force with device time <= notAfter, or by the key that signed this QR's promise when e is that promise's epoch.
+A refusal by a till therefore counts only through the promise in the QR shown: to stop a ticket that is already
+owned on chain, the refusal must come from the account's key or a delegate with VOID.
 
 The scanner should be installable, work with no network, and have its build pinned by hash.
 
@@ -425,7 +446,7 @@ power is explicit.
 | Copied tag with a different body | Fails iv or signature; ignored |
 | Poster leaves entries out | Whoever holds the entry posts it 24 hours after signing (the timing shows) |
 | The till's operator gone for good | Sold tickets still enter: QR with promise + a lead device with k_E + a scanner installed in advance + any two RPCs. No new sales through that till |
-| An RPC gives false answers | Signers come only from what the pass pins or the organiser accepted on the lead device. Two operators together can hide recent batches or show a false change; either can only make the door answer "cannot confirm" |
+| An RPC gives false answers | Signers come only from what the pass pins or the organiser accepted on the lead device. Two operators together can hide recent batches, or show a false change or a false cancel; the first two can only make the door answer "cannot confirm", the last "event cancelled" |
 | A refund while nothing can be posted | A signed refusal reaches the door by any channel |
 | Junk batches | Bounded by the sender's gas. Readers read their own posters first. Exit: new events name a new stream |
 | Nodes stop serving old blocks | The Swarm mirror, checked against stored roots |
@@ -445,9 +466,13 @@ power is explicit.
 
 An implementation conforms when it reproduces every vector in `vectors/` (see `vectors/README.md`). For the reader,
 every slot state in `reader.json` must match; `group`, `lastTouch`, `applied` and the order in which views take
-precedence are this library's output conventions, not rules of the format. This repository also carries:
-- a second reader written in another language (`py/`) from the format text alone, passing every vector;
+precedence are this library's output conventions, not rules of the format. `door.json` is this library's reference
+behaviour for one lead device, with one implementation; the door is not frozen with the formats. This repository
+also carries:
+- a second reader written in another language (`py/`) by an author who had the format text and the vectors but
+  not this library's code, passing every reader vector;
 - a differential test that reads random streams with both readers and requires the same states
   (`npm run differential`);
 - statistical tests of real, stamp and filler entries against uniform random bytes;
-- a check of the batch chunks' Swarm addresses against a local test Bee (`npm run bee-check`).
+- a check of the batch chunks' Swarm addresses against a local test Bee (`npm run bee-check`); not yet run
+  against a live Bee (the addresses agree with Swarm's own JavaScript library in `npm test`).

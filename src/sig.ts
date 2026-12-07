@@ -26,7 +26,7 @@ export function signDigest(privateKey: Bytes, digest: Bytes): Bytes {
   // noble's 'recovered' layout is [recovery, r, s].
   const sig = secp256k1.sign(digest, privateKey, { prehash: false, format: "recovered", lowS: true });
   const recovery = sig[0]!;
-  if (recovery > 1) throw new Error("recovery id above 1 (r >= n): sign again with another key");
+  if (recovery > 1) throw new Error("recovery id above 1 (r >= n): this key cannot sign this digest in compact form");
   const r = sig.slice(1, 33);
   const s = bytesToBigInt(sig.slice(33, 65));
   const vs = recovery === 1 ? s | PARITY_BIT : s;

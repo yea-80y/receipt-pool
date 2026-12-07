@@ -3,7 +3,7 @@
 // expectation, so the vectors are checked against the rule as written, not just against this code.
 
 import { SCOPE, encodeTerms, holderTag, orgTag, KIND, concat, type SlotStatus, type TermsV1 } from "../../src/index.ts";
-import { CTX, DAY, K, Scenario, T0, WINDOW } from "./fixtures.ts";
+import { CTX, DAY, K, Scenario, T0, WINDOW, testBytes32 } from "./fixtures.ts";
 import {
   EXCHANGE,
   GIFT,
@@ -706,6 +706,202 @@ export const readerCases: ReaderCase[] = [
       sc.post([claim(sc, 0, A, ISS), claim(sc, 1, A, ISS)]);
       sc.post([move(sc, 1, { n: 0, v: 0 }, B, A)]);
       return { sc, slots: [1], expect: { 1: { status: "owned", owner: B, v: 1 } } };
+    },
+  },
+  {
+    name: "offsets-0-and-24",
+    about: "Every offset is an entry place: the first (0, also the stamp place) and the last (24) included.",
+    run() {
+      const sc = standard(four(this.name));
+      sc.post({ 0: claim(sc, 0, A, ISS), 24: claim(sc, 1, B, ISS) });
+      return { sc, expect: { 0: { status: "owned", owner: A }, 1: { status: "owned", owner: B } }, applied: 2 };
+    },
+  },
+  {
+    name: "class-id-four-bytes",
+    about: "The class id is attrs bytes 0-3, big-endian; bytes 4-31 do not matter. A class id sharing only its low byte with a class in the terms is not in them.",
+    run() {
+      const BIG = 0x01020304;
+      const sc = new Scenario({
+        name: this.name,
+        slotClasses: [BIG, 0x04, BIG, LOCKED],
+        attrsRest: { 0: testBytes32("opaque-attrs/0").slice(0, 28), 1: testBytes32("opaque-attrs/1").slice(0, 28) },
+      });
+      standard(sc, { classes: [cls(LOCKED, MOVE_MODE.LOCKED, 0), cls(BIG, MOVE_MODE.GIFT, 3)] });
+      sc.post([claim(sc, 0, A, ISS), claim(sc, 1, B, ISS)]);
+      sc.post([move(sc, 0, { n: 0, v: 0 }, C, A)]);
+      return { sc, expect: { 0: { status: "owned", owner: C, v: 1 } }, applied: 2 };
+    },
+  },
+  {
+    name: "move-fields",
+    about: "A move needs new owner not 0, ref not 0 and no flag bit but bit 0; a broken move leaves the tag awaited. A move's locked bit then locks the ticket.",
+    run() {
+      const sc = standard(four(this.name));
+      sc.post([claim(sc, 0, A, ISS)]);
+      const at = { n: 0, v: 0 };
+      sc.post([
+        move(sc, 0, at, "ZERO", A),
+        move(sc, 0, at, B, A, { ref: new Uint8Array(32) }),
+        move(sc, 0, at, B, A, { flags: 2 }),
+        move(sc, 0, at, B, A, { flags: 1 }),
+        move(sc, 0, { n: 0, v: 1 }, C, B),
+      ]);
+      return { sc, expect: { 0: { status: "owned", owner: B, v: 1, flags: 1 } }, applied: 2 };
+    },
+  },
+  {
+    name: "delegate-reissue-scope",
+    about: "A delegate reissues only with the REISSUE scope bit: a VOID-only delegate's reissue of a void slot is ignored; a REISSUE-only delegate's applies.",
+    run() {
+      const sc = standard(four(this.name), {
+        delegates: [delegate(DEL, SCOPE.VOID, T0 + 30n * DAY), delegate(K.delegate2, SCOPE.REISSUE, T0 + 30n * DAY)],
+      });
+      sc.post([claim(sc, 0, A, ISS)]);
+      sc.post([voidE(sc, 0, 0, DEL)]);
+      sc.post([reissue(sc, 0, 1, B, DEL), reissue(sc, 0, 1, C, K.delegate2)]);
+      return { sc, expect: { 0: { status: "owned", owner: C, n: 2 } }, applied: 3 };
+    },
+  },
+  {
+    name: "missing-class-blocks-void-reissue",
+    about: "While a slot's class is missing from T(b), its voids and reissues are ignored too; the same bytes count once the class is back.",
+    run() {
+      const sc = standard(four(this.name));
+      sc.post([claim(sc, 0, A, ISS), claim(sc, 1, A, ISS)]);
+      sc.terms(baseTerms(4, { classes: [cls(EXCHANGE, MOVE_MODE.EXCHANGE_ONLY, 0), cls(LOCKED, MOVE_MODE.LOCKED, 0)] }));
+      const v0 = voidE(sc, 0, 0, ISS);
+      const r1 = reissue(sc, 1, 0, B, ISS);
+      sc.post([v0, r1]);
+      sc.terms(baseTerms(4));
+      sc.post([v0, r1]);
+      return { sc, expect: { 0: { status: "void", n: 1 }, 1: { status: "owned", owner: B, n: 1 } }, applied: 4 };
+    },
+  },
+  {
+    name: "invalid-terms-blocks-void-reissue",
+    about: "While a schema-1 version that is not VALID is in force, voids and reissues are ignored too; the same bytes count under the next valid version.",
+    run() {
+      const sc = standard(four(this.name));
+      sc.post([claim(sc, 0, A, ISS), claim(sc, 1, A, ISS)]);
+      sc.terms(concat(encodeTerms(baseTerms(4)), new Uint8Array(32)));
+      const v0 = voidE(sc, 0, 0, ISS);
+      const r1 = reissue(sc, 1, 0, B, ISS);
+      sc.post([v0, r1]);
+      sc.terms(baseTerms(4));
+      sc.post([v0, r1]);
+      return { sc, expect: { 0: { status: "void", n: 1 }, 1: { status: "owned", owner: B, n: 1 } }, applied: 4 };
+    },
+  },
+  {
+    name: "pay-mode-1-shadowed",
+    about: "A VALID version giving a class payMode 1, shadowed by another at the same fromBatch, still makes that class unsupported from there.",
+    run() {
+      const sc = new Scenario({ name: this.name, slotClasses: [GIFT, GIFT, EXCHANGE, LOCKED] });
+      sc.setKey(ISS);
+      sc.terms(baseTerms(4, {
+        classes: [cls(GIFT, MOVE_MODE.GIFT, 3, 1), cls(EXCHANGE, MOVE_MODE.EXCHANGE_ONLY, 0), cls(LOCKED, MOVE_MODE.LOCKED, 0)],
+      }));
+      sc.terms(baseTerms(4));
+      sc.post([claim(sc, 0, A, ISS), claim(sc, 2, B, ISS)]);
+      return { sc, expect: { 0: { unsupported: 0 }, 1: { unsupported: 0 }, 2: { status: "owned", owner: B } }, applied: 1 };
+    },
+  },
+  {
+    name: "pay-mode-1-at-count",
+    about: "A VALID payMode-1 version with no batch after it yet: that class already reads unsupported from count.",
+    run() {
+      const sc = standard(four(this.name));
+      sc.post([claim(sc, 0, A, ISS), claim(sc, 2, B, ISS)]);
+      sc.terms(baseTerms(4, {
+        classes: [cls(GIFT, MOVE_MODE.GIFT, 3, 1), cls(EXCHANGE, MOVE_MODE.EXCHANGE_ONLY, 0), cls(LOCKED, MOVE_MODE.LOCKED, 0)],
+      }));
+      return { sc, expect: { 0: { unsupported: 1 }, 1: { unsupported: 1 }, 2: { status: "owned", owner: B } }, applied: 2 };
+    },
+  },
+  {
+    name: "max-moves-per-epoch",
+    about: "maxMoves counts per epoch: after a reissue v starts again at 0 and a new gift counts.",
+    run() {
+      const sc = standard(four(this.name), {
+        classes: [cls(GIFT, MOVE_MODE.GIFT, 1), cls(EXCHANGE, MOVE_MODE.EXCHANGE_ONLY, 0), cls(LOCKED, MOVE_MODE.LOCKED, 0)],
+      });
+      sc.post([claim(sc, 0, A, ISS)]);
+      sc.post([move(sc, 0, { n: 0, v: 0 }, B, A)]);
+      sc.post([move(sc, 0, { n: 0, v: 1 }, C, B), reissue(sc, 0, 0, C, ISS)]);
+      sc.post([move(sc, 0, { n: 1, v: 0 }, A, C)]);
+      return { sc, expect: { 0: { status: "owned", owner: A, n: 1, v: 1 } }, applied: 4 };
+    },
+  },
+  {
+    name: "org-entries-any-status",
+    about: "The organiser tag is awaited in every status: a void slot can be voided again, a returned slot voided, and the account's key reissues a returned slot.",
+    run() {
+      const sc = standard(four(this.name));
+      sc.post([claim(sc, 0, A, ISS), claim(sc, 1, A, ISS), claim(sc, 2, A, ISS)]);
+      sc.post([voidE(sc, 0, 0, ISS), move(sc, 1, { n: 0, v: 0 }, "RETURN", A), move(sc, 2, { n: 0, v: 0 }, "RETURN", A)]);
+      sc.post([voidE(sc, 0, 1, ISS), voidE(sc, 2, 0, ISS), reissue(sc, 1, 0, B, ISS)]);
+      return {
+        sc,
+        expect: { 0: { status: "void", n: 2 }, 1: { status: "owned", owner: B, n: 1 }, 2: { status: "void", n: 1 } },
+        applied: 9,
+      };
+    },
+  },
+  {
+    name: "two-bodies-one-tag",
+    about: "Two different valid entries at one awaited tag in one batch: the lower offset applies; the other meets a tag no longer awaited.",
+    run() {
+      const sc = standard(four(this.name));
+      sc.post({ 2: claim(sc, 0, B, ISS), 5: claim(sc, 0, A, ISS) });
+      return { sc, expect: { 0: { status: "owned", owner: B } }, applied: 1 };
+    },
+  },
+  {
+    name: "same-key-two-rows",
+    about: "A key may appear in several till or delegate rows; any row that fits authorises.",
+    run() {
+      const sc = standard(four(this.name), {
+        tills: [till(TILL, T0, 0, 4), till(TILL, T0 + 30n * DAY, 2, 2)],
+        delegates: [delegate(DEL, SCOPE.VOID, T0 + 30n * DAY), delegate(DEL, SCOPE.REISSUE, T0 + 30n * DAY)],
+      });
+      sc.post([claim(sc, 0, A, TILL), claim(sc, 2, A, TILL), claim(sc, 1, B, ISS)]);
+      sc.post([voidE(sc, 1, 0, DEL)]);
+      sc.post([reissue(sc, 1, 1, C, DEL)]);
+      return { sc, expect: { 1: { status: "owned", owner: C, n: 2 }, 2: { status: "owned", owner: A } }, applied: 4 };
+    },
+  },
+  {
+    name: "old-epoch-move",
+    about: "After a reissue, the old owner's move at the old epoch's tag is never awaited again: ignored for good.",
+    run() {
+      const sc = standard(four(this.name));
+      const old = move(sc, 0, { n: 0, v: 0 }, C, A);
+      sc.post([claim(sc, 0, A, ISS)]);
+      sc.post([reissue(sc, 0, 0, B, ISS)]);
+      sc.post([old]);
+      return { sc, expect: { 0: { status: "owned", owner: B, n: 1 } }, applied: 2 };
+    },
+  },
+  {
+    name: "two-gifts",
+    about: "Moves follow one another: each new owner signs the next, at tag(i, n, v + 1).",
+    run() {
+      const sc = standard(four(this.name));
+      sc.post([claim(sc, 0, A, ISS)]);
+      sc.post([move(sc, 0, { n: 0, v: 0 }, B, A)]);
+      sc.post([move(sc, 0, { n: 0, v: 1 }, C, B)]);
+      return { sc, expect: { 0: { status: "owned", owner: C, v: 2 } }, applied: 3 };
+    },
+  },
+  {
+    name: "transfer-cutoff-zero",
+    about: "transferCutoff = 0 is a time like any other, never 'no cut-off': no move counts after it, not even a return; claims still do.",
+    run() {
+      const sc = standard(four(this.name), { transferCutoff: 0n });
+      sc.post([claim(sc, 0, A, ISS), claim(sc, 2, B, ISS)]);
+      sc.post([move(sc, 0, { n: 0, v: 0 }, C, A), move(sc, 2, { n: 0, v: 0 }, "RETURN", B)]);
+      return { sc, expect: { 0: { status: "owned", owner: A }, 2: { status: "owned", owner: B } }, applied: 2 };
     },
   },
 ];

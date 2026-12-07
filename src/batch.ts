@@ -118,8 +118,30 @@ export function verifySegmentProof(
   return equal(keccak256(concat(spanLE(span), h)), address);
 }
 
-/** An entry is proved by its first segment (its tag): segment index = offset * 5. */
+/**
+ * Segment index of an entry's tag: offset * 5. A stamp is proved by this one segment (its body follows from its
+ * tag). A ticket entry is proved by its five segments, offset * 5 to offset * 5 + 4: the tag segment alone proves
+ * only that the tag is there, and a copied tag can carry another body.
+ */
 export function entryTagSegmentIndex(offset: number): number {
   if (!Number.isInteger(offset) || offset < 0 || offset >= BATCH_ENTRIES) throw new Error("entry offset out of range");
   return (offset * ENTRY_SIZE) / SEGMENT_SIZE;
+}
+
+const ENTRY_SEGMENTS = ENTRY_SIZE / SEGMENT_SIZE; // 5
+
+/** The five BMT paths that prove a whole entry inside a batch. */
+export function entryProof(payload: Bytes, offset: number): Bytes[][] {
+  const first = entryTagSegmentIndex(offset);
+  return Array.from({ length: ENTRY_SEGMENTS }, (_, k) => segmentProof(payload, first + k));
+}
+
+/** Checks a whole 160-byte entry at `offset` against a batch root: one depth-7 path per segment. */
+export function verifyEntryProof(root: Bytes, offset: number, entry: Bytes, paths: Bytes[][]): boolean {
+  assertLength(entry, ENTRY_SIZE, "entry");
+  if (paths.length !== ENTRY_SEGMENTS) return false;
+  const first = entryTagSegmentIndex(offset);
+  return paths.every((path, k) =>
+    verifySegmentProof(root, BATCH_SIZE, first + k, entry.slice(k * SEGMENT_SIZE, (k + 1) * SEGMENT_SIZE), path),
+  );
 }

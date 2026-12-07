@@ -2,6 +2,7 @@
 
 import {
   SCOPE,
+  SECP256K1_HALF_N,
   encodeTicketQr,
   signDoorPass,
   signPromise,
@@ -14,7 +15,7 @@ import {
   type VerdictResult,
 } from "../../src/index.ts";
 import { CTX, DAY, K, Scenario, T0, TEST_CHAIN_ID, TEST_POOL, TEST_REGISTRY, WINDOW, ref, testBytes32, type TestKey } from "./fixtures.ts";
-import { EXCHANGE, GIFT, LOCKED, baseTerms, claim, cls, delegate, move, reissue, standard, till, voidE } from "./build.ts";
+import { EXCHANGE, GIFT, LOCKED, baseTerms, claim, cls, delegate, move, reissue, standard, till, voidE, withS } from "./build.ts";
 import { MOVE_MODE } from "../../src/index.ts";
 
 export function pinsOf(sc: Scenario): DoorPins {
@@ -612,6 +613,217 @@ export const doorCases: DoorCase[] = [
       const sc = four(this.name);
       sc.post([]);
       return { sc, qr: ticket(sc, 1, A), expect: { result: "refuse", reason: "no-ticket" } };
+    },
+  },
+  {
+    name: "unpinned-terms-new-till-promise",
+    about: "Under an unpinned change, a promise whose signer holds only under the new version cannot be confirmed; it is not refused.",
+    run() {
+      const sc = four(this.name);
+      sc.versions = [];
+      sc.terms(baseTerms(4, { tills: [till(TILL, T0 + 30n * DAY, 0, 2)] }));
+      sc.post([]);
+      const pins = pinsOf(sc);
+      sc.terms(baseTerms(4));
+      sc.post([]);
+      return {
+        sc,
+        pins,
+        qr: ticket(sc, 3, A, tillPromise),
+        expect: { result: "cannot-confirm", reason: "event-changed", eventChanged: true },
+      };
+    },
+  },
+  {
+    name: "unpinned-stranger-promise",
+    about: "Under an unpinned change, a promise that holds under neither the pinned view nor the chain's latest is refused.",
+    run() {
+      const sc = four(this.name);
+      sc.post([]);
+      const pins = pinsOf(sc);
+      sc.terms(baseTerms(4, { delegates: [] }));
+      sc.post([]);
+      return {
+        sc,
+        pins,
+        qr: ticket(sc, 1, A, { signer: K.stranger, epoch: 0 }),
+        expect: { result: "refuse", reason: "no-ticket", eventChanged: true },
+      };
+    },
+  },
+  {
+    name: "unpinned-schema-2-untouched",
+    about: "An unpinned version of another schema greys every ticket, even one on chain that nothing touched since: accepting it can only grey.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      const pins = pinsOf(sc);
+      sc.terms({ ...baseTerms(4), schema: 2 });
+      sc.post([]);
+      return {
+        sc,
+        pins,
+        qr: ticket(sc, 0, A, tillPromise),
+        expect: { result: "cannot-confirm", reason: "unsupported", eventChanged: true },
+      };
+    },
+  },
+  {
+    name: "unpinned-pay-mode-1-untouched",
+    about: "An unpinned version giving the slot's class payMode 1 greys its tickets, even one on chain that nothing touched since.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      const pins = pinsOf(sc);
+      sc.terms(baseTerms(4, {
+        classes: [cls(GIFT, MOVE_MODE.GIFT, 3, 1), cls(EXCHANGE, MOVE_MODE.EXCHANGE_ONLY, 0), cls(LOCKED, MOVE_MODE.LOCKED, 0)],
+      }));
+      sc.post([]);
+      return {
+        sc,
+        pins,
+        qr: ticket(sc, 0, A, tillPromise),
+        expect: { result: "cannot-confirm", reason: "unsupported", eventChanged: true },
+      };
+    },
+  },
+  {
+    name: "hidden-change-unclaimed",
+    about: "A hidden change, no promise, a slot nothing touched: no version can change an untouched slot, so no ticket (with the note).",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      const pins = pinsOf(sc);
+      pins.versions.push(testBytes32("hidden-version-pin"));
+      return { sc, pins, qr: ticket(sc, 1, A), expect: { result: "refuse", reason: "no-ticket", eventChanged: true } };
+    },
+  },
+  {
+    name: "hidden-change-promise",
+    about: "A hidden change: a live promise that fills the slot cannot be confirmed whatever its signer, since the hidden version may name it.",
+    run() {
+      const sc = four(this.name);
+      sc.post([]);
+      const pins = pinsOf(sc);
+      pins.keys.push({ key: K.issuer2.addr, fromBatch: sc.count });
+      return {
+        sc,
+        pins,
+        qr: ticket(sc, 1, A, { signer: K.till2, epoch: 0 }),
+        expect: { result: "cannot-confirm", reason: "event-changed", eventChanged: true },
+      };
+    },
+  },
+  {
+    name: "bad-promise-sig-on-chain",
+    about: "Check (3) reads the promise even when the slot is owned on chain: a promise signature with s above n/2 refuses the ticket.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      const qr = ticket(sc, 0, A, tillPromise);
+      qr.set(withS(qr.slice(138, 202), SECP256K1_HALF_N + 1n), 138);
+      return { sc, qr, expect: { result: "refuse", reason: "bad-signature" } };
+    },
+  },
+  {
+    name: "till-refusal-on-chain-with-promise",
+    about: "A till's refusal counts through the promise in the QR shown: with it, a ticket owned on chain is refused.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      return {
+        sc,
+        qr: ticket(sc, 0, A, tillPromise),
+        refusals: [refusal(sc, 0, 0, TILL)],
+        expect: { result: "refuse", reason: "refused-by-organiser" },
+      };
+    },
+  },
+  {
+    name: "till-refusal-on-chain-no-promise",
+    about: "Without a promise in the QR the till's refusal does not count: stopping a ticket owned on chain takes the account's key or a VOID delegate.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      return {
+        sc,
+        qr: ticket(sc, 0, A),
+        refusals: [refusal(sc, 0, 0, TILL)],
+        expect: { result: "admit", reason: "on-chain" },
+      };
+    },
+  },
+  {
+    name: "sync-at-cutoff",
+    about: "A sync whose time equals transferCutoff is not past it: the list is not final yet.",
+    run() {
+      const sc = four(this.name);
+      sc.versions = [];
+      sc.terms(baseTerms(4, { transferCutoff: T0 + WINDOW }));
+      sc.post([claim(sc, 0, A, TILL)]);
+      return {
+        sc,
+        syncTime: T0 + WINDOW,
+        qr: ticket(sc, 0, A, tillPromise),
+        expect: { result: "admit", reason: "on-chain", listNotFinal: true },
+      };
+    },
+  },
+  {
+    name: "sync-30-minutes",
+    about: "Exactly 30 minutes between the synced block and the device clock: no 'cannot confirm this is current' note.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      return {
+        sc,
+        qr: ticket(sc, 0, A, tillPromise),
+        deviceTime: sc.time + 30n * 60n,
+        expect: { result: "admit", reason: "on-chain", syncStale: false },
+      };
+    },
+  },
+  {
+    name: "device-clock-behind",
+    about: "The distance counts either way: a device clock more than 30 minutes behind the synced block also gives the note.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      return {
+        sc,
+        qr: ticket(sc, 0, A, tillPromise),
+        deviceTime: sc.time - 30n * 60n - 1n,
+        expect: { result: "admit", reason: "on-chain", syncStale: true },
+      };
+    },
+  },
+  {
+    name: "already-in-same-secret",
+    about: "Two slots with one slotHash are one slot: once one index is admitted, the other is already in.",
+    run() {
+      const sc = standard(new Scenario({ name: this.name, slotClasses: [GIFT, GIFT, EXCHANGE, GIFT], sameSecretAs: { 3: 1 } }));
+      sc.post([claim(sc, 1, A, TILL)]);
+      return { sc, qr: ticket(sc, 3, A), admitted: [1], expect: { result: "refuse", reason: "already-in" } };
+    },
+  },
+  {
+    name: "promise-class-missing",
+    about: "A promise counts only while the slot's class is in the terms in force: the claim it stands for could not count.",
+    run() {
+      const sc = four(this.name);
+      sc.post([]);
+      sc.terms(baseTerms(4, { classes: [cls(EXCHANGE, MOVE_MODE.EXCHANGE_ONLY, 0), cls(LOCKED, MOVE_MODE.LOCKED, 0)] }));
+      sc.post([]);
+      return { sc, qr: ticket(sc, 1, A, tillPromise), expect: { result: "refuse", reason: "no-ticket" } };
+    },
+  },
+  {
+    name: "promise-class-lowest-index",
+    about: "Two slots with one slotHash: a promise shown for the higher index reads the class of the lowest index.",
+    run() {
+      const sc = standard(new Scenario({ name: this.name, slotClasses: [GIFT, GIFT, EXCHANGE, 9], sameSecretAs: { 3: 1 } }));
+      sc.post([]);
+      return { sc, qr: ticket(sc, 3, A, tillPromise), expect: { result: "admit", reason: "by-promise" } };
     },
   },
 ];

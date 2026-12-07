@@ -94,6 +94,8 @@ export interface ScenarioOptions {
   kE?: Bytes;
   /** slot -> another slot whose secret it reuses (two slots, one slotHash). */
   sameSecretAs?: Record<number, number>;
+  /** slot -> bytes 4-31 of its attrs (opaque to the standard; zero when not given). */
+  attrsRest?: Record<number, Bytes>;
 }
 
 export class Scenario {
@@ -119,7 +121,7 @@ export class Scenario {
     this.salt = opts.salt ?? testBytes32(`salt/${opts.name}`);
     this.kE = opts.kE ?? testBytes32(`kE/${opts.name}`);
     this.eventKey = deriveEventKey(TEST_CHAIN_ID, TEST_REGISTRY, K.account.addr, this.salt);
-    const attrs = opts.slotClasses.map((c) => makeAttrs(c));
+    const attrs = opts.slotClasses.map((c, i) => makeAttrs(c, opts.attrsRest?.[i]));
     const d = deriveEvent(this.eventKey, this.kE, attrs);
     this.openings = d.openings;
     this.root = d.tree.root;
@@ -188,11 +190,11 @@ export class Scenario {
     return this;
   }
 
-  /** The reader gets other bytes than the ones the root commits to. */
-  markCorrupted(index: number): this {
+  /** The reader gets other bytes than the ones the root commits to (one bit flipped at `at`). */
+  markCorrupted(index: number, at = 100): this {
     const p = this.batches[index]!.payload!;
     const bad = p.slice();
-    bad[100] = bad[100]! ^ 1;
+    bad[at] = bad[at]! ^ 1;
     this.corrupted.set(index, bad);
     return this;
   }

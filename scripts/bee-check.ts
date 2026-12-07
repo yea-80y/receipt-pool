@@ -1,6 +1,7 @@
 // Checks the vectors' Swarm addresses against a real Bee: uploads each chunk with POST /chunks
 // (span || payload), compares the address Bee returns with the vector's root, and reads it back.
-// For a local test cluster only: refuses port 1633 and any host that is not this machine.
+// For a local test cluster only: refuses any host that is not this machine, and port 1633 (Bee's default
+// API port), so a real node that happens to run here is never written to.
 //
 //   node --import tsx scripts/bee-check.ts --bee http://127.0.0.1:11633 --batch <postage batch id>
 
@@ -22,7 +23,9 @@ function arg(name: string): string {
 function checkTarget(raw: string): URL {
   const url = new URL(raw);
   const port = url.port || (url.protocol === "https:" ? "443" : "80");
-  if (port === "1633") throw new Error("refusing port 1633: use a local test cluster on another port");
+  if (port === "1633") {
+    throw new Error("refusing port 1633, Bee's default: it may be a real node. Use a local test cluster on another port");
+  }
   if (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) {
     throw new Error(`refusing ${url.hostname}: local test cluster only`);
   }

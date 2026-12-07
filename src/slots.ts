@@ -1,6 +1,6 @@
 // Event key, slot secrets, the slot tree and its paths.
 
-import { assertLength, readU32BE, uintBE, concat, type Bytes } from "./bytes.ts";
+import { assertLength, readU32BE, uintBE, concat, equal, type Bytes } from "./bytes.ts";
 import { H, addr, b32, u256, u32 } from "./hash.ts";
 import { DOM } from "./domains.ts";
 
@@ -128,7 +128,7 @@ export function verifySlotOpening(
   const lf = leaf(eventKeyValue, opening.index, opening.attrs, slotHash(opening.secret));
   const r = rootFromPath(N, opening.index, lf, path);
   if (!r) return false;
-  return r.every((x, k) => x === root[k]);
+  return equal(r, root);
 }
 
 /**

@@ -7,11 +7,16 @@ import { H, keccak256, u256 } from "./hash.ts";
 import { recoverDoorPass, recoverPromise, recoverRefuse, type RefuseMessage } from "./eip712.ts";
 import { decodeTicketQr } from "./qr.ts";
 import { readEvent, type AccountKey, type EventSnapshot, type ReadResult, type RegistryVersion, type StreamBatch } from "./reader.ts";
-import { SCOPE, checkTerms, delegateLimit, type TermsV1 } from "./terms.ts";
-import type { SlotOpening } from "./slots.ts";
+import { SCOPE, checkTerms, classOf, delegateLimit, type TermsV1 } from "./terms.ts";
+import { classIdOf, type SlotOpening } from "./slots.ts";
 import type { StreamContext } from "./tags.ts";
 
-/** What the door pass pins. Versions and keys are pinned as prefixes of the registry's lists. */
+/**
+ * What the door pass pins. Versions and keys are pinned as prefixes of the registry's lists.
+ * `registry` is the contract the caller syncs from; `account` is bound through eventKey
+ * (H(chainId, registry, account, salt)), so a sync from the pinned registry at this eventKey is
+ * this account's event. Neither is compared here.
+ */
 export interface DoorPins {
   chainId: bigint;
   pool: Bytes;
@@ -83,10 +88,17 @@ export interface DoorView {
   read: ReadResult;
   /** First batch index of a registry change the pins do not cover; null if none. */
   unpinnedFrom: number | null;
+  /** The pass pins versions or keys the chain does not show: the sync is older than the pass. */
+  hidden: boolean;
   /** Terms in force for the door: the latest pinned version's, or null if it is not VALID. */
   terms: TermsV1 | null;
   termsTime: bigint;
   currentKey: Bytes | null;
+  /**
+   * The same, from every version and key the chain shows, pinned or not. Used ONLY to answer
+   * "cannot confirm", never to admit.
+   */
+  snapshot: { read: ReadResult; terms: TermsV1 | null; termsTime: bigint; currentKey: Bytes | null };
   cancelled: boolean;
   syncTime: bigint;
   slots: Map<number, SlotOpening>;
@@ -124,21 +136,34 @@ export function buildDoorView(pins: DoorPins, sync: DoorSync, slots: SlotOpening
   if (pv < ev.versions.length) unpinned.push(ev.versions[pv]!.fromBatch);
   if (pk < ev.keys.length) unpinned.push(ev.keys[pk]!.fromBatch);
   // Extra pins the chain does not show (a hidden change): the chain view cannot confirm what the pass knows.
-  if (pins.versions.length > pv || pins.keys.length > pk) unpinned.push(0);
+  const hidden = pins.versions.length > pv || pins.keys.length > pk;
+  if (hidden) unpinned.push(0);
 
+  const termsOf = (versions: RegistryVersion[], keys: AccountKey[]) => {
+    const latest = versions[versions.length - 1]!;
+    const verdict = checkTerms(latest.terms, ev.N);
+    return {
+      terms: verdict.valid ? verdict.terms : null,
+      termsTime: latest.time,
+      currentKey: keys.length ? keys[keys.length - 1]!.key : null,
+    };
+  };
   const versions = ev.versions.slice(0, pv);
   const keys = ev.keys.slice(0, pk);
   const read = readEvent({ event: { ...ev, versions, keys }, count: sync.count, batches: sync.batches, slots });
-  const latest = versions[versions.length - 1]!;
-  const verdict = checkTerms(latest.terms, ev.N);
+  const pinned = termsOf(versions, keys);
+  const showsMore = pv < ev.versions.length || pk < ev.keys.length;
+  const snapshot = showsMore
+    ? { read: readEvent({ event: ev, count: sync.count, batches: sync.batches, slots }), ...termsOf(ev.versions, ev.keys) }
+    : { read, ...pinned };
   return {
     pins,
     ctx: { chainId: pins.chainId, pool: pins.pool },
     read,
     unpinnedFrom: unpinned.length ? Math.min(...unpinned) : null,
-    terms: verdict.valid ? verdict.terms : null,
-    termsTime: latest.time,
-    currentKey: keys.length ? keys[keys.length - 1]!.key : null,
+    hidden,
+    ...pinned,
+    snapshot,
     cancelled: ev.cancelled,
     syncTime: sync.syncTime,
     slots: new Map(slots.map((s) => [s.index, s])),
@@ -215,6 +240,10 @@ export function checkTicket(
   const result = view.read.slots.find((s) => s.index === slot);
   if (!opening || !result) return verdict("cannot-confirm", "slot-unknown", slot);
   if (result.view.kind === "unsupported") return verdict("cannot-confirm", "unsupported", slot);
+  // A version the pass does not pin may make the event or this slot's class unsupported: that greys the
+  // ticket now, so accepting the change never turns a verdict more cautious. Unpinned data never admits.
+  const snap = view.snapshot.read.slots.find((s) => s.index === slot);
+  if (snap && snap.view.kind === "unsupported") return verdict("cannot-confirm", "unsupported", slot);
   if (result.view.kind === "unverified") return verdict("cannot-confirm", "unverified", slot);
   const st = result.view.state;
 
@@ -258,34 +287,43 @@ export function checkTicket(
   if (qr.promise && promiseSigner) {
     const p = qr.promise;
     if (counts(p.epoch)) return verdict("refuse", "refused-by-organiser", slot);
-    const t = view.terms;
-    const signerOk =
-      (view.currentKey !== null && equal(promiseSigner, view.currentKey)) ||
-      (t !== null &&
-        p.epoch === 0 &&
-        t.tills.some(
+    const signer = promiseSigner;
+    const classId = classIdOf(view.slots.get(result.group)!.attrs);
+    // The promise stands for an entry that must count when it lands: its signer, and the slot's class, are
+    // checked against the terms in force.
+    const promiseOk = (t: TermsV1 | null, termsTime: bigint, key: Bytes | null): boolean => {
+      if (t === null || !classOf(t, classId)) return false;
+      if (key !== null && equal(signer, key)) return true;
+      if (p.epoch === 0) {
+        return t.tills.some(
           (x) =>
-            equal(x.key, promiseSigner!) &&
+            equal(x.key, signer) &&
             deviceTime <= x.notAfter &&
             x.firstSlot <= result.group &&
             result.group < x.firstSlot + x.slotCount,
-        )) ||
-      (t !== null &&
-        p.epoch >= 1 &&
-        t.delegates.some(
-          (d) =>
-            equal(d.key, promiseSigner!) &&
-            (d.scopes & SCOPE.REISSUE) !== 0 &&
-            deviceTime <= delegateLimit(d, view.termsTime),
-        ));
+        );
+      }
+      return t.delegates.some(
+        (d) => equal(d.key, signer) && (d.scopes & SCOPE.REISSUE) !== 0 && deviceTime <= delegateLimit(d, termsTime),
+      );
+    };
     const live = deviceTime <= p.expiresAt;
     const fills =
       (st.status === "unclaimed" && st.n === 0 && p.epoch === 0) ||
       ((st.status === "returned" || st.status === "void") && p.epoch === st.n + 1);
-    if (signerOk && live && fills) {
-      // A promise is checked against the terms in force; a change the pins do not cover may have removed its signer.
-      if (view.unpinnedFrom !== null) return verdict("cannot-confirm", "event-changed", slot);
-      return admit("by-promise");
+    if (live && fills) {
+      const okPinned = promiseOk(view.terms, view.termsTime, view.currentKey);
+      if (view.unpinnedFrom === null) {
+        if (okPinned) return admit("by-promise");
+      } else {
+        // Which signers are in force is not known until the organiser accepts the change. The promise greys if
+        // it holds under the pinned view or under what the chain shows; under a hidden change, whatever its
+        // signer. It is refused on the signer only when it fails under both.
+        const s = view.snapshot;
+        if (view.hidden || okPinned || promiseOk(s.terms, s.termsTime, s.currentKey)) {
+          return verdict("cannot-confirm", "event-changed", slot);
+        }
+      }
     }
   }
   if (st.status === "owned") return verdict("refuse", "another-owner", slot);

@@ -53,7 +53,11 @@ import {
   stampTag,
   toHex,
   treeDepth,
+  entryAt,
+  segmentProof,
+  verifyEntryProof,
   verifySegmentProof,
+  verifyStampItem,
   type TermsV1,
 } from "../src/index.ts";
 import {
@@ -206,6 +210,14 @@ test("batch: BMT root, chunk address, entry proofs", () => {
     assert.ok(!verifySegmentProof(b(v.root), 4000, pr.segmentIndex, b(pr.segment), pr.path.slice(1).map(b)));
     assert.ok(!verifySegmentProof(b(v.root), 4096, pr.segmentIndex, b(pr.segment), pr.path.map(b)));
   }
+  const ep = v.entryProof;
+  const paths = ep.paths.map((x: string[]) => x.map(b));
+  assert.equal(h(entryAt(p, ep.offset)), ep.entry);
+  assert.ok(verifyEntryProof(b(v.root), ep.offset, b(ep.entry), paths));
+  const otherBody = b(ep.entry);
+  otherBody[100] = otherBody[100]! ^ 1;
+  assert.ok(!verifyEntryProof(b(v.root), ep.offset, otherBody, paths), "same tag, another body");
+  assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry), paths.slice(0, 1)), "the tag segment alone");
 });
 
 test("acc: the stream fingerprint", () => {
@@ -226,7 +238,12 @@ test("stamps: entry and the existed-by proof", () => {
   assert.equal(h(stampKey(ctx, listRoot)), v.stampKey);
   assert.equal(h(stampEntry(ctx, listRoot)), v.entry);
   const ip = v.proof.itemInList;
-  assert.ok(verifySegmentProof(listRoot, ip.span, ip.segmentIndex, b(v.items[v.proof.item]), ip.path.map(b)));
+  assert.ok(verifyStampItem(listRoot, ip.span, ip.segmentIndex, b(v.items[v.proof.item]), ip.path.map(b)));
+  // Past the list's span the chunk is zero padding: a "proof" of a zero item there is refused.
+  const pad = v.items.length;
+  const padPath = segmentProof(b(v.listPayload), pad);
+  assert.ok(verifySegmentProof(listRoot, ip.span, pad, new Uint8Array(32), padPath), "the raw BMT check accepts it");
+  assert.ok(!verifyStampItem(listRoot, ip.span, pad, new Uint8Array(32), padPath));
   assert.equal(h(batchRoot(b(v.proof.batchPayload))), v.proof.batchRoot);
   const ep = v.proof.entryInBatch;
   assert.ok(verifySegmentProof(b(v.proof.batchRoot), ep.span, ep.segmentIndex, stampTag(ctx, listRoot), ep.path.map(b)));

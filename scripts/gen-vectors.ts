@@ -63,6 +63,8 @@ import {
   encodeTicketQr,
   entryDigest,
   entryStructHash,
+  entryAt,
+  entryProof,
   entryTagSegmentIndex,
   equal,
   eventKey as deriveEventKey,
@@ -176,12 +178,14 @@ function constants(): J {
 const DERIV = {
   salt: testBytes32("derivations/salt"),
   kE: testBytes32("derivations/kE"),
-  classes: [1, 1, 2, 3, 7],
+  classes: [1, 1, 2, 3, 7, 0x01020304],
+  /** Slot 5 uses all four class-id bytes and non-zero opaque bytes 4-31. */
+  attrsRest: { 5: testBytes32("derivations/opaque-attrs").slice(0, 28) } as Record<number, Uint8Array>,
 };
 
 function derivationEvent() {
   const ek = deriveEventKey(TEST_CHAIN_ID, TEST_REGISTRY, K.account.addr, DERIV.salt);
-  const d = deriveEvent(ek, DERIV.kE, DERIV.classes.map((c) => makeAttrs(c)));
+  const d = deriveEvent(ek, DERIV.kE, DERIV.classes.map((c, i) => makeAttrs(c, DERIV.attrsRest[i])));
   return { ek, ...d };
 }
 
@@ -216,7 +220,10 @@ function derivations(): J {
         "org(2)": h(orgTag(CTX, ek, o.secret, 2)),
       },
     })),
-    pads: [5, 6, 7].map((i) => ({ index: i, leaf: h(padLeaf(ek, i)) })),
+    pads: Array.from({ length: (1 << tree.depth) - openings.length }, (_, k) => openings.length + k).map((i) => ({
+      index: i,
+      leaf: h(padLeaf(ek, i)),
+    })),
     leafList: h(encodeLeafList(openings)),
   };
 }
@@ -314,6 +321,7 @@ function signatures(): J {
     { name: "r-zero", digest, sig: withR(good, 0n) },
     { name: "r-n", digest, sig: withR(good, SECP256K1_N) },
     { name: "r-not-on-curve", digest, sig: withR(good, nonCurveR()) },
+    { name: "r-n-plus-1", digest, sig: withR(good, SECP256K1_N + 1n) },
     { name: "parity-flipped", digest, sig: flipParity(good) },
     { name: "wrong-digest", digest: keccakString("receipt-pool/test-digest/other"), sig: good },
   ];
@@ -444,6 +452,7 @@ function terms(): J {
     { name: "classes-offset-moved", bytes: patchOffset(typicalBytes) },
     { name: "order-key-dirty-padding", bytes: patchLast(fullBytes) },
     { name: "array-length-huge", bytes: mutate((b) => ((b[32 + 288] = 0xff), b)) },
+    { name: "shared-empty-tail", bytes: sharedEmptyTail(encodeTerms(minimal)) },
   ];
   const verdict = (bytes: Uint8Array) => {
     const v = checkTerms(bytes, N);
@@ -467,6 +476,14 @@ function patchTillKey(b: Uint8Array): Uint8Array {
   const x = b.slice();
   const tillsOffset = Number(BigInt(h(x.slice(32 + 96, 32 + 128))));
   x[32 + tillsOffset + 32 + 0] = 1; // first byte of the first till's key word
+  return x;
+}
+
+function sharedEmptyTail(b: Uint8Array): Uint8Array {
+  // tills' offset copied from classes': both point at one zero length word. A lenient decoder reads two empty
+  // arrays; the bytes are not the canonical encoding (each dynamic field has its own tail).
+  const x = b.slice();
+  x.set(x.slice(32 + 32, 32 + 64), 32 + 96);
   return x;
 }
 
@@ -496,6 +513,12 @@ function batch(): J {
       const seg = entryTagSegmentIndex(offset);
       return { offset, segmentIndex: seg, segment: h(payload.slice(seg * 32, seg * 32 + 32)), path: segmentProof(payload, seg).map(h) };
     }),
+    entryProof: {
+      note: "a ticket entry is proved by its five segments; the tag segment alone proves only the tag",
+      offset: 7,
+      entry: h(entryAt(payload, 7)),
+      paths: entryProof(payload, 7).map((p) => p.map(h)),
+    },
     zeroBatchRoot: h(batchRoot(new Uint8Array(BATCH_SIZE))),
   };
 }

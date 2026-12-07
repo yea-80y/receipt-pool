@@ -8,6 +8,8 @@ setup, no pairing curve: keccak-256, secp256k1 signatures and domain-separated h
 
 This repository is the reference library and the frozen test vectors for v1. Status: pre-release.
 Formats are firm in shape and freeze with these vectors. The specification is [SPEC.md](SPEC.md).
+Not audited; there are no contracts yet. The reader takes slot openings already checked against the event's
+root and evaluates the batches it is given: which of them are final is the caller's business.
 
 ## Layout
 
@@ -21,9 +23,11 @@ Formats are firm in shape and freeze with these vectors. The specification is [S
 - `vectors/` - frozen test vectors (JSON). Every key in them is a TEST key derived from a public label.
 - `scripts/gen-vectors.ts` - regenerates the vectors; refuses to write a reader or door case whose
   result differs from its hand-written expectation (`scripts/lib/*-cases.ts`).
-- `py/` - a second reader in Python, standard library only, written from the format text alone.
+- `py/` - a second reader in Python, standard library only, written from the format text and the vectors
+  without this library's code.
 - `scripts/differential.ts` - random streams read by both readers; every output must agree.
-- `scripts/bee-check.ts` - stores the vectors' chunks on a local test Bee and compares addresses.
+- `scripts/bee-check.ts` - stores the vectors' chunks on a local test Bee and compares addresses (not yet run
+  against a live Bee; `npm test` checks the same addresses against Swarm's own JavaScript library).
 
 ## Use
 
