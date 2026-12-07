@@ -2,6 +2,7 @@
 // (span || payload), compares the address Bee returns with the vector's root, and reads it back.
 // For a local test cluster only: refuses any host that is not this machine, and port 1633 (Bee's default
 // API port), so a real node that happens to run here is never written to.
+// Use fdp-play's default four workers: in a one-worker cluster the worker never leaves warm-up and uploads hang.
 //
 //   node --import tsx scripts/bee-check.ts --bee http://127.0.0.1:11633 --batch <postage batch id>
 

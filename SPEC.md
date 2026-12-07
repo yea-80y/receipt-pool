@@ -474,5 +474,6 @@ also carries:
 - a differential test that reads random streams with both readers and requires the same states
   (`npm run differential`);
 - statistical tests of real, stamp and filler entries against uniform random bytes;
-- a check of the batch chunks' Swarm addresses against a local test Bee (`npm run bee-check`); not yet run
-  against a live Bee (the addresses agree with Swarm's own JavaScript library in `npm test`).
+- a check of the batch chunks' Swarm addresses against a local test Bee (`npm run bee-check`): run against a Bee
+  with API 7.3.0, where all four addresses match and read back (they also agree with Swarm's own JavaScript library
+  in `npm test`).

@@ -26,8 +26,9 @@ root and evaluates the batches it is given: which of them are final is the calle
 - `py/` - a second reader in Python, standard library only, written from the format text and the vectors
   without this library's code.
 - `scripts/differential.ts` - random streams read by both readers; every output must agree.
-- `scripts/bee-check.ts` - stores the vectors' chunks on a local test Bee and compares addresses (not yet run
-  against a live Bee; `npm test` checks the same addresses against Swarm's own JavaScript library).
+- `scripts/bee-check.ts` - stores the vectors' chunks on a local test Bee and compares addresses (run against a
+  Bee with API 7.3.0 on an fdp-play cluster: all four addresses match and read back; `npm test` checks the same
+  addresses against Swarm's own JavaScript library).
 
 ## Use
 
