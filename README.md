@@ -22,6 +22,10 @@ root and evaluates the batches it is given: which of them are final is the calle
   - `qr.ts` the ticket QR payload, `base45.ts` its text form · `records.ts` batch records and record pages
   - `reader.ts` the reader rule, resumable · `checkpoint.ts` a reader's state as bytes · `door.ts` scanner checks
     for one lead device
+- `contracts/` - the stream, the registry and the key store (Solidity, Foundry; immutable, no admin). Terms and
+  notes are kept as contract code. A pinned build (`foundry.toml`, no metadata hash) and a CREATE2 deploy script,
+  so the addresses follow from the build alone; `test/Build.t.sol` fails if the bytecode moves. The tests read
+  `vectors/` and a fixture made by this library (`scripts/gen-contract-fixtures.ts`).
 - `vectors/` - frozen test vectors (JSON). Every key in them is a TEST key derived from a public label.
 - `scripts/gen-vectors.ts` - regenerates the vectors; refuses to write a reader or door case whose
   result differs from its hand-written expectation (`scripts/lib/*-cases.ts`).

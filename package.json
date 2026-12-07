@@ -21,7 +21,10 @@
     "vectors:check": "node --import tsx scripts/gen-vectors.ts --check",
     "test:python": "python3 py/run_vectors.py",
     "differential": "node --import tsx scripts/differential.ts",
-    "bee-check": "node --import tsx scripts/bee-check.ts"
+    "bee-check": "node --import tsx scripts/bee-check.ts",
+    "fixtures:contracts": "node --import tsx scripts/gen-contract-fixtures.ts",
+    "fixtures:contracts:check": "node --import tsx scripts/gen-contract-fixtures.ts --check",
+    "contracts:test": "cd contracts && forge test"
   },
   "dependencies": {
     "@noble/curves": "^2.5.0",

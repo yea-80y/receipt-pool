@@ -1,5 +1,8 @@
-node_modules/
+node_modules
 dist/
+contracts/out/
+contracts/cache/
+contracts/broadcast/
 *.log
 .env
 .env.*
