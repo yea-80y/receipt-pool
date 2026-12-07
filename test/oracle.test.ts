@@ -10,7 +10,6 @@ import {
   hashDomain,
   keccak256 as vKeccak,
   toBytes,
-  toHex as vToHex,
   recoverAddress,
   serializeSignature,
   parseCompactSignature,
@@ -347,5 +346,4 @@ test("batch root and chunk addresses match Swarm's BMT", () => {
   }
   const p = new Uint8Array(4000).map(() => rnd() & 0xff);
   assert.deepEqual(batchRoot(p), calculateChunkAddress(concat(spanLE(4000), p)).toUint8Array());
-  void vToHex;
 });
