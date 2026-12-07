@@ -224,12 +224,13 @@ export function checkTicket(
   opts: { deviceTime: bigint; refusals: SignedRefuse[]; admitted: ReadonlySet<number> },
 ): Verdict {
   const { deviceTime } = opts;
-  // Under an unpinned change the later cut-off of the two views; terms that are not VALID give no cut-off, so the
-  // list cannot be final. The note only ever adds caution.
+  // Under an unpinned change the later cut-off of the two views; terms that are not VALID, or a version the sync
+  // does not show, give no cut-off, so the list cannot be final. The note only ever adds caution.
   const pinnedCutoff = view.terms?.transferCutoff ?? 0n;
   const shownCutoff = view.unpinnedFrom !== null ? (view.snapshot.terms?.transferCutoff ?? 0n) : 0n;
   const transferCutoff = shownCutoff > pinnedCutoff ? shownCutoff : pinnedCutoff;
-  const cutoffUnknown = view.terms === null || (view.unpinnedFrom !== null && view.snapshot.terms === null);
+  const cutoffUnknown =
+    view.terms === null || view.hidden || (view.unpinnedFrom !== null && view.snapshot.terms === null);
   const notes = {
     listNotFinal: cutoffUnknown || !(view.syncTime > transferCutoff),
     syncStale:

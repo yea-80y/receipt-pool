@@ -109,6 +109,7 @@ export function verifySegmentProof(
   segment: Bytes,
   path: Bytes[],
 ): boolean {
+  if (!is32(address)) return false;
   if (!Array.isArray(path) || path.length !== BMT_DEPTH) return false;
   if (!Number.isInteger(segmentIndex) || segmentIndex < 0 || segmentIndex >= SEGMENTS) return false;
   if (!Number.isInteger(span) || span < 0 || span > 2 ** 53 - 1) return false;

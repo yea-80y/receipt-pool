@@ -293,8 +293,8 @@ and hashes of the terms versions and of the key history.
     under the accepted versions and keys and under the latest the chain shows; otherwise it is "cannot confirm".
   - A version the device has not accepted that makes the event or the slot's class unsupported makes the ticket
     "cannot confirm" now, so accepting a change never turns an admission into anything else.
-  - A refusal that counts only under a key or delegate the device has not accepted makes the ticket "cannot
-    confirm".
+  - A refusal that counts only under a key or delegate the device has not accepted makes a ticket that would
+    otherwise be admitted "cannot confirm".
   - If the pass pins a version or key the chain does not show, the sync is older than the pass: f is the first
     batch, the last key the pass pins is the account's current key, and a promise that is live and fills the slot
     is never refused on its signer or its slot's class. A version the chain does not show may make the event or a
@@ -306,7 +306,9 @@ and hashes of the terms versions and of the key history.
   Bytes may come from anywhere (either RPC, a mirror by root): they are checked against the roots.
 - If the finalised block's time is more than 30 minutes from the device clock, every verdict carries the note
   "cannot confirm this is current". Until its last sync is after transferCutoff plus finality, every verdict
-  carries the note "list not final"; while the terms in force are not VALID there is no cut-off, so the note stays.
+  carries the note "list not final". There is no cut-off to read, so the note stays, while the terms in force are not
+  VALID, while an unaccepted version the chain shows is not VALID, or while the pass pins a version the chain does
+  not show.
 - A live promise never outranks an owner. It fills a slot that is unclaimed (epoch 0), or returned or void (epoch
   n + 1), and nothing else. A counting refusal always refuses.
 
@@ -318,9 +320,9 @@ and hashes of the terms versions and of the key history.
 4. State `owned` with owner_s = owner: refuse if a counting refusal exists for (slot, the state's n); otherwise
    admit ("on chain").
 5. Otherwise, with a promise: no counting refusal for (slot, the promise's epoch); the terms in force are VALID and
-   hold the slot's class; its signer is the account's current key, or (epoch 0 only) a till in the terms in force with device
-   time <= notAfter and the slot in its range, or (epoch >= 1 only) a delegate with REISSUE and device time <=
-   notAfter; device time <= expiresAt; and
+   hold the slot's class; its signer is the account's current key, or (epoch 0 only) a till in the terms in force
+   with device time <= notAfter and the slot in its range, or (epoch >= 1 only) a delegate with REISSUE and device
+   time <= notAfter; device time <= expiresAt; and
    (unclaimed, n = 0, epoch = 0) or (returned or void, epoch = n + 1): admit ("by promise"). Otherwise refuse
    ("refused by the organiser" / "another owner" / "no ticket").
 6. One admission per slot.

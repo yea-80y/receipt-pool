@@ -947,6 +947,24 @@ export const doorCases: DoorCase[] = [
     },
   },
   {
+    name: "hidden-change-cutoff",
+    about: "A pinned version the sync does not show may move transferCutoff: with no cut-off to read, the list-not-final note stays on.",
+    run() {
+      const sc = four(this.name);
+      sc.versions = [];
+      sc.terms(baseTerms(4, { transferCutoff: T0 }));
+      sc.post([claim(sc, 0, A, TILL)]);
+      const pins = pinsOf(sc);
+      pins.versions.push(testBytes32("hidden-version-pin"));
+      return {
+        sc,
+        pins,
+        qr: ticket(sc, 0, A),
+        expect: { result: "cannot-confirm", reason: "event-changed", listNotFinal: true, eventChanged: true },
+      };
+    },
+  },
+  {
     name: "unpinned-invalid-terms-cutoff",
     about: "An unpinned schema-1 version that is not VALID leaves no cut-off to read, so the list-not-final note stays on.",
     run() {

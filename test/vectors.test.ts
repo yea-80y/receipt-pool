@@ -233,6 +233,7 @@ test("batch: BMT root, chunk address, entry proofs", () => {
   const nullSibling = paths.map((p: Uint8Array[]) => p.slice());
   (nullSibling[1] as unknown[])[4] = null;
   assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry), nullSibling), "a sibling that is not bytes");
+  assert.ok(!verifyEntryProof(null as unknown as Uint8Array, ep.offset, b(ep.entry), paths), "a root that is not bytes");
   assert.ok(!verifySegmentProof(b(v.root), 4000, ep.offset * 5, b(ep.entry).slice(0, 31), paths[0]!), "a 31-byte segment");
   assert.ok(!verifySegmentProof(b(v.root), -1, ep.offset * 5, b(ep.entry).slice(0, 32), paths[0]!), "a negative span");
 });
