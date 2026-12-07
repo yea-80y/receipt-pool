@@ -45,6 +45,17 @@
     "digest": "0xc7d3af90b56ce6912535d0e7b9a065bb5d052426ee9378e464f7999555cbccfd",
     "sig": "0xbd96da36a0e34d8649c1cbc7265ddea142c117206b4ca6bc7d52aa6291e19c1424504bc3912c18aee7e870516fbb835cf844bbb643c77f6a91b317a82d25ada5"
   },
+  "DoorPassLive": {
+    "message": {
+      "eventKey": "0xc7afb5da6c775c6c549c9e69516b02b5e7881a1c71d92491ec6b137bb4cc4a21",
+      "slot": 3,
+      "owner": "0x35fac62f32668962e0d5b80115de61b8966942e1",
+      "at": "1800000015"
+    },
+    "structHash": "0x8b9900f06cb4a94ceb3a49111a337f71c228a85dd4077dcf886b7c0024f6819b",
+    "digest": "0xab0cd06d538dde9219593d0c095d323249e23efc3c57d2867f896d9313acfa7b",
+    "sig": "0x8e389ebe58a7d9db4d1307f9db5ce81ddf1285e3691567c6f83b2b3dbb892f38a7ba2d752f8da7bd78f2c6dbf4130a3610d6984bdcfe513188c00eb0cbc0ea0a"
+  },
   "Refuse": {
     "message": {
       "eventKey": "0xc7afb5da6c775c6c549c9e69516b02b5e7881a1c71d92491ec6b137bb4cc4a21",

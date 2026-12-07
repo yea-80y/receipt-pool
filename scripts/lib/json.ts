@@ -5,6 +5,7 @@ import {
   fromHex,
   toHex,
   type DoorPins,
+  type DoorPolicy,
   type DoorSync,
   type ReadInput,
   type ReadResult,
@@ -136,12 +137,26 @@ export function pinsFromJson(j: any): DoorPins {
 
 export function syncToJson(s: DoorSync): J {
   const r = readInputToJson({ event: s.event, count: s.count, batches: s.batches, slots: [] }) as any;
-  return { event: r.event, count: r.count, batches: r.batches, syncTime: s.syncTime.toString() };
+  return {
+    event: r.event,
+    count: r.count,
+    batches: r.batches,
+    syncTime: s.syncTime.toString(),
+    deviceTimeAtSync: s.deviceTimeAtSync.toString(),
+    latestBlockTime: s.latestBlockTime === null ? null : s.latestBlockTime.toString(),
+  };
 }
 
 export function syncFromJson(j: any): DoorSync {
   const r = readInputFromJson({ ...j, slots: [] });
-  return { event: r.event, count: r.count, batches: r.batches, syncTime: BigInt(j.syncTime) };
+  return {
+    event: r.event,
+    count: r.count,
+    batches: r.batches,
+    syncTime: BigInt(j.syncTime),
+    deviceTimeAtSync: BigInt(j.deviceTimeAtSync),
+    latestBlockTime: j.latestBlockTime === null ? null : BigInt(j.latestBlockTime),
+  };
 }
 
 export function refusalsToJson(rs: SignedRefuse[]): J {
@@ -165,8 +180,19 @@ export function verdictToJson(v: Verdict): J {
     slot: v.slot,
     listNotFinal: v.listNotFinal,
     syncStale: v.syncStale,
+    syncAge: v.syncAge.toString(),
+    clockWarning: v.clockWarning,
     eventChanged: v.eventChanged,
+    liveSkew: v.liveSkew === null ? null : v.liveSkew.toString(),
   };
+}
+
+export function policyToJson(p: DoorPolicy): J {
+  return { liveOnly: p.liveOnly, liveTolerance: p.liveTolerance.toString() };
+}
+
+export function policyFromJson(j: any): DoorPolicy {
+  return { liveOnly: j.liveOnly, liveTolerance: BigInt(j.liveTolerance) };
 }
 
 /** Stable JSON text: 2-space indent, trailing newline. */

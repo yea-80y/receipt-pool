@@ -4,9 +4,16 @@ import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  CheckpointMismatch,
   Door,
   ENTRY_SIZE,
   buildDoorView,
+  checkTicket,
+  accNext,
+  decodeReaderState,
+  decodeRecords,
+  encodeReaderState,
+  verifyRecordsFrom,
   buildSlotTree,
   concat,
   deriveEvent,
@@ -28,9 +35,11 @@ import {
   verifyStampItem,
   type Bytes,
 } from "../src/index.ts";
-import { CTX, K, Scenario, testBytes32 } from "../scripts/lib/fixtures.ts";
-import { GIFT, claim, standard } from "../scripts/lib/build.ts";
+import { CTX, DAY, K, Scenario, testBytes32 } from "../scripts/lib/fixtures.ts";
+import { GIFT, baseTerms, claim, move, standard } from "../scripts/lib/build.ts";
 import { pinsOf, ticket } from "../scripts/lib/door-cases.ts";
+import { randomStream } from "../scripts/lib/random-streams.ts";
+import { readResultToJson } from "../scripts/lib/json.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -154,7 +163,7 @@ test("Door: the view needs every slot's opening", () => {
   const sc = standard(new Scenario({ name: "prop/door-subset", slotClasses: [GIFT, GIFT] }));
   sc.post([]);
   const input = sc.input();
-  const sync = { event: input.event, count: input.count, batches: input.batches, syncTime: sc.time };
+  const sync = syncOf(sc);
   assert.throws(() => buildDoorView(pinsOf(sc), sync, input.slots.slice(0, 1)), /every slot/);
   assert.doesNotThrow(() => buildDoorView(pinsOf(sc), sync, input.slots));
 });
@@ -163,11 +172,159 @@ test("Door: one admission per slot across scans", () => {
   const sc = standard(new Scenario({ name: "prop/door", slotClasses: [GIFT, GIFT] }));
   sc.post([claim(sc, 0, K.holderA, K.till)]);
   const input = sc.input();
-  const view = buildDoorView(pinsOf(sc), { event: input.event, count: input.count, batches: input.batches, syncTime: sc.time }, input.slots);
+  const view = buildDoorView(pinsOf(sc), syncOf(sc), input.slots);
   const door = new Door(view);
   const qr = ticket(sc, 0, K.holderA);
   assert.equal(door.scan(qr, sc.time).result, "admit");
   const again = door.scan(qr, sc.time);
   assert.equal(again.result, "refuse");
   assert.equal(again.reason, "already-in");
+});
+
+test("Door: an amber answer is not an admission attempt; the live code then admits once", () => {
+  const sc = standard(new Scenario({ name: "prop/door-live", slotClasses: [GIFT, GIFT] }));
+  sc.post([claim(sc, 0, K.holderA, K.till)]);
+  const door = new Door(buildDoorView(pinsOf(sc), syncOf(sc), sc.input().slots), { liveOnly: true, liveTolerance: 90n });
+  const t = sc.time + 60n;
+  const r1 = door.scan(ticket(sc, 0, K.holderA), t);
+  assert.equal(r1.result, "retry");
+  assert.equal(r1.reason, "live-code-needed");
+  const r2 = door.scan(ticket(sc, 0, K.holderA, undefined, { liveAt: t - 200n }), t);
+  assert.equal(r2.reason, "code-out-of-date");
+  assert.equal(door.scan(ticket(sc, 0, K.holderA, undefined, { liveAt: t }), t).result, "admit");
+  assert.equal(door.scan(ticket(sc, 0, K.holderA, undefined, { liveAt: t + 5n }), t + 5n).reason, "already-in");
+});
+
+function syncOf(sc: Scenario) {
+  const input = sc.input();
+  return {
+    event: input.event,
+    count: input.count,
+    batches: input.batches,
+    syncTime: sc.time,
+    deviceTimeAtSync: sc.time + 60n,
+    latestBlockTime: sc.time + 58n,
+  };
+}
+
+test("resume: a read resumed from any checkpoint equals the full read (random streams, every cut)", () => {
+  let compared = 0;
+  for (let seed = 1; seed <= 40; seed++) {
+    const { input } = randomStream(seed);
+    const full = readEvent(input);
+    const start = input.event.versions[0]!.fromBatch;
+    for (let c = start; c <= input.count; c++) {
+      // The head at c: versions and keys known by then (one at fromBatch == c only sometimes).
+      const atC = (fb: number) => fb < c || (fb === c && (seed + c) % 2 === 0);
+      const prefix = {
+        ...input,
+        event: { ...input.event, versions: input.event.versions.filter((v) => atC(v.fromBatch)), keys: input.event.keys.filter((k) => atC(k.fromBatch)) },
+        count: c,
+        batches: input.batches.filter((x) => x.index < c),
+      };
+      if (prefix.event.versions.length === 0) continue;
+      const first = readEvent(prefix);
+      if (!first.resume) continue;
+      const bytes = encodeReaderState(first.resume);
+      const state = decodeReaderState(bytes);
+      assert.ok(state, `seed ${seed} cut ${c}: checkpoint bytes do not decode`);
+      assert.deepEqual(encodeReaderState(state!), bytes);
+      const resumed = readEvent({ ...input, batches: input.batches.filter((x) => x.index >= c) }, state!);
+      const json = (r: ReturnType<typeof readEvent>) => readResultToJson(r) as { applied: { batch: number }[] };
+      const strip = (r: ReturnType<typeof readEvent>) => ({ ...json(r), applied: null });
+      assert.deepEqual(strip(resumed), strip(full), `seed ${seed} cut ${c}`);
+      assert.deepEqual(json(resumed).applied, json(full).applied.filter((a) => a.batch >= c), `seed ${seed} cut ${c}: applied`);
+      assert.equal(resumed.resume === null, full.resume === null);
+      if (full.resume) assert.deepEqual(encodeReaderState(resumed.resume!), encodeReaderState(full.resume));
+      compared++;
+    }
+  }
+  assert.ok(compared > 200, `only ${compared} cuts compared`);
+});
+
+test("resume: a door built from its last checkpoints sees what a full read sees, also after an unaccepted change", () => {
+  const sc = standard(new Scenario({ name: "prop/door-resume", slotClasses: [GIFT, GIFT, GIFT] }));
+  sc.post([claim(sc, 0, K.holderA, K.till)]);
+  const pins = pinsOf(sc);
+  const first = buildDoorView(pins, syncOf(sc), sc.input().slots);
+  // Later: a move, a terms version the pass does not pin, then a claim under it.
+  sc.post([move(sc, 0, { n: 0, v: 0 }, K.holderB, K.holderA)]);
+  sc.terms(baseTerms(3, { transferCutoff: sc.time + 30n * DAY }));
+  sc.post([claim(sc, 1, K.holderA, K.till)]);
+  const input = sc.input();
+  const c = first.read.resume!.count;
+  const later = { ...syncOf(sc), batches: input.batches.filter((x) => x.index >= c) };
+  const resumed = buildDoorView(pins, later, input.slots, { pinned: first.read.resume!, shown: first.snapshot.read.resume! });
+  const full = buildDoorView(pins, syncOf(sc), input.slots);
+  assert.ok(full.unpinnedFrom !== null);
+  assert.notEqual(full.snapshot.read, full.read);
+  const strip = (r: ReturnType<typeof readEvent>) => ({ ...(readResultToJson(r) as object), applied: null });
+  assert.deepEqual(strip(resumed.snapshot.read), strip(full.snapshot.read));
+  assert.deepEqual(strip(resumed.read), strip(full.read));
+  const t = sc.time + 60n;
+  for (const qr of [ticket(sc, 0, K.holderB), ticket(sc, 0, K.holderA), ticket(sc, 1, K.holderA)]) {
+    const args = { deviceTime: t, refusals: [], admitted: new Set<number>() };
+    assert.deepEqual(checkTicket(resumed, qr, args), checkTicket(full, qr, args));
+  }
+});
+
+test("resume: a door that synced while a change was unaccepted resumes each read from its own checkpoint", () => {
+  const sc = standard(new Scenario({ name: "prop/door-resume-2", slotClasses: [GIFT, GIFT] }));
+  sc.post([claim(sc, 0, K.holderA, K.till)]);
+  const pins = pinsOf(sc);
+  sc.terms(baseTerms(2, { transferCutoff: sc.time + 30n * DAY }));
+  sc.post([claim(sc, 1, K.holderA, K.till)]);
+  const first = buildDoorView(pins, syncOf(sc), sc.input().slots);
+  assert.ok(first.unpinnedFrom !== null);
+  sc.post([move(sc, 0, { n: 0, v: 0 }, K.holderB, K.holderA)]);
+  const input = sc.input();
+  const c = first.read.resume!.count;
+  const later = { ...syncOf(sc), batches: input.batches.filter((x) => x.index >= c) };
+  // The pinned checkpoint does not know the unaccepted version, so it cannot stand for the chain's view.
+  assert.throws(() => buildDoorView(pins, later, input.slots, { pinned: first.read.resume! }), CheckpointMismatch);
+  const resumed = buildDoorView(pins, later, input.slots, { pinned: first.read.resume!, shown: first.snapshot.read.resume! });
+  const full = buildDoorView(pins, syncOf(sc), input.slots);
+  const strip = (r: ReturnType<typeof readEvent>) => ({ ...(readResultToJson(r) as object), applied: null });
+  assert.deepEqual(strip(resumed.snapshot.read), strip(full.snapshot.read));
+  assert.deepEqual(strip(resumed.read), strip(full.read));
+});
+
+test("records: a start before batch 0 must be the zero fingerprint; counts must line up", () => {
+  const recs = [0, 1].map((k) => ({ root: testBytes32(`p/r/${k}`), poster: testBytes32(`p/p/${k}`).slice(0, 20), time: 1n, blockNumber: 2n }));
+  let acc: Bytes = new Uint8Array(32);
+  for (const r of recs) acc = accNext(acc, r);
+  const head = { count: 2, acc };
+  assert.ok(verifyRecordsFrom({ count: 0, acc: new Uint8Array(32) }, recs, head));
+  assert.equal(verifyRecordsFrom({ count: 0, acc: testBytes32("not zero") }, recs, head), false);
+  assert.equal(verifyRecordsFrom({ count: 0, acc: new Uint8Array(32) }, recs.slice(1), head), false);
+  assert.equal(verifyRecordsFrom({ count: 3, acc }, [], head), false);
+  assert.equal(decodeRecords(new Uint8Array(65)), null);
+});
+
+test("resume: a checkpoint from another history is refused, loudly", () => {
+  const sc = standard(new Scenario({ name: "prop/resume", slotClasses: [GIFT, GIFT] }));
+  sc.post([claim(sc, 0, K.holderA, K.till)]);
+  sc.post([]);
+  const early = readEvent(sc.input()).resume!;
+  sc.post([]);
+  const input = sc.input();
+  // The same checkpoint resumes.
+  assert.doesNotThrow(() => readEvent(input, early));
+  // A version before the checkpoint that it did not know.
+  const v0 = input.event.versions[0]!;
+  const extra = { ...v0, terms: new Uint8Array([1, 2, 3]) };
+  assert.throws(() => readEvent({ ...input, event: { ...input.event, versions: [v0, extra, ...input.event.versions.slice(1)] } }, early), CheckpointMismatch);
+  // A key before it that it did not know.
+  assert.throws(() => readEvent({ ...input, event: { ...input.event, keys: [{ key: K.issuer2.addr, fromBatch: 0 }, ...input.event.keys] } }, early), CheckpointMismatch);
+  // Another event, other openings, a checkpoint past the head.
+  assert.throws(() => readEvent({ ...input, event: { ...input.event, root: new Uint8Array(32) } }, early), CheckpointMismatch);
+  assert.throws(() => readEvent({ ...input, slots: input.slots.slice(0, 1) }, early), CheckpointMismatch);
+  assert.throws(() => readEvent({ ...input, count: early.count - 1, batches: [] }, early), CheckpointMismatch);
+  // Damaged bytes never decode to a checkpoint.
+  const bytes = encodeReaderState(early);
+  assert.equal(decodeReaderState(bytes.slice(0, -1)), null);
+  assert.equal(decodeReaderState(new Uint8Array([...bytes, 0])), null);
+  const wrongFormat = bytes.slice();
+  wrongFormat[0] = 2;
+  assert.equal(decodeReaderState(wrongFormat), null);
 });

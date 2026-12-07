@@ -7,11 +7,13 @@ import {
   encodeTerms,
   encodeTicketQr,
   signDoorPass,
+  signDoorPassLive,
   signPromise,
   signRefuse,
   versionPin,
   type Bytes,
   type DoorPins,
+  type DoorPolicy,
   type SignedRefuse,
   type VerdictReason,
   type VerdictResult,
@@ -46,15 +48,38 @@ export function ticket(
   slot: number,
   owner: TestKey,
   p?: PromiseSpec,
-  o: { passSigner?: TestKey; eventKey?: Bytes } = {},
+  o: {
+    passSigner?: TestKey;
+    eventKey?: Bytes;
+    /** A live code signed at this time. */
+    liveAt?: bigint;
+    /** Put this time in the QR in place of the signed one. */
+    shownAt?: bigint;
+    /** A static signature under a live part, or a live one under a static part. */
+    sigOf?: "static" | "live";
+  } = {},
 ): Bytes {
   const eventKey = o.eventKey ?? sc.eventKey;
-  const doorPassSig = signDoorPass(CTX, (o.passSigner ?? owner).priv, { eventKey, slot, owner: owner.addr });
-  if (!p) return encodeTicketQr({ eventKey, slot, owner: owner.addr, doorPassSig });
+  const signer = (o.passSigner ?? owner).priv;
+  const live = o.liveAt !== undefined;
+  const signLive = o.sigOf ? o.sigOf === "live" : live;
+  const signedAt = o.liveAt ?? T0;
+  const doorPassSig = signLive
+    ? signDoorPassLive(CTX, signer, { eventKey, slot, owner: owner.addr, at: signedAt })
+    : signDoorPass(CTX, signer, { eventKey, slot, owner: owner.addr });
+  const liveAt = live ? (o.shownAt ?? signedAt) : null;
+  if (!p) return encodeTicketQr({ eventKey, slot, owner: owner.addr, doorPassSig, liveAt });
   const pr = p.ref ?? ref(`${sc.name}/promise/${slot}/${p.epoch}`);
   const expiresAt = p.expiresAt ?? T0 + 30n * DAY;
   const sig = signPromise(CTX, p.signer.priv, { eventKey, slot, epoch: p.epoch, owner: owner.addr, ref: pr, expiresAt });
-  return encodeTicketQr({ eventKey, slot, owner: owner.addr, doorPassSig, promise: { epoch: p.epoch, ref: pr, expiresAt, sig } });
+  return encodeTicketQr({
+    eventKey,
+    slot,
+    owner: owner.addr,
+    doorPassSig,
+    promise: { epoch: p.epoch, ref: pr, expiresAt, sig },
+    liveAt,
+  });
 }
 
 export function refusal(sc: Scenario, slot: number, epoch: number, signer: TestKey): SignedRefuse {
@@ -71,12 +96,20 @@ export interface DoorCaseOutput {
   admitted?: number[];
   deviceTime?: bigint;
   syncTime?: bigint;
+  /** Default: syncTime + 60. deviceTime defaults to it. */
+  deviceTimeAtSync?: bigint;
+  /** Default: deviceTimeAtSync - 2 (a clock in step with the chain). */
+  latestBlockTime?: bigint | null;
+  policy?: DoorPolicy;
   expect: {
     result: VerdictResult;
     reason: VerdictReason;
     listNotFinal?: boolean;
     syncStale?: boolean;
+    clockWarning?: boolean;
     eventChanged?: boolean;
+    liveSkew?: bigint | null;
+    syncAge?: bigint;
   };
 }
 
@@ -460,15 +493,78 @@ export const doorCases: DoorCase[] = [
   },
   {
     name: "sync-stale",
-    about: "More than 30 minutes between the synced block and the device clock: the verdict carries the note.",
+    about:
+      "At sync, more than 30 minutes between the finalised block and the device clock: every verdict from that sync carries the note.",
     run() {
       const sc = four(this.name);
       sc.post([claim(sc, 0, A, TILL)]);
       return {
         sc,
         qr: ticket(sc, 0, A, tillPromise),
-        deviceTime: sc.time + 30n * 60n + 1n,
+        deviceTimeAtSync: sc.time + 30n * 60n + 1n,
         expect: { result: "admit", reason: "on-chain", syncStale: true },
+      };
+    },
+  },
+  {
+    name: "offline-hours-after-sync",
+    about:
+      "A door that synced with a fresh block and went offline: hours later the note stays off, and the verdict says how old the sync is.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      return {
+        sc,
+        qr: ticket(sc, 0, A, tillPromise),
+        deviceTimeAtSync: sc.time + 20n * 60n,
+        deviceTime: sc.time + 20n * 60n + 6n * 3600n,
+        expect: { result: "admit", reason: "on-chain", syncStale: false, syncAge: 6n * 3600n },
+      };
+    },
+  },
+  {
+    name: "clock-warning",
+    about: "At sync, the device clock was more than 30 seconds from the latest block: the verdict says so.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      const at = sc.time + 60n;
+      return {
+        sc,
+        qr: ticket(sc, 0, A, tillPromise),
+        deviceTimeAtSync: at,
+        latestBlockTime: at - 31n,
+        expect: { result: "admit", reason: "on-chain", clockWarning: true },
+      };
+    },
+  },
+  {
+    name: "clock-30-seconds",
+    about: "Exactly 30 seconds from the latest block, either way, is no warning.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      const at = sc.time + 60n;
+      return {
+        sc,
+        qr: ticket(sc, 0, A, tillPromise),
+        deviceTimeAtSync: at,
+        latestBlockTime: at + 30n,
+        expect: { result: "admit", reason: "on-chain", clockWarning: false },
+      };
+    },
+  },
+  {
+    name: "no-latest-block",
+    about: "A sync that read no latest block gives no clock warning.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      return {
+        sc,
+        qr: ticket(sc, 0, A, tillPromise),
+        latestBlockTime: null,
+        expect: { result: "admit", reason: "on-chain", clockWarning: false },
       };
     },
   },
@@ -780,7 +876,7 @@ export const doorCases: DoorCase[] = [
       return {
         sc,
         qr: ticket(sc, 0, A, tillPromise),
-        deviceTime: sc.time + 30n * 60n,
+        deviceTimeAtSync: sc.time + 30n * 60n,
         expect: { result: "admit", reason: "on-chain", syncStale: false },
       };
     },
@@ -794,8 +890,9 @@ export const doorCases: DoorCase[] = [
       return {
         sc,
         qr: ticket(sc, 0, A, tillPromise),
-        deviceTime: sc.time - 30n * 60n - 1n,
-        expect: { result: "admit", reason: "on-chain", syncStale: true },
+        deviceTimeAtSync: sc.time - 30n * 60n - 1n,
+        latestBlockTime: sc.time + 2n,
+        expect: { result: "admit", reason: "on-chain", syncStale: true, clockWarning: true },
       };
     },
   },
@@ -983,4 +1080,191 @@ export const doorCases: DoorCase[] = [
       };
     },
   },
+  ...liveCases(),
 ];
+
+/** Live codes. The device time is the default one: the sync time plus 60 seconds. */
+function liveCases(): DoorCase[] {
+  const LIVE: DoorPolicy = { liveOnly: true, liveTolerance: 90n };
+  const dt = (sc: Scenario) => sc.time + 60n;
+  const owned = (name: string) => {
+    const sc = four(name);
+    sc.post([claim(sc, 0, A, TILL)]);
+    return sc;
+  };
+  return [
+    {
+      name: "live-code-on-chain",
+      about: "Live codes only: a fresh live code of the owner on chain is admitted; the verdict gives its time minus the device clock.",
+      run() {
+        const sc = owned(this.name);
+        return {
+          sc,
+          policy: LIVE,
+          qr: ticket(sc, 0, A, tillPromise, { liveAt: dt(sc) - 10n }),
+          expect: { result: "admit", reason: "on-chain", liveSkew: -10n },
+        };
+      },
+    },
+    {
+      name: "live-only-static-code",
+      about: "Live codes only: a static code is not refused, the holder is asked for the live code (amber).",
+      run() {
+        const sc = owned(this.name);
+        return { sc, policy: LIVE, qr: ticket(sc, 0, A, tillPromise), expect: { result: "retry", reason: "live-code-needed" } };
+      },
+    },
+    {
+      name: "live-code-out-of-date",
+      about: "Live codes only: a live code 91 seconds old is out of date under a 90-second tolerance.",
+      run() {
+        const sc = owned(this.name);
+        return {
+          sc,
+          policy: LIVE,
+          qr: ticket(sc, 0, A, tillPromise, { liveAt: dt(sc) - 91n }),
+          expect: { result: "retry", reason: "code-out-of-date", liveSkew: -91n },
+        };
+      },
+    },
+    {
+      name: "live-code-at-tolerance",
+      about: "Exactly 90 seconds old is inside the tolerance.",
+      run() {
+        const sc = owned(this.name);
+        return {
+          sc,
+          policy: LIVE,
+          qr: ticket(sc, 0, A, tillPromise, { liveAt: dt(sc) - 90n }),
+          expect: { result: "admit", reason: "on-chain", liveSkew: -90n },
+        };
+      },
+    },
+    {
+      name: "live-code-ahead",
+      about: "The tolerance counts either way: a code 91 seconds ahead of the device clock is out of date too.",
+      run() {
+        const sc = owned(this.name);
+        return {
+          sc,
+          policy: LIVE,
+          qr: ticket(sc, 0, A, tillPromise, { liveAt: dt(sc) + 91n }),
+          expect: { result: "retry", reason: "code-out-of-date", liveSkew: 91n },
+        };
+      },
+    },
+    {
+      name: "live-tolerance-from-policy",
+      about: "The tolerance is the pass's: under 30 seconds, a code 31 seconds old is out of date.",
+      run() {
+        const sc = owned(this.name);
+        return {
+          sc,
+          policy: { liveOnly: true, liveTolerance: 30n },
+          qr: ticket(sc, 0, A, tillPromise, { liveAt: dt(sc) - 31n }),
+          expect: { result: "retry", reason: "code-out-of-date", liveSkew: -31n },
+        };
+      },
+    },
+    {
+      name: "live-code-by-promise",
+      about: "Live codes only: a fresh live code with the till's promise admits an unclaimed slot by promise.",
+      run() {
+        const sc = four(this.name);
+        sc.post([]);
+        return {
+          sc,
+          policy: LIVE,
+          qr: ticket(sc, 1, A, tillPromise, { liveAt: dt(sc) }),
+          expect: { result: "admit", reason: "by-promise", liveSkew: 0n },
+        };
+      },
+    },
+    {
+      name: "old-live-code-policy-off",
+      about: "Live codes not required: an hour-old live code proves no less than a static code and is admitted.",
+      run() {
+        const sc = owned(this.name);
+        return {
+          sc,
+          qr: ticket(sc, 0, A, tillPromise, { liveAt: dt(sc) - 3600n }),
+          expect: { result: "admit", reason: "on-chain", liveSkew: -3600n },
+        };
+      },
+    },
+    {
+      name: "live-time-changed",
+      about: "A live code whose time was changed after signing: the signature recovers another address.",
+      run() {
+        const sc = owned(this.name);
+        return {
+          sc,
+          policy: LIVE,
+          qr: ticket(sc, 0, A, tillPromise, { liveAt: dt(sc) - 600n, shownAt: dt(sc) }),
+          expect: { result: "refuse", reason: "bad-signature", liveSkew: 0n },
+        };
+      },
+    },
+    {
+      name: "static-signature-as-live",
+      about: "A static code with a time added and the live bit set: a DoorPass signature is not a DoorPassLive one.",
+      run() {
+        const sc = owned(this.name);
+        return {
+          sc,
+          policy: LIVE,
+          qr: ticket(sc, 0, A, tillPromise, { liveAt: dt(sc), sigOf: "static" }),
+          expect: { result: "refuse", reason: "bad-signature", liveSkew: 0n },
+        };
+      },
+    },
+    {
+      name: "live-signature-as-static",
+      about: "A live code with its time and live bit removed: a DoorPassLive signature is not a DoorPass one.",
+      run() {
+        const sc = owned(this.name);
+        return {
+          sc,
+          qr: ticket(sc, 0, A, tillPromise, { sigOf: "live" }),
+          expect: { result: "refuse", reason: "bad-signature" },
+        };
+      },
+    },
+    {
+      name: "live-only-already-in",
+      about: "Live codes only: a slot already admitted answers already in, before any live-code check.",
+      run() {
+        const sc = owned(this.name);
+        return {
+          sc,
+          policy: LIVE,
+          admitted: [0],
+          qr: ticket(sc, 0, A, tillPromise, { liveAt: dt(sc) - 500n }),
+          expect: { result: "refuse", reason: "already-in", liveSkew: -500n },
+        };
+      },
+    },
+    {
+      name: "live-only-another-owner",
+      about: "Live codes only: the policy only holds back admissions, so a static code of a non-owner is still refused.",
+      run() {
+        const sc = owned(this.name);
+        return { sc, policy: LIVE, qr: ticket(sc, 0, B, tillPromise), expect: { result: "refuse", reason: "another-owner" } };
+      },
+    },
+    {
+      name: "live-only-refused",
+      about: "Live codes only: a counting refusal refuses a static code, never amber.",
+      run() {
+        const sc = owned(this.name);
+        return {
+          sc,
+          policy: LIVE,
+          refusals: [refusal(sc, 0, 0, ISS)],
+          qr: ticket(sc, 0, A, tillPromise),
+          expect: { result: "refuse", reason: "refused-by-organiser" },
+        };
+      },
+    },
+  ];
+}

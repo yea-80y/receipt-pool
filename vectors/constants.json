@@ -26,6 +26,7 @@
       "Entry": "Entry(bytes32 eventKey,bytes32 tag,uint8 kind,uint8 flags,address owner,bytes32 ref)",
       "Promise": "Promise(bytes32 eventKey,uint32 slot,uint32 epoch,address owner,bytes32 ref,uint64 expiresAt)",
       "DoorPass": "DoorPass(bytes32 eventKey,uint32 slot,address owner)",
+      "DoorPassLive": "DoorPassLive(bytes32 eventKey,uint32 slot,address owner,uint64 at)",
       "Refuse": "Refuse(bytes32 eventKey,uint32 slot,uint32 epoch)"
     },
     "typehashes": {
@@ -33,6 +34,7 @@
       "Entry": "0xef4633ee78b76ba4ada7864945cbfe07b861a8362c4541fb76d6758a73b83c0e",
       "Promise": "0xc8f1d7ef15586a72111ca151a55c264482db4ce0b29707e68e705e3c90ee6f47",
       "DoorPass": "0xee96cf4df03bd7ec09d2741f915edf0b19edbe825d10cc9568a60b667040d79d",
+      "DoorPassLive": "0xcb62a861cc6dfe26fc9b8097f9eb0ced29c7c32deaf6485b7ac0badc38695231",
       "Refuse": "0x5d45bdd62060449aea1237c90d0dedcb65987f816d654d53a3d79159df64ccca"
     },
     "testDomain": {
@@ -52,6 +54,10 @@
     "bmtDepth": 7,
     "qr": 94,
     "qrWithPromise": 202,
+    "qrLive": 102,
+    "qrLiveWithPromise": 210,
+    "record": 64,
+    "recordsPerPage": 64,
     "termsMax": 8192
   },
   "kinds": {
@@ -81,7 +87,8 @@
   "stampOffset": 0,
   "qr": {
     "version": 1,
-    "partPromise": 1
+    "partPromise": 1,
+    "partLive": 2
   },
   "secp256k1": {
     "n": "0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",

@@ -19,7 +19,9 @@ root and evaluates the batches it is given: which of them are final is the calle
   - `entry.ts` 160-byte entries (synthetic IV, keystream) · `eip712.ts`, `sig.ts` signed types, strict EIP-2098
   - `terms.ts` TermsV1 canonical encoding, schema from raw bytes, validity
   - `batch.ts` 4,000-byte batches as Swarm chunks (BMT) · `stream.ts` the `acc` fingerprint · `stamp.ts` timestamps
-  - `qr.ts` the ticket QR payload · `reader.ts` the reader rule · `door.ts` scanner checks for one lead device
+  - `qr.ts` the ticket QR payload, `base45.ts` its text form · `records.ts` batch records and record pages
+  - `reader.ts` the reader rule, resumable · `checkpoint.ts` a reader's state as bytes · `door.ts` scanner checks
+    for one lead device
 - `vectors/` - frozen test vectors (JSON). Every key in them is a TEST key derived from a public label.
 - `scripts/gen-vectors.ts` - regenerates the vectors; refuses to write a reader or door case whose
   result differs from its hand-written expectation (`scripts/lib/*-cases.ts`).

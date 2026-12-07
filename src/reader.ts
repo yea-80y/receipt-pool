@@ -3,6 +3,7 @@
 // readers given the same inputs must agree on every state.
 
 import { assertLength, equal, isZero, toHex, type Bytes } from "./bytes.ts";
+import { H, keccak256, u256 } from "./hash.ts";
 import { RETURN_ADDRESS, ZERO_ADDRESS } from "./domains.ts";
 import { entryDigest } from "./eip712.ts";
 import { ENTRY_SIZE, FLAG_LOCKED, FLAGS_RESERVED_MASK, KIND, openEntry } from "./entry.ts";
@@ -32,6 +33,11 @@ export interface AccountKey {
   fromBatch: number;
 }
 
+/** Pin of one terms version: keccak256(abi.encode(keccak256(terms), fromBatch, time)). */
+export function versionPin(v: RegistryVersion): Bytes {
+  return H(keccak256(v.terms), u256(v.fromBatch), u256(v.time));
+}
+
 /** What the registry holds for one event, read at one block. */
 export interface EventSnapshot {
   chainId: bigint;
@@ -58,7 +64,10 @@ export interface ReadInput {
   event: EventSnapshot;
   /** stream.count() at the same block as the snapshot: batches 0..count-1 exist. */
   count: number;
-  /** Every batch with index in [versions[0].fromBatch, count), in index order. Earlier ones are ignored. */
+  /**
+   * Every batch with index in [versions[0].fromBatch, count), in index order; when resuming from a
+   * checkpoint, every batch in [its count, count). Earlier ones are ignored.
+   */
   batches: StreamBatch[];
   /** Slot openings the reader holds, already checked against the root (verifySlotOpening / deriveEvent). */
   slots: SlotOpening[];
@@ -108,7 +117,44 @@ export interface ReadResult {
   cancelled: boolean;
   cancelledFromBatch: number;
   slots: SlotResult[];
+  /** Entries applied by this call (a resumed read lists only those at or after its checkpoint). */
   applied: AppliedEntry[];
+  /** What a later read resumes from; null when a batch was missing. */
+  resume: ReaderState | null;
+}
+
+/**
+ * A reader's state after batches [0, count): enough to resume and get exactly what a full read gives.
+ * It is trusted state: whoever stores it authenticates it (never under a key derived from the event's
+ * slot secrets).
+ */
+export interface ReaderState {
+  chainId: bigint;
+  pool: Bytes;
+  eventKey: Bytes;
+  N: number;
+  root: Bytes;
+  count: number;
+  /** versionPin of every version with fromBatch < count, in order. */
+  versionPins: Bytes[];
+  /** Every account key with fromBatch < count, in order. */
+  keys: AccountKey[];
+  groups: ReaderGroupState[];
+}
+
+export interface ReaderGroupState {
+  rep: number;
+  members: number[];
+  state: SlotState;
+  lastTouch: number | null;
+}
+
+/** A checkpoint that does not belong to this event's history as read now. Never silently replaced. */
+export class CheckpointMismatch extends Error {
+  constructor(what: string) {
+    super(`checkpoint does not match: ${what}`);
+    this.name = "CheckpointMismatch";
+  }
 }
 
 interface Group {
@@ -134,7 +180,7 @@ function initialState(): SlotState {
   return { n: 0, v: 0, status: "unclaimed", owner: ZERO_ADDRESS, flags: 0 };
 }
 
-function validateInput(input: ReadInput): void {
+function validateInput(input: ReadInput, resumeAt: number | null): void {
   const { event, count } = input;
   assertLength(event.eventKey, 32, "eventKey");
   assertLength(event.root, 32, "root");
@@ -156,10 +202,15 @@ function validateInput(input: ReadInput): void {
     prev = k.fromBatch;
   }
   const start = event.versions[0]!.fromBatch;
-  const needed = input.batches.filter((b) => b.index >= start);
-  if (needed.length !== count - start) throw new Error(`need batches ${start}..${count - 1}, got ${needed.length}`);
+  if (resumeAt !== null) {
+    if (resumeAt < start) throw new CheckpointMismatch("it is from before the event's first version");
+    if (resumeAt > count) throw new CheckpointMismatch("it covers more batches than the stream holds");
+  }
+  const first = resumeAt ?? start;
+  const needed = input.batches.filter((b) => b.index >= first);
+  if (needed.length !== count - first) throw new Error(`need batches ${first}..${count - 1}, got ${needed.length}`);
   needed.forEach((b, k) => {
-    if (b.index !== start + k) throw new Error("batches not contiguous and in order");
+    if (b.index !== first + k) throw new Error("batches not contiguous and in order");
   });
   const seen = new Set<number>();
   for (const s of input.slots) {
@@ -257,8 +308,13 @@ export function applyRule(
   return null;
 }
 
-export function readEvent(input: ReadInput): ReadResult {
-  validateInput(input);
+/**
+ * Reads one event. With `from`, resumes from a checkpoint a full read of an earlier head produced: the
+ * batches before `from.count` are not needed, and the result is what a full read of this input gives.
+ * Throws CheckpointMismatch when the checkpoint does not belong to this event's history.
+ */
+export function readEvent(input: ReadInput, from?: ReaderState): ReadResult {
+  validateInput(input, from ? from.count : null);
   const { event, count } = input;
   const ctx: StreamContext = { chainId: event.chainId, pool: event.pool };
   const start = event.versions[0]!.fromBatch;
@@ -310,6 +366,7 @@ export function readEvent(input: ReadInput): ReadResult {
     byHash.set(h, g);
     groups.push(g);
   }
+  if (from) restore(from, input, groups);
 
   // Awaited tags -> (group, family).
   const awaited = new Map<string, { g: Group; family: "holder" | "org" }>();
@@ -336,7 +393,7 @@ export function readEvent(input: ReadInput): ReadResult {
   const applied: AppliedEntry[] = [];
   let missingFrom: number | null = null;
   const stopAt = eventUnsupportedFrom === null ? count : Math.min(count, eventUnsupportedFrom);
-  let b = start;
+  let b = from ? Math.min(from.count, stopAt) : start;
   const batchByIndex = new Map(input.batches.map((x) => [x.index, x]));
 
   for (; b < stopAt; b++) {
@@ -401,6 +458,26 @@ export function readEvent(input: ReadInput): ReadResult {
   }
   slots.sort((x, y) => x.index - y.index);
 
+  const resume: ReaderState | null =
+    missingFrom !== null
+      ? null
+      : {
+          chainId: event.chainId,
+          pool: event.pool,
+          eventKey: event.eventKey,
+          N: event.N,
+          root: event.root,
+          count,
+          versionPins: event.versions.filter((v) => v.fromBatch < count).map(versionPin),
+          keys: event.keys.filter((k) => k.fromBatch < count).map((k) => ({ key: k.key, fromBatch: k.fromBatch })),
+          groups: groups.map((g) => ({
+            rep: g.rep,
+            members: [...g.members],
+            state: { ...g.state, owner: g.state.owner.slice() },
+            lastTouch: g.lastTouch,
+          })),
+        };
+
   return {
     start,
     evaluatedTo: b,
@@ -410,5 +487,45 @@ export function readEvent(input: ReadInput): ReadResult {
     cancelledFromBatch: event.cancelledFromBatch,
     slots,
     applied,
+    resume,
   };
+}
+
+/**
+ * Puts a checkpoint's slot states back. The history before the checkpoint must be the same: the same
+ * event, every version and key with fromBatch < its count unchanged, and the same slot openings.
+ * Versions and keys from its count on are new and apply as in a full read.
+ */
+function restore(from: ReaderState, input: ReadInput, groups: Group[]): void {
+  const ev = input.event;
+  if (
+    from.chainId !== ev.chainId ||
+    !equal(from.pool, ev.pool) ||
+    !equal(from.eventKey, ev.eventKey) ||
+    from.N !== ev.N ||
+    !equal(from.root, ev.root)
+  ) {
+    throw new CheckpointMismatch("another event");
+  }
+  const pins = ev.versions.filter((v) => v.fromBatch < from.count).map(versionPin);
+  if (pins.length !== from.versionPins.length || pins.some((p, k) => !equal(p, from.versionPins[k]!))) {
+    throw new CheckpointMismatch("terms versions before it differ");
+  }
+  const keys = ev.keys.filter((k) => k.fromBatch < from.count);
+  if (
+    keys.length !== from.keys.length ||
+    keys.some((k, j) => !equal(k.key, from.keys[j]!.key) || k.fromBatch !== from.keys[j]!.fromBatch)
+  ) {
+    throw new CheckpointMismatch("account keys before it differ");
+  }
+  if (groups.length !== from.groups.length) throw new CheckpointMismatch("other slot openings");
+  groups.forEach((g, k) => {
+    const s = from.groups[k]!;
+    if (s.rep !== g.rep || s.members.length !== g.members.length || s.members.some((m, j) => m !== g.members[j])) {
+      throw new CheckpointMismatch("other slot openings");
+    }
+    if (s.lastTouch !== null && s.lastTouch >= from.count) throw new CheckpointMismatch("a slot touched after it");
+    g.state = { ...s.state, owner: s.state.owner.slice() };
+    g.lastTouch = s.lastTouch;
+  });
 }

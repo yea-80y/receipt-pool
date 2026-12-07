@@ -30,6 +30,7 @@ import {
   domain,
   domainSeparator,
   doorPassDigest,
+  doorPassLiveDigest,
   encodeTerms,
   entryDigest,
   eventKey,
@@ -172,6 +173,22 @@ test("EIP-712 digests match viem's hashTypedData", () => {
         ],
       },
       message: { eventKey: hx(ek), slot: 9, owner: hx(K.holderB.addr) },
+    }),
+  );
+  assert.equal(
+    toHex(doorPassLiveDigest(CTX, { eventKey: ek, slot: 9, owner: K.holderB.addr, at: 1_800_000_123n })),
+    hashTypedData({
+      domain: dom,
+      primaryType: "DoorPassLive",
+      types: {
+        DoorPassLive: [
+          { name: "eventKey", type: "bytes32" },
+          { name: "slot", type: "uint32" },
+          { name: "owner", type: "address" },
+          { name: "at", type: "uint64" },
+        ],
+      },
+      message: { eventKey: hx(ek), slot: 9, owner: hx(K.holderB.addr), at: 1_800_000_123n },
     }),
   );
   assert.equal(

@@ -3,10 +3,18 @@
 // signers come only from what the door pass pins or the organiser accepted on the device.
 
 import { equal, type Bytes } from "./bytes.ts";
-import { H, keccak256, u256 } from "./hash.ts";
-import { recoverDoorPass, recoverPromise, recoverRefuse, type RefuseMessage } from "./eip712.ts";
+import { recoverDoorPass, recoverDoorPassLive, recoverPromise, recoverRefuse, type RefuseMessage } from "./eip712.ts";
 import { decodeTicketQr } from "./qr.ts";
-import { readEvent, type AccountKey, type EventSnapshot, type ReadResult, type RegistryVersion, type StreamBatch } from "./reader.ts";
+import {
+  readEvent,
+  versionPin,
+  type AccountKey,
+  type EventSnapshot,
+  type ReadResult,
+  type ReaderState,
+  type RegistryVersion,
+  type StreamBatch,
+} from "./reader.ts";
 import { SCOPE, checkTerms, classOf, delegateLimit, type TermsV1 } from "./terms.ts";
 import { classIdOf, type SlotOpening } from "./slots.ts";
 import type { StreamContext } from "./tags.ts";
@@ -31,11 +39,6 @@ export interface DoorPins {
   keys: AccountKey[];
 }
 
-/** Pin of one terms version: keccak256(abi.encode(keccak256(terms), fromBatch, time)). */
-export function versionPin(v: RegistryVersion): Bytes {
-  return H(keccak256(v.terms), u256(v.fromBatch), u256(v.time));
-}
-
 export interface SignedRefuse {
   message: RefuseMessage;
   sig: Bytes;
@@ -49,9 +52,30 @@ export interface DoorSync {
   batches: StreamBatch[];
   /** Time of the finalised block the sync read. */
   syncTime: bigint;
+  /** The device clock when it synced. */
+  deviceTimeAtSync: bigint;
+  /** Time of the latest block both operators showed at sync (only to check the device clock); null if none. */
+  latestBlockTime: bigint | null;
 }
 
-export type VerdictResult = "admit" | "refuse" | "cannot-confirm";
+/**
+ * The door's own policy, set from the pass and changeable by the organiser on the lead device. Nothing
+ * here can admit a ticket the checks refuse; it can only hold back an admission.
+ */
+export interface DoorPolicy {
+  /** Admit only live codes; a static code gets "live code needed". */
+  liveOnly: boolean;
+  /** How far a live code's time may be from the device clock, either way, in seconds. */
+  liveTolerance: bigint;
+}
+
+export const DEFAULT_DOOR_POLICY: DoorPolicy = { liveOnly: false, liveTolerance: 90n };
+
+/**
+ * admit: green. refuse: red. cannot-confirm: grey, staff decide. retry: amber, the holder can show
+ * another code (a live one, or a fresh one); never an admission attempt.
+ */
+export type VerdictResult = "admit" | "refuse" | "cannot-confirm" | "retry";
 
 export type VerdictReason =
   | "on-chain"
@@ -66,7 +90,9 @@ export type VerdictReason =
   | "bad-signature"
   | "refused-by-organiser"
   | "another-owner"
-  | "already-in";
+  | "already-in"
+  | "live-code-needed"
+  | "code-out-of-date";
 
 export interface Verdict {
   result: VerdictResult;
@@ -74,12 +100,21 @@ export interface Verdict {
   slot: number | null;
   /** Annotations every verdict carries. */
   listNotFinal: boolean;
+  /** At sync, the finalised block was more than 30 minutes from the device clock. */
   syncStale: boolean;
+  /** Seconds since the device synced, by its own clock. */
+  syncAge: bigint;
+  /** At sync, the device clock was more than 30 seconds from the latest block's time. */
+  clockWarning: boolean;
   eventChanged: boolean;
+  /** For a live code: its time minus the device clock, in seconds. */
+  liveSkew: bigint | null;
 }
 
-/** More than this between the finalised block's time and the device clock: "cannot confirm this is current". */
+/** More than this between the finalised block's time and the device clock at sync: "cannot confirm this is current". */
 export const SYNC_STALE_SECONDS = 30n * 60n;
+/** More than this between the device clock and the latest block's time at sync: "check this device's clock". */
+export const CLOCK_WARNING_SECONDS = 30n;
 
 export interface DoorView {
   pins: DoorPins;
@@ -101,7 +136,19 @@ export interface DoorView {
   snapshot: { read: ReadResult; terms: TermsV1 | null; termsTime: bigint; currentKey: Bytes | null };
   cancelled: boolean;
   syncTime: bigint;
+  deviceTimeAtSync: bigint;
+  latestBlockTime: bigint | null;
   slots: Map<number, SlotOpening>;
+}
+
+/**
+ * Checkpoints to resume from: the read under the accepted versions and keys, and (when they differ)
+ * the read under everything the chain showed. Both come from an earlier view's `read.resume` and
+ * `snapshot.read.resume`.
+ */
+export interface DoorResume {
+  pinned: ReaderState;
+  shown?: ReaderState;
 }
 
 function pinnedPrefix<T>(chain: T[], pins: T[], same: (a: T, b: T) => boolean): number {
@@ -114,7 +161,7 @@ function pinnedPrefix<T>(chain: T[], pins: T[], same: (a: T, b: T) => boolean): 
  * Builds the door's view from a sync. Only pinned versions and keys are used. A registry change
  * the pins do not cover is reported (unpinnedFrom) and never used until the organiser accepts it.
  */
-export function buildDoorView(pins: DoorPins, sync: DoorSync, slots: SlotOpening[]): DoorView {
+export function buildDoorView(pins: DoorPins, sync: DoorSync, slots: SlotOpening[], resume?: DoorResume): DoorView {
   const ev = sync.event;
   // Every opening: a duplicate slotHash is read through the event's lowest index, which a subset could miss.
   if (slots.length !== pins.N) throw new Error("the door needs every slot's opening");
@@ -152,13 +199,16 @@ export function buildDoorView(pins: DoorPins, sync: DoorSync, slots: SlotOpening
   };
   const versions = ev.versions.slice(0, pv);
   const keys = ev.keys.slice(0, pk);
-  const read = readEvent({ event: { ...ev, versions, keys }, count: sync.count, batches: sync.batches, slots });
+  const read = readEvent({ event: { ...ev, versions, keys }, count: sync.count, batches: sync.batches, slots }, resume?.pinned);
   const pinned = termsOf(versions, keys);
   // A key the pass pins and the sync does not show yet is still the organiser's accepted key.
   if (pins.keys.length > pk) pinned.currentKey = pins.keys[pins.keys.length - 1]!.key;
   const showsMore = pv < ev.versions.length || pk < ev.keys.length;
   const snapshot = showsMore
-    ? { read: readEvent({ event: ev, count: sync.count, batches: sync.batches, slots }), ...termsOf(ev.versions, ev.keys) }
+    ? {
+        read: readEvent({ event: ev, count: sync.count, batches: sync.batches, slots }, resume?.shown ?? resume?.pinned),
+        ...termsOf(ev.versions, ev.keys),
+      }
     : { read, ...pinned };
   return {
     pins,
@@ -170,6 +220,8 @@ export function buildDoorView(pins: DoorPins, sync: DoorSync, slots: SlotOpening
     snapshot,
     cancelled: ev.cancelled,
     syncTime: sync.syncTime,
+    deviceTimeAtSync: sync.deviceTimeAtSync,
+    latestBlockTime: sync.latestBlockTime,
     slots: new Map(slots.map((s) => [s.index, s])),
   };
 }
@@ -221,9 +273,11 @@ function refusalCounts(
 export function checkTicket(
   view: DoorView,
   qrBytes: Bytes,
-  opts: { deviceTime: bigint; refusals: SignedRefuse[]; admitted: ReadonlySet<number> },
+  opts: { deviceTime: bigint; refusals: SignedRefuse[]; admitted: ReadonlySet<number>; policy?: DoorPolicy },
 ): Verdict {
   const { deviceTime } = opts;
+  const policy = opts.policy ?? DEFAULT_DOOR_POLICY;
+  const abs = (x: bigint) => (x < 0n ? -x : x);
   // Under an unpinned change the later cut-off of the two views; terms that are not VALID, or a version the sync
   // does not show, give no cut-off, so the list cannot be final. The note only ever adds caution.
   const pinnedCutoff = view.terms?.transferCutoff ?? 0n;
@@ -231,17 +285,21 @@ export function checkTicket(
   const transferCutoff = shownCutoff > pinnedCutoff ? shownCutoff : pinnedCutoff;
   const cutoffUnknown =
     view.terms === null || view.hidden || (view.unpinnedFrom !== null && view.snapshot.terms === null);
+  // Facts of the sync, kept with it: a door that goes offline after syncing does not turn every verdict grey.
   const notes = {
     listNotFinal: cutoffUnknown || !(view.syncTime > transferCutoff),
-    syncStale:
-      (deviceTime > view.syncTime ? deviceTime - view.syncTime : view.syncTime - deviceTime) > SYNC_STALE_SECONDS,
+    syncStale: abs(view.deviceTimeAtSync - view.syncTime) > SYNC_STALE_SECONDS,
+    syncAge: deviceTime - view.deviceTimeAtSync,
+    clockWarning: view.latestBlockTime !== null && abs(view.deviceTimeAtSync - view.latestBlockTime) > CLOCK_WARNING_SECONDS,
     eventChanged: view.unpinnedFrom !== null,
   };
+  let liveSkew: bigint | null = null;
   const verdict = (result: VerdictResult, reason: VerdictReason, slot: number | null): Verdict => ({
     result,
     reason,
     slot,
     ...notes,
+    liveSkew,
   });
 
   // (1) Shape.
@@ -249,6 +307,7 @@ export function checkTicket(
   if (!dec.ok) return verdict("refuse", "unreadable", null);
   const qr = dec.qr;
   const slot = qr.slot;
+  if (qr.liveAt !== null) liveSkew = qr.liveAt - deviceTime;
 
   // (2) Event, slot, cancel, class supported.
   if (!equal(qr.eventKeyPrefix, view.pins.eventKey.slice(0, 4))) return verdict("refuse", "other-event", slot);
@@ -267,7 +326,12 @@ export function checkTicket(
 
   // (3) Signatures.
   const ek = view.pins.eventKey;
-  const passSigner = recoverDoorPass(view.ctx, { eventKey: ek, slot, owner: qr.owner }, qr.doorPassSig);
+  // A live code is signed as DoorPassLive over its own time: a static signature with a time added, or a
+  // live signature with its time removed, recovers another address.
+  const passSigner =
+    qr.liveAt !== null
+      ? recoverDoorPassLive(view.ctx, { eventKey: ek, slot, owner: qr.owner, at: qr.liveAt }, qr.doorPassSig)
+      : recoverDoorPass(view.ctx, { eventKey: ek, slot, owner: qr.owner }, qr.doorPassSig);
   if (!passSigner || !equal(passSigner, qr.owner)) return verdict("refuse", "bad-signature", slot);
   let promiseSigner: Bytes | null = null;
   if (qr.promise) {
@@ -285,8 +349,14 @@ export function checkTicket(
     refusalCounts(view, view.snapshot, opts.refusals, slot, epoch, deviceTime, promiseSigner, promiseEpoch);
   const touchedSinceUnpinned =
     view.unpinnedFrom !== null && result.lastTouch !== null && result.lastTouch >= view.unpinnedFrom;
+  // The live-code policy only ever holds back an admission; it never turns a refusal into anything else.
+  // With live codes not required, an old live code proves no less than a static one.
   const admit = (reason: "on-chain" | "by-promise"): Verdict => {
     if (opts.admitted.has(result.group)) return verdict("refuse", "already-in", slot);
+    if (policy.liveOnly) {
+      if (qr.liveAt === null) return verdict("retry", "live-code-needed", slot);
+      if (abs(qr.liveAt - deviceTime) > policy.liveTolerance) return verdict("retry", "code-out-of-date", slot);
+    }
     return verdict("admit", reason, slot);
   };
 
@@ -359,9 +429,12 @@ export function checkTicket(
 /** One lead device: keeps its own admissions. */
 export class Door {
   private admitted = new Set<number>();
-  constructor(public view: DoorView) {}
+  constructor(
+    public view: DoorView,
+    public policy: DoorPolicy = DEFAULT_DOOR_POLICY,
+  ) {}
   scan(qr: Bytes, deviceTime: bigint, refusals: SignedRefuse[] = []): Verdict {
-    const v = checkTicket(this.view, qr, { deviceTime, refusals, admitted: this.admitted });
+    const v = checkTicket(this.view, qr, { deviceTime, refusals, admitted: this.admitted, policy: this.policy });
     if (v.result === "admit" && v.slot !== null) {
       const r = this.view.read.slots.find((s) => s.index === v.slot);
       if (r) this.admitted.add(r.group);

@@ -6,6 +6,8 @@ import sys
 import time
 
 from receipt_pool import chunk_address, raw_schema, read, recover_compact, terms_valid_bytes
+from receipt_pool.formats import (acc_next, base45_decode, base45_encode, decode_qr, encode_record,
+                                  record_page_address)
 
 VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "vectors")
 
@@ -84,6 +86,49 @@ def main():
     got = "0x" + chunk_address(bytes(4000)).hex()
     tally.check("batch.json", "zeroBatchRoot", got == batch["zeroBatchRoot"],
                 f"got {got}, want {batch['zeroBatchRoot']}")
+
+    qr = load("qr.json")
+    for c in qr["valid"]:
+        q = decode_qr(hexb(c["bytes"]))
+        f = c["fields"]
+        got = q and {
+            "eventKeyPrefix": "0x" + q["eventKeyPrefix"].hex(),
+            "slot": q["slot"],
+            "owner": "0x" + q["owner"].hex(),
+            "doorPassSig": "0x" + q["sig"].hex(),
+            "promise": q["promise"] and {
+                "epoch": q["promise"]["epoch"],
+                "ref": "0x" + q["promise"]["ref"].hex(),
+                "expiresAt": str(q["promise"]["expiresAt"]),
+                "sig": "0x" + q["promise"]["sig"].hex(),
+            },
+            "liveAt": None if q["liveAt"] is None else str(q["liveAt"]),
+        }
+        diff = first_difference(c["name"], got, f) if got else "refused"
+        tally.check("qr.json", c["name"], diff is None, diff)
+        tally.check("qr.json", c["name"] + " text", base45_encode(hexb(c["bytes"])) == c["text"]
+                    and base45_decode(c["text"]) == hexb(c["bytes"]), c["text"])
+    for c in qr["invalid"]:
+        tally.check("qr.json", c["name"], decode_qr(hexb(c["bytes"])) is None, "accepted")
+    for x in qr["base45"]["valid"]:
+        tally.check("qr.json", x["text"], base45_encode(hexb(x["bytes"])) == x["text"]
+                    and base45_decode(x["text"]) == hexb(x["bytes"]), x["bytes"])
+    for t in qr["base45"]["invalidText"]:
+        tally.check("qr.json", t, base45_decode(t) is None, "accepted")
+
+    rec = load("records.json")
+    acc = bytes(32)
+    encoded = []
+    for k, r in enumerate(rec["records"]):
+        args = (hexb(r["root"]), hexb(r["poster"]), int(r["time"]), int(r["blockNumber"]))
+        acc = acc_next(acc, *args)
+        encoded.append(encode_record(*args))
+        tally.check("records.json", f"acc {k}", "0x" + acc.hex() == r["acc"], "0x" + acc.hex())
+    for p in rec["pages"]:
+        page = b"".join(encoded[64 * p["index"]:64 * p["index"] + 64])
+        tally.check("records.json", f"page {p['index']}", "0x" + page.hex() == p["bytes"], "bytes differ")
+        got = "0x" + record_page_address(page).hex()
+        tally.check("records.json", f"page {p['index']} address", got == p["address"], got)
 
     failed = 0
     for file, (p, f) in tally.files.items():

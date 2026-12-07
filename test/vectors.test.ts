@@ -19,11 +19,22 @@ import {
   checkTerms,
   checkTicket,
   chunkAddress,
+  base45Decode,
+  base45Encode,
+  decodeRecords,
   decodeTicketQr,
   domain,
   domainSeparator,
   doorPassDigest,
+  doorPassLiveDigest,
+  doorPassLiveStructHash,
   doorPassStructHash,
+  encodeRecordPage,
+  recordPageAddress,
+  recoverDoorPassLive,
+  ticketQrFromText,
+  ticketQrText,
+  verifyRecordsFrom,
   encodePt,
   encodeTerms,
   encodeTicketQr,
@@ -63,6 +74,7 @@ import {
 import {
   openingsFromJson,
   pinsFromJson,
+  policyFromJson,
   readInputFromJson,
   readResultToJson,
   refusalsFromJson,
@@ -145,7 +157,7 @@ test("signatures: the strict rule", () => {
   }
 });
 
-test("typed data: Entry, Promise, DoorPass, Refuse", () => {
+test("typed data: Entry, Promise, DoorPass, DoorPassLive, Refuse", () => {
   const v = load("typed-data.json");
   const ctx = { chainId: BigInt(v.domain.chainId), pool: b(v.domain.verifyingContract) };
   assert.equal(h(domainSeparator(ctx)), v.domainSeparator);
@@ -164,6 +176,11 @@ test("typed data: Entry, Promise, DoorPass, Refuse", () => {
   assert.equal(h(doorPassStructHash(dm)), v.DoorPass.structHash);
   assert.equal(h(doorPassDigest(ctx, dm)), v.DoorPass.digest);
   assert.equal(h(recoverDoorPass(ctx, dm, b(v.DoorPass.sig))!), v.signer);
+  const l = v.DoorPassLive.message;
+  const lm = { eventKey: b(l.eventKey), slot: l.slot, owner: b(l.owner), at: BigInt(l.at) };
+  assert.equal(h(doorPassLiveStructHash(lm)), v.DoorPassLive.structHash);
+  assert.equal(h(doorPassLiveDigest(ctx, lm)), v.DoorPassLive.digest);
+  assert.equal(h(recoverDoorPassLive(ctx, lm, b(v.DoorPassLive.sig))!), v.signer);
   const r = v.Refuse.message;
   const rm = { eventKey: b(r.eventKey), slot: r.slot, epoch: r.epoch };
   assert.equal(h(refuseStructHash(rm)), v.Refuse.structHash);
@@ -284,16 +301,46 @@ test("qr: payload layout and check (1)", () => {
       assert.equal(d.qr.promise!.expiresAt.toString(), f.promise.expiresAt);
       assert.equal(h(d.qr.promise!.sig), f.promise.sig);
     }
+    assert.equal(d.qr.liveAt === null ? null : d.qr.liveAt.toString(), f.liveAt, c.name);
     const again = encodeTicketQr({
       eventKey: concat32(b(f.eventKeyPrefix)),
       slot: f.slot,
       owner: b(f.owner),
       doorPassSig: b(f.doorPassSig),
       promise: f.promise && { epoch: f.promise.epoch, ref: b(f.promise.ref), expiresAt: BigInt(f.promise.expiresAt), sig: b(f.promise.sig) },
+      liveAt: f.liveAt === null ? null : BigInt(f.liveAt),
     });
     assert.equal(h(again), c.bytes);
+    assert.equal(ticketQrText(b(c.bytes)), c.text, c.name);
+    assert.equal(h(ticketQrFromText(c.text)!), c.bytes, c.name);
   }
   for (const c of v.invalid) assert.equal(decodeTicketQr(b(c.bytes)).ok, false, c.name);
+  for (const x of v.base45.valid) {
+    assert.equal(base45Encode(b(x.bytes)), x.text);
+    assert.equal(h(base45Decode(x.text)!), x.bytes);
+  }
+  for (const t of v.base45.invalidText) assert.equal(base45Decode(t), null, t);
+});
+
+test("records: 64-byte batch records, pages and the fingerprint", () => {
+  const v = load("records.json");
+  const recs = v.records.map((r: any) => ({
+    root: b(r.root),
+    poster: b(r.poster),
+    time: BigInt(r.time),
+    blockNumber: BigInt(r.blockNumber),
+  }));
+  const chain = accChain(recs);
+  v.records.forEach((r: any, k: number) => assert.equal(h(chain[k]!), r.acc));
+  const pages = [recs.slice(0, 64), recs.slice(64)];
+  v.pages.forEach((p: any, k: number) => {
+    assert.equal(h(encodeRecordPage(pages[k]!)), p.bytes);
+    assert.equal(h(recordPageAddress(b(p.bytes))), p.address);
+    assert.deepEqual(decodeRecords(b(p.bytes))!.map((r) => h(r.root)), pages[k]!.map((r: any) => h(r.root)));
+  });
+  const head = { count: recs.length, acc: b(v.records[recs.length - 1].acc) };
+  assert.ok(verifyRecordsFrom({ count: 0, acc: new Uint8Array(32) }, recs, head));
+  assert.ok(verifyRecordsFrom({ count: 64, acc: b(v.records[63].acc) }, recs.slice(64), head));
 });
 
 function concat32(prefix: Uint8Array): Uint8Array {
@@ -318,6 +365,7 @@ test("door: every case", () => {
       deviceTime: BigInt(c.deviceTime),
       refusals: refusalsFromJson(c.refusals),
       admitted: new Set(c.admitted),
+      policy: policyFromJson(c.policy),
     });
     assert.deepEqual(verdictToJson(verdict), c.verdict, c.name);
   }

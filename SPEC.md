@@ -95,26 +95,34 @@ Promise(bytes32 eventKey,uint32 slot,uint32 epoch,address owner,bytes32 ref,uint
         signed by a till (epoch 0 only), the account's key, or (epoch >= 1) a delegate with REISSUE. epoch = 0 for
         a first sale, otherwise the epoch the reissue will produce. expiresAt = the door-close time, capped by
         notAfter.
-DoorPass(bytes32 eventKey,uint32 slot,address owner)            signed by the owner key; a static QR in v1.
+DoorPass(bytes32 eventKey,uint32 slot,address owner)            signed by the owner key: a static code.
+DoorPassLive(bytes32 eventKey,uint32 slot,address owner,uint64 at)
+        signed by the owner key at unix time `at`, again every few seconds on the holder's device: a live code.
 Refuse(bytes32 eventKey,uint32 slot,uint32 epoch)               signed by the account's key, a delegate with VOID,
         or the till that signed the promise. A door may take it from any channel; it can only refuse.
 ```
 
-**Ticket QR payload** (the payload bytes; the QR mode that carries them is fixed once scans from screens and paper
-are tested; 94 bytes, or 202 with a promise; every ticket should carry its promise):
+**Ticket QR payload** (94 bytes; 202 with a promise; 102 as a live code; 210 as a live code with a promise; every
+ticket should carry its promise):
 ```
 0        version = 1
-1        parts: bit 0 = promise present; other bits 0
+1        parts: bit 0 = promise present; bit 1 = live code; other bits 0
 2-5      first 4 bytes of eventKey (picks the event on a multi-event scanner; not trusted)
 6-9      slot (uint32, big-endian)
 10-29    owner
-30-93    DoorPass signature by owner (EIP-2098)
+30-93    the owner's signature (EIP-2098): DoorPass, or DoorPassLive when bit 1 is set
 -- if promise present --
 94-97    epoch (uint32, big-endian)
 98-129   ref
 130-137  expiresAt (uint64, big-endian)
 138-201  Promise signature (EIP-2098)
+-- if live code (always last) --
++0-7     at (uint64, big-endian): the time the owner signed this code
 ```
+A QR carries the payload as base45 text (RFC 9285) in QR alphanumeric mode: a scanner that hands back text keeps
+every byte. (Proposed; confirmed by the scan test from screens and paper.) A static code works for as long as the
+ticket does; a live code is the owner key's fresh signature over its own time, so a copy of it stops working once
+the door's tolerance has passed (§7).
 
 **Batch.** 25 entries = 4,000 bytes. `root = keccak256(span || bmtRoot)`, span = 4000 as 8-byte little-endian,
 bmtRoot over the payload zero-padded to 4,096 bytes, 32-byte segments, pairwise keccak256: Swarm's content-addressed
@@ -122,6 +130,12 @@ chunk address. One 32-byte segment is proved inside a batch by a BMT path of dep
 depth. A stamp is proved by its tag segment (segment 5 x offset). A ticket entry is proved by its five segments: the
 tag segment alone proves only that the tag is there. Swarm copies go through `POST /chunks` (span + payload), never
 `/bytes`.
+
+**Batch record** (64 bytes) = `root (32) || poster (20) || time (uint48, big-endian) || blockNumber (uint48,
+big-endian)`: what the stream stores for a batch, as its `records` view returns it and a mirror publishes it. A
+**record page** holds the records of batches 64k to 64k + 63 in order: up to 4,096 bytes, one Swarm chunk
+(span = its length), so a full page is exactly the bytes `records(64k, 64)` returns. Records are never trusted for
+their source: a reader rebuilds `acc` over them from a pair (count, acc) it trusts and compares with `head()`.
 
 **Terms** = the canonical ABI encoding of (P):
 ```
@@ -183,12 +197,15 @@ post(bytes payload)
   batches.push({ root, poster: msg.sender, time: uint48(block.timestamp), blockNumber: uint48(block.number) })
   acc = keccak256(abi.encode(acc, root, msg.sender, uint48(block.timestamp), uint48(block.number)))   // starts 0
   emit Posted(index, root, acc)
-views: count(), head() -> (count, acc), batch(index) -> (root, poster, time, blockNumber)
+views: count(), head() -> (count, acc), batch(index) -> (root, poster, time, blockNumber),
+       records(from, n) -> bytes                                   n batch records (§4), from + n <= count
 ```
-No cap, no fee, no branching on content. The payload stays in that transaction's input: that is the record.
+No cap, no fee, no branching on content. The payload stays in that transaction's input: that is the record. A batch
+may also reach the stream through a deposit from the base layer, where caller and origin are the same address: a
+reader takes the payload from that transaction's input as from any other.
 **Stream fingerprint `acc`** commits to every batch in order. A reader that trusts one (count, acc) pair may take
-every root, time and payload from any source; so a mirror also publishes each batch's (root, poster, time,
-blockNumber).
+every root, time and payload from any source; so a mirror also publishes the batch records, in record pages (§4).
+`records` lets a reader with no mirror take many records in one call.
 
 **Registry** (`constructor(stream)`; no signatures; the account is `msg.sender`):
 ```
@@ -282,6 +299,15 @@ v1 specifies one lead device. Several door phones paired to a lead device are la
 The lead device is a reader: it holds k_E, starts from a checkpoint the organiser encrypted and authenticated under
 the door pass's secret, and applies §6 itself. The pass pins chainId, stream, registry, eventKey, account, N, R_E
 and hashes of the terms versions and of the key history.
+- **Checkpoints.** A checkpoint is a reader's state after batches 0..c-1, with the pair (c, acc) and the versions
+  and keys it was read under, all from one finalised block. It is trusted state: it is authenticated only under the
+  pass's secret or another secret of the organiser, never under a key derived from k_E (every lead device holds k_E,
+  and k_E admits nothing). Resuming from it must give exactly what a full read gives. A sync continues `acc` from
+  the checkpoint's pair over the new records and compares it with `head()`; it refuses a head with a lower count;
+  if the chain shows a version or key with fromBatch below c that the checkpoint did not know, the checkpoint is
+  discarded and the device reads from the start. A failed check is shown, never silently replaced. The device
+  keeps one checkpoint for the read under its accepted versions and keys and, when they differ, one for the read
+  under what the chain shows.
 - A terms version or account key that the pass does not pin is not used until the organiser accepts it on the lead
   device, which then pins it. Until then the device says that the event changed after the pass was made, and
   answers "cannot confirm" for any ticket whose state or promise depends on a batch at or after that version's or
@@ -304,8 +330,12 @@ and hashes of the terms versions and of the key history.
     the latest the chain shows.
 - It reads the stream's `head()` and the registry at one finalised block from two RPC operators, which must agree.
   Bytes may come from anywhere (either RPC, a mirror by root): they are checked against the roots.
-- If the finalised block's time is more than 30 minutes from the device clock, every verdict carries the note
-  "cannot confirm this is current". Until its last sync is after transferCutoff plus finality, every verdict
+- **Freshness, as facts of the sync.** If, at sync, the finalised block's time was more than 30 minutes from the
+  device clock, every verdict from that sync carries the note "cannot confirm this is current". Every verdict also
+  says how long ago the device synced, by its own clock: a door that synced and then went offline keeps working, and
+  says how old its view is. At sync the device also compares its clock with the latest block's time from both
+  operators and warns when they differ by more than 30 seconds ("check this device's clock"). It never takes its
+  time from an RPC. Until its last sync is after transferCutoff plus finality, every verdict
   carries the note "list not final". There is no cut-off to read, so the note stays, while the terms in force are not
   VALID, while an unaccepted version the chain shows is not VALID, or while the pass pins a version the chain does
   not show.
@@ -313,10 +343,11 @@ and hashes of the terms versions and of the key history.
   n + 1), and nothing else. A counting refusal always refuses.
 
 **Scanner checks, in order; every failure names its reason.**
-1. Length 94 or 202, version 1, no unknown parts bits, and the promise bit set exactly when the length is 202.
+1. Version 1, no unknown parts bits, and the length the parts give: 94, 202 (promise), 102 (live) or 210 (both).
 2. Event matches the pass; slot < N; event not cancelled; the slot's class supported, under the accepted versions
    and under every version the chain shows (unsupported is grey "cannot confirm", never "no ticket").
-3. The DoorPass signature recovers `owner`; it and the Promise signature follow the signature rules of entries (§4).
+3. The owner's signature recovers `owner`: DoorPass for a static code, DoorPassLive over the code's own `at` for a
+   live one; it and the Promise signature follow the signature rules of entries (§4).
 4. State `owned` with owner_s = owner: refuse if a counting refusal exists for (slot, the state's n); otherwise
    admit ("on chain").
 5. Otherwise, with a promise: no counting refusal for (slot, the promise's epoch); the terms in force are VALID and
@@ -327,6 +358,18 @@ and hashes of the terms versions and of the key history.
    ("refused by the organiser" / "another owner" / "no ticket").
 6. One admission per slot.
 7. Not synced past transferCutoff plus finality: "list not final".
+8. **Live codes** (door policy, below): a ticket that would be admitted is held back (amber, "show the code again")
+   when the policy asks for live codes and the code is static ("live code needed"), or is live with `at` more than
+   the tolerance from the device clock, either way ("code out of date"). An amber answer is not an admission
+   attempt. The policy never turns a refusal into anything else, and with live codes not required, a live code of
+   any age counts as a static code (it proves no less).
+
+**Door policy.** Set by the organiser in the pass and changeable on the lead device: whether only live codes are
+admitted, and the tolerance (proposed: 90 seconds, to be measured; it is the window in which a copied live code
+still works). Every ticket keeps a static code, so it can always be admitted where the organiser chooses: a help
+desk that checks the holder, or switching live codes off on the lead device. Nothing the policy does needs an
+operator. On "code out of date" the device shows how far the code's time is from its clock, so staff can tell a
+wrong phone clock from a copy.
 
 **A refusal for (slot, e) counts** if signed by the account's current key, by a delegate with VOID in the terms in
 force with device time <= notAfter, or by the key that signed this QR's promise when e is that promise's epoch.
@@ -394,12 +437,21 @@ and works offline.
 - **Mirror.** Every batch from every poster goes to Swarm, junk included. It keeps history readable if nodes stop
   serving old blocks; anyone checks it against the stored root.
 - **Holder submissions.** Exactly 160 bytes in, the same answer whatever happens, no log beyond the rate limit.
-- **If the poster stops.** No batch from any of its published keys for 7 windows: a standby poster takes over; the
-  organiser may post its waiting entries from a plain key funded from anywhere but its registry account; a holder
-  may post their own. An entry not landed 24 hours after signing may be posted by whoever holds it. The time of
-  such a post shows. A standby poster runs the same program on other infrastructure with its own key and funds,
-  stops at the first batch from the main poster's key, and drops from its queue every entry already in the stream
-  before each batch (the same bytes twice would mark an entry as real).
+- **If the poster stops.** No batch from any of its published keys for 7 windows (while the gas price is above the
+  ceiling, for two of its hourly batches: 13 windows): a standby poster takes over; the organiser may post its
+  waiting entries from a plain key funded from anywhere but its registry account; a holder may post their own. An
+  entry not landed 24 hours after signing may be posted by whoever holds it. The time of such a post shows.
+- **Standby poster.** The same program on other infrastructure, with its own key and funds. It is fed directly, not
+  through the main poster: a till submits every entry to both, and both take open submissions. Each keeps its own
+  queue and drops every entry already in the stream before each batch. It decides the trigger from two RPC
+  operators that agree, and checks again before each batch. The same bytes twice would mark an entry as real, so:
+  a poster that sees a batch from the other since its own last one posts filler only in its next batch, and real
+  entries only after a set number of blocks with no batch from the other, having dropped what the other landed. The
+  standby stops at the first batch from the main poster's key.
+- **Every poster:** an entry is stored before the sender gets an acknowledgement, and stays queued until its batch
+  is in a finalised block (a batch lost in a reorg queues its entries again; one posted and not yet final counts
+  as queued, so it is never sent twice). When a batch is sent, its fee and the key used never depend on what it
+  holds.
 - The poster is a liveness and privacy role, never a trust role: it cannot forge, change or take a ticket.
 
 ## 10. Timestamps
@@ -471,7 +523,8 @@ power is explicit.
 
 ## 15. Conformance
 
-An implementation conforms when it reproduces every vector in `vectors/` (see `vectors/README.md`). For the reader,
+An implementation conforms when it reproduces every vector in `vectors/` (see `vectors/README.md`), the QR payloads
+with their base45 text and the batch records and pages included. For the reader,
 every slot state in `reader.json` must match; `group`, `lastTouch`, `applied` and the order in which views take
 precedence are this library's output conventions, not rules of the format. `door.json` is this library's reference
 behaviour for one lead device, with one implementation; the door is not frozen with the formats. This repository

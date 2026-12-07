@@ -10,6 +10,7 @@ import {
   BATCH_SIZE,
   BMT_DEPTH,
   CHUNK_SIZE,
+  DEFAULT_DOOR_POLICY,
   DELEGATE_MAX_SECONDS,
   DOMAIN_PREFIX,
   EIP712_NAME,
@@ -22,10 +23,13 @@ import {
   MOVE_MODE,
   PAY_MODE_TILL,
   PT_SIZE,
+  QR_PART_LIVE,
   QR_PART_PROMISE,
   QR_SIZE,
   QR_SIZE_WITH_PROMISE,
   QR_VERSION,
+  RECORDS_PER_PAGE,
+  RECORD_SIZE,
   RETURN_ADDRESS,
   SCOPE,
   SCOPES_RESERVED_MASK,
@@ -55,9 +59,20 @@ import {
   deriveEvent,
   domain,
   domainSeparator,
+  base45Decode,
+  base45Encode,
+  decodeRecords,
   doorPassDigest,
+  doorPassLiveDigest,
+  doorPassLiveStructHash,
   doorPassStructHash,
   encodeLeafList,
+  encodeRecordPage,
+  qrLength,
+  recordPageAddress,
+  signDoorPassLive,
+  ticketQrText,
+  verifyRecordsFrom,
   encodePt,
   encodeTerms,
   encodeTicketQr,
@@ -93,6 +108,7 @@ import {
   toHex,
   treeDepth,
   uintBE,
+  utf8,
   type Bytes,
   type ReadResult,
   type TermsV1,
@@ -104,6 +120,7 @@ import { doorCases, pinsOf } from "./lib/door-cases.ts";
 import {
   openingsToJson,
   pinsToJson,
+  policyToJson,
   readInputToJson,
   readResultToJson,
   refusalsToJson,
@@ -161,6 +178,10 @@ function constants(): J {
       bmtDepth: BMT_DEPTH,
       qr: QR_SIZE,
       qrWithPromise: QR_SIZE_WITH_PROMISE,
+      qrLive: qrLength(QR_PART_LIVE),
+      qrLiveWithPromise: qrLength(QR_PART_PROMISE | QR_PART_LIVE),
+      record: RECORD_SIZE,
+      recordsPerPage: RECORDS_PER_PAGE,
       termsMax: TERMS_MAX_BYTES,
     },
     kinds: { ...KIND },
@@ -170,7 +191,7 @@ function constants(): J {
     scopes: { ...SCOPE, reservedMask: SCOPES_RESERVED_MASK },
     delegateMaxSeconds: DELEGATE_MAX_SECONDS.toString(),
     stampOffset: STAMP_OFFSET,
-    qr: { version: QR_VERSION, partPromise: QR_PART_PROMISE },
+    qr: { version: QR_VERSION, partPromise: QR_PART_PROMISE, partLive: QR_PART_LIVE },
     secp256k1: { n: "0x" + SECP256K1_N.toString(16), halfN: "0x" + SECP256K1_HALF_N.toString(16) },
   };
 }
@@ -340,6 +361,7 @@ function typedData(): J {
   const ek = derivationEvent().ek;
   const promise = { eventKey: ek, slot: 3, epoch: 1, owner: K.holderB.addr, ref: ref("typed/promise"), expiresAt: 1_800_086_400n };
   const pass = { eventKey: ek, slot: 3, owner: K.holderB.addr };
+  const live = { eventKey: ek, slot: 3, owner: K.holderB.addr, at: 1_800_000_015n };
   const refuse = { eventKey: ek, slot: 3, epoch: 1 };
   const entryMsg = { eventKey: ek, tag: testBytes32("typed/tag"), kind: KIND.CLAIM, flags: 1, owner: K.holderA.addr, ref: ref("typed/entry") };
   const signer = K.delegate;
@@ -366,6 +388,12 @@ function typedData(): J {
       structHash: h(doorPassStructHash(pass)),
       digest: h(doorPassDigest(CTX, pass)),
       sig: h(signDoorPass(CTX, signer.priv, pass)),
+    },
+    DoorPassLive: {
+      message: { eventKey: h(ek), slot: 3, owner: h(live.owner), at: live.at.toString() },
+      structHash: h(doorPassLiveStructHash(live)),
+      digest: h(doorPassLiveDigest(CTX, live)),
+      sig: h(signDoorPassLive(CTX, signer.priv, live)),
     },
     Refuse: {
       message: { eventKey: h(ek), slot: 3, epoch: 1 },
@@ -548,54 +576,128 @@ function qr(): J {
   const ek = derivationEvent().ek;
   const owner = K.holderA;
   const slot = 3;
+  const at = 1_800_000_015n;
   const doorPassSig = signDoorPass(CTX, owner.priv, { eventKey: ek, slot, owner: owner.addr });
+  const liveSig = signDoorPassLive(CTX, owner.priv, { eventKey: ek, slot, owner: owner.addr, at });
   const p = { epoch: 0, ref: ref("qr/promise"), expiresAt: 1_800_086_400n };
   const promiseSig = signPromise(CTX, K.till.priv, { eventKey: ek, slot, owner: owner.addr, ...p });
-  const plain = encodeTicketQr({ eventKey: ek, slot, owner: owner.addr, doorPassSig });
-  const full = encodeTicketQr({ eventKey: ek, slot, owner: owner.addr, doorPassSig, promise: { ...p, sig: promiseSig } });
+  const promise = { ...p, sig: promiseSig };
+  const base = { eventKey: ek, slot, owner: owner.addr };
+  const plain = encodeTicketQr({ ...base, doorPassSig });
+  const full = encodeTicketQr({ ...base, doorPassSig, promise });
+  const live = encodeTicketQr({ ...base, doorPassSig: liveSig, liveAt: at });
+  const liveFull = encodeTicketQr({ ...base, doorPassSig: liveSig, promise, liveAt: at });
+  const lengths = [plain, full, live, liveFull].map((x) => x.length).join(",");
+  if (lengths !== "94,202,102,210") throw new Error(`QR lengths ${lengths}`);
   const set = (b: Uint8Array, at: number, v: number) => {
     const x = b.slice();
     x[at] = v;
     return x;
   };
   const invalid = [
+    { name: "empty", bytes: new Uint8Array(0) },
+    { name: "1-byte", bytes: plain.slice(0, 1) },
     { name: "93-bytes", bytes: plain.slice(0, 93) },
     { name: "95-bytes", bytes: concat(plain, new Uint8Array(1)) },
+    { name: "101-bytes", bytes: live.slice(0, 101) },
+    { name: "103-bytes", bytes: concat(live, new Uint8Array(1)) },
     { name: "201-bytes", bytes: full.slice(0, 201) },
+    { name: "209-bytes", bytes: liveFull.slice(0, 209) },
+    { name: "211-bytes", bytes: concat(liveFull, new Uint8Array(1)) },
     { name: "version-2", bytes: set(plain, 0, 2) },
     { name: "version-0", bytes: set(plain, 0, 0) },
-    { name: "parts-bit-1", bytes: set(plain, 1, 2) },
+    { name: "parts-bit-2", bytes: set(plain, 1, 4) },
+    { name: "parts-bit-7", bytes: set(plain, 1, 0x80) },
     { name: "promise-bit-on-94", bytes: set(plain, 1, 1) },
     { name: "promise-bit-off-202", bytes: set(full, 1, 0) },
+    { name: "live-bit-on-94", bytes: set(plain, 1, 2) },
+    { name: "live-bit-off-102", bytes: set(live, 1, 0) },
+    { name: "live-bit-on-202", bytes: set(full, 1, 3) },
+    { name: "live-bit-off-210", bytes: set(liveFull, 1, 1) },
+  ];
+  const fields = (sig: Uint8Array, withPromise: boolean, liveAt: bigint | null) => ({
+    eventKeyPrefix: h(ek.slice(0, 4)),
+    slot,
+    owner: h(owner.addr),
+    doorPassSig: h(sig),
+    promise: withPromise ? { epoch: p.epoch, ref: h(p.ref), expiresAt: p.expiresAt.toString(), sig: h(promiseSig) } : null,
+    liveAt: liveAt === null ? null : liveAt.toString(),
+  });
+  // RFC 9285's own examples, checked by hand here, then the four payloads as QR text.
+  const rfc = [
+    { bytes: utf8("AB"), text: "BB8" },
+    { bytes: utf8("Hello!!"), text: "%69 VD92EX0" },
+    { bytes: utf8("base-45"), text: "UJCLQE7W581" },
+    { bytes: utf8("ietf!"), text: "QED8WEX0" },
+  ];
+  for (const r of rfc) {
+    if (base45Encode(r.bytes) !== r.text) throw new Error(`base45 of ${r.text}`);
+    const back = base45Decode(r.text);
+    if (!back || !equal(back, r.bytes)) throw new Error(`base45 decode of ${r.text}`);
+  }
+  // 65536 in a triple; 1610 in a final pair; a lowercase letter; a length of 1 mod 3.
+  const badText = ["GGW", "ZZ", "bb8", "BB8A"];
+  for (const t of badText) if (base45Decode(t) !== null) throw new Error(`base45 decoded ${t}`);
+  const valid = [
+    { name: "without-promise", bytes: plain, fields: fields(doorPassSig, false, null), promiseSigner: null },
+    { name: "with-promise", bytes: full, fields: fields(doorPassSig, true, null), promiseSigner: K.till.addr },
+    { name: "live", bytes: live, fields: fields(liveSig, false, at), promiseSigner: null },
+    { name: "live-with-promise", bytes: liveFull, fields: fields(liveSig, true, at), promiseSigner: K.till.addr },
   ];
   return {
     note: NOTE,
-    valid: [
-      {
-        name: "without-promise",
-        bytes: h(plain),
-        fields: { eventKeyPrefix: h(ek.slice(0, 4)), slot, owner: h(owner.addr), doorPassSig: h(doorPassSig), promise: null },
-        doorPassSigner: h(owner.addr),
-      },
-      {
-        name: "with-promise",
-        bytes: h(full),
-        fields: {
-          eventKeyPrefix: h(ek.slice(0, 4)),
-          slot,
-          owner: h(owner.addr),
-          doorPassSig: h(doorPassSig),
-          promise: { epoch: p.epoch, ref: h(p.ref), expiresAt: p.expiresAt.toString(), sig: h(promiseSig) },
-        },
-        doorPassSigner: h(owner.addr),
-        promiseSigner: h(K.till.addr),
-      },
-    ],
+    carrier: "base45 text (RFC 9285) in QR alphanumeric mode",
+    valid: valid.map((c) => ({
+      name: c.name,
+      bytes: h(c.bytes),
+      text: ticketQrText(c.bytes),
+      fields: c.fields,
+      doorPassSigner: h(owner.addr),
+      ...(c.promiseSigner ? { promiseSigner: h(c.promiseSigner) } : {}),
+    })),
     invalid: invalid.map((c) => {
       const d = decodeTicketQr(c.bytes);
       if (d.ok) throw new Error(`QR case ${c.name} decoded`);
       return { name: c.name, bytes: h(c.bytes) };
     }),
+    base45: {
+      valid: rfc.map((r) => ({ bytes: h(r.bytes), text: r.text })),
+      invalidText: badText,
+    },
+  };
+}
+
+function records(): J {
+  const recs = Array.from({ length: 66 }, (_, k) => ({
+    root: testBytes32(`records/root/${k}`),
+    poster: testAddress(`records/poster/${k % 4}`),
+    time: 1_800_000_000n + BigInt(k) * 600n,
+    blockNumber: 2_000_000n + BigInt(k) * 300n,
+  }));
+  const chain = accChain(recs);
+  const full = encodeRecordPage(recs.slice(0, 64));
+  const partial = encodeRecordPage(recs.slice(64));
+  if (full.length !== CHUNK_SIZE) throw new Error("a full page is one chunk");
+  const back = decodeRecords(full);
+  if (!back || back.length !== 64 || !equal(back[5]!.root, recs[5]!.root)) throw new Error("page round trip");
+  const head = { count: 66, acc: chain[65]! };
+  if (!verifyRecordsFrom({ count: 0, acc: new Uint8Array(32) }, recs, head)) throw new Error("records from 0");
+  if (!verifyRecordsFrom({ count: 64, acc: chain[63]! }, recs.slice(64), head)) throw new Error("records from 64");
+  if (verifyRecordsFrom({ count: 64, acc: chain[62]! }, recs.slice(64), head)) throw new Error("wrong start acc passed");
+  return {
+    note: NOTE,
+    layout: "root (32) || poster (20) || time (uint48 BE) || blockNumber (uint48 BE); page k = batches 64k..64k+63",
+    records: recs.map((r, k) => ({
+      root: h(r.root),
+      poster: h(r.poster),
+      time: r.time.toString(),
+      blockNumber: r.blockNumber.toString(),
+      acc: h(chain[k]!),
+    })),
+    pages: [
+      { index: 0, bytes: h(full), address: h(recordPageAddress(full)) },
+      { index: 1, bytes: h(partial), address: h(recordPageAddress(partial)) },
+    ],
   };
 }
 
@@ -650,30 +752,46 @@ function door(): J {
     const pins = o.pins ?? pinsOf(sc);
     const input = sc.input();
     const syncTime = o.syncTime ?? sc.time;
-    const deviceTime = o.deviceTime ?? syncTime + 60n;
-    const sync = { event: input.event, count: input.count, batches: input.batches, syncTime };
+    const deviceTimeAtSync = o.deviceTimeAtSync ?? syncTime + 60n;
+    const deviceTime = o.deviceTime ?? deviceTimeAtSync;
+    const sync = {
+      event: input.event,
+      count: input.count,
+      batches: input.batches,
+      syncTime,
+      deviceTimeAtSync,
+      latestBlockTime: o.latestBlockTime === undefined ? deviceTimeAtSync - 2n : o.latestBlockTime,
+    };
     const view = buildDoorView(pins, sync, input.slots);
     const refusals = o.refusals ?? [];
     const admitted = o.admitted ?? [];
-    const v = checkTicket(view, o.qr, { deviceTime, refusals, admitted: new Set(admitted) });
+    const policy = o.policy ?? DEFAULT_DOOR_POLICY;
+    const v = checkTicket(view, o.qr, { deviceTime, refusals, admitted: new Set(admitted), policy });
     const want = {
       listNotFinal: o.expect.listNotFinal ?? true,
       syncStale: o.expect.syncStale ?? false,
+      clockWarning: o.expect.clockWarning ?? false,
       eventChanged: o.expect.eventChanged ?? false,
+      liveSkew: o.expect.liveSkew ?? null,
+      syncAge: o.expect.syncAge ?? deviceTime - deviceTimeAtSync,
     };
     if (
       v.result !== o.expect.result ||
       v.reason !== o.expect.reason ||
       v.listNotFinal !== want.listNotFinal ||
       v.syncStale !== want.syncStale ||
-      v.eventChanged !== want.eventChanged
+      v.clockWarning !== want.clockWarning ||
+      v.eventChanged !== want.eventChanged ||
+      v.liveSkew !== want.liveSkew ||
+      v.syncAge !== want.syncAge
     ) {
-      throw new Error(`${c.name}: got ${JSON.stringify(verdictToJson(v))}, want ${JSON.stringify({ ...o.expect, ...want })}`);
+      throw new Error(`${c.name}: got ${JSON.stringify(verdictToJson(v))}, want ${JSON.stringify({ ...o.expect, ...want }, (_, x) => (typeof x === "bigint" ? x.toString() : x))}`);
     }
     return {
       name: c.name,
       about: c.about,
       pins: pinsToJson(pins),
+      policy: policyToJson(policy),
       sync: syncToJson(sync),
       slots: openingsToJson(input.slots),
       refusals: refusalsToJson(refusals),
@@ -722,6 +840,7 @@ const FILES: Record<string, () => J> = {
   "batch.json": batch,
   "acc.json": acc,
   "qr.json": qr,
+  "records.json": records,
   "reader.json": reader,
   "door.json": door,
 };

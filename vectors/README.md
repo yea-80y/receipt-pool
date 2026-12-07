@@ -13,16 +13,17 @@ durations in seconds, schema numbers, secp256k1 scalars) are decimal strings; sm
 | `derivations.json` | event key, slot secrets, slotHash, leaves, pad leaves, root, every slot path, holder and organiser tags, the leaf list, tree depth at the edges (N = 1, 2, 3, 4, 5, 8, 9, 1024, 1025, 65536, 2^32 - 1); one slot's class id uses all four bytes and its attrs bytes 4-31 are not zero |
 | `entries.json` | one entry of each kind: struct hash, digest, signature, plaintext, body key, iv, keystream, the 160 bytes |
 | `signatures.json` | the strict signature rule: valid, both parities, s at n/2 and n/2 + 1, r = 0 / n / n + 1 / off the curve, and so on (`recovered: null` = refused) |
-| `typed-data.json` | `Entry`, `Promise`, `DoorPass`, `Refuse`: struct hash, digest, signature |
+| `typed-data.json` | `Entry`, `Promise`, `DoorPass`, `DoorPassLive`, `Refuse`: struct hash, digest, signature |
 | `terms.json` | TermsV1 encodings and raw byte strings: schema read from raw bytes, and validity for N = `N` |
 | `batch.json` | a 4,000-byte batch: BMT root, chunk address (the batch root), tag-segment proofs of depth 7, and one whole entry proved by its five segments |
 | `acc.json` | the stream fingerprint over four batches |
 | `stamps.json` | a timestamp entry and the proof that an item existed by a batch |
-| `qr.json` | ticket QR payloads, 94 and 202 bytes, and payloads a scanner must refuse |
+| `qr.json` | ticket QR payloads (94, 202, 102 and 210 bytes: static, with a promise, live, live with a promise) with the base45 text a QR carries, payloads a scanner must refuse, and RFC 9285's own base45 examples |
+| `records.json` | 64-byte batch records with the fingerprint after each, and two record pages (a full one = one 4,096-byte chunk, and a partial one) with their Swarm chunk addresses |
 | `reader.json` | reader-rule cases: `input` (registry snapshot, `count`, batches, slot openings) -> `output` |
 | `door.json` | one-device scanner cases: pins, sync, refusals, already admitted, device time, QR -> `verdict` |
 
-The files up to `qr.json` pin the formats and the numbers marked (P) in the specification; `reader.json` pins
+The files up to `records.json` pin the formats and the numbers marked (P) in the specification; `reader.json` pins
 the reader rule. `door.json` is this library's reference behaviour for one lead device: it has one
 implementation and is not frozen with the formats.
 
@@ -38,7 +39,12 @@ are final is the caller's business.
   (this library's pin format, not a format of the specification). `pins.keys`: the pinned account keys, each
   with its `fromBatch`. A pin list is compared with the chain's list as a prefix.
 - `admitted`: the slots already admitted, each named by its group (the lowest index sharing its slotHash).
-- The sync's `syncTime` is the time of the finalised block it read; `deviceTime` is the scanner's clock.
+- The sync's `syncTime` is the time of the finalised block it read; `deviceTimeAtSync` is the scanner's clock when it
+  synced, and `latestBlockTime` the latest block's time it read then (or null). `deviceTime` is the scanner's clock
+  at the scan.
+- `policy`: whether only live codes are admitted, and the tolerance in seconds.
+- `verdict.result` `retry` is amber: the holder can show another code; it is not an admission attempt.
+  `syncAge` is `deviceTime - deviceTimeAtSync`; `liveSkew` is a live code's `at` minus `deviceTime`.
 
 ## reader.json output
 
