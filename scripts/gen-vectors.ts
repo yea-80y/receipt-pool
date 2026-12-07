@@ -676,8 +676,14 @@ function records(): J {
   }));
   const chain = accChain(recs);
   const full = encodeRecordPage(recs.slice(0, 64));
-  const partial = encodeRecordPage(recs.slice(64));
   if (full.length !== CHUNK_SIZE) throw new Error("a full page is one chunk");
+  let partialRefused = false;
+  try {
+    encodeRecordPage(recs.slice(64));
+  } catch {
+    partialRefused = true;
+  }
+  if (!partialRefused) throw new Error("a partial page must be refused");
   const back = decodeRecords(full);
   if (!back || back.length !== 64 || !equal(back[5]!.root, recs[5]!.root)) throw new Error("page round trip");
   const head = { count: 66, acc: chain[65]! };
@@ -686,7 +692,8 @@ function records(): J {
   if (verifyRecordsFrom({ count: 64, acc: chain[62]! }, recs.slice(64), head)) throw new Error("wrong start acc passed");
   return {
     note: NOTE,
-    layout: "root (32) || poster (20) || time (uint48 BE) || blockNumber (uint48 BE); page k = batches 64k..64k+63",
+    layout:
+      "root (32) || poster (20) || time (uint48 BE) || blockNumber (uint48 BE); page k = exactly batches 64k..64k+63; the tail is read from records(from, n)",
     records: recs.map((r, k) => ({
       root: h(r.root),
       poster: h(r.poster),
@@ -694,10 +701,7 @@ function records(): J {
       blockNumber: r.blockNumber.toString(),
       acc: h(chain[k]!),
     })),
-    pages: [
-      { index: 0, bytes: h(full), address: h(recordPageAddress(full)) },
-      { index: 1, bytes: h(partial), address: h(recordPageAddress(partial)) },
-    ],
+    pages: [{ index: 0, bytes: h(full), address: h(recordPageAddress(full)) }],
   };
 }
 
@@ -770,7 +774,7 @@ function door(): J {
     const want = {
       listNotFinal: o.expect.listNotFinal ?? true,
       syncStale: o.expect.syncStale ?? false,
-      clockWarning: o.expect.clockWarning ?? false,
+      clockWarning: o.expect.clockWarning === undefined ? false : o.expect.clockWarning,
       eventChanged: o.expect.eventChanged ?? false,
       liveSkew: o.expect.liveSkew ?? null,
       syncAge: o.expect.syncAge ?? deviceTime - deviceTimeAtSync,

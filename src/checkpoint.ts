@@ -2,7 +2,7 @@
 // format of the standard. The bytes are trusted state: the holder authenticates them (a door: under its
 // pass secret), never under a key derived from the event's slot secrets.
 
-import { assertLength, concat, readU32BE, readUintBE, uintBE, type Bytes } from "./bytes.ts";
+import { assertLength, concat, equal, readU32BE, readUintBE, uintBE, type Bytes } from "./bytes.ts";
 import type { AccountKey, ReaderGroupState, ReaderState, SlotStatus } from "./reader.ts";
 
 const FORMAT = 1;
@@ -54,6 +54,62 @@ export function encodeReaderState(s: ReaderState): Bytes {
     parts.push(new Uint8Array([g.lastTouch === null ? 0 : 1]), u64(g.lastTouch ?? 0));
   }
   return concat(...parts);
+}
+
+/**
+ * What a device keeps, as one set of bytes under one authentication: the stream's fingerprint at the
+ * checkpoint's count (its sync continues `acc` from here), the read under the accepted versions and keys,
+ * and, when they differ, the read under everything the chain showed. Both reads are at the same count.
+ */
+export interface Checkpoint {
+  acc: Bytes;
+  pinned: ReaderState;
+  shown: ReaderState | null;
+}
+
+const CHECKPOINT_FORMAT = 1;
+
+function sameStream(a: ReaderState, b: ReaderState): boolean {
+  return (
+    a.chainId === b.chainId &&
+    equal(a.pool, b.pool) &&
+    equal(a.eventKey, b.eventKey) &&
+    a.N === b.N &&
+    equal(a.root, b.root) &&
+    a.count === b.count
+  );
+}
+
+export function encodeCheckpoint(c: Checkpoint): Bytes {
+  assertLength(c.acc, 32, "acc");
+  if (c.shown && !sameStream(c.pinned, c.shown)) throw new Error("both reads must be of one event at one count");
+  const pinned = encodeReaderState(c.pinned);
+  const parts: Bytes[] = [new Uint8Array([CHECKPOINT_FORMAT]), c.acc, u32(pinned.length), pinned];
+  if (c.shown) {
+    const shown = encodeReaderState(c.shown);
+    parts.push(new Uint8Array([1]), u32(shown.length), shown);
+  } else parts.push(new Uint8Array([0]));
+  return concat(...parts);
+}
+
+/** Strict, like `decodeReaderState`; also refuses two reads of different events or counts. Null on failure. */
+export function decodeCheckpoint(b: Bytes): Checkpoint | null {
+  if (!(b instanceof Uint8Array) || b.length < 1 + 32 + 4 + 1 || b[0] !== CHECKPOINT_FORMAT) return null;
+  const acc = b.slice(1, 33);
+  const pl = readU32BE(b, 33);
+  let o = 37 + pl;
+  if (o + 1 > b.length) return null;
+  const pinned = decodeReaderState(b.slice(37, o));
+  if (!pinned) return null;
+  const has = b[o++]!;
+  if (has === 0) return o === b.length ? { acc, pinned, shown: null } : null;
+  if (has !== 1 || o + 4 > b.length) return null;
+  const sl = readU32BE(b, o);
+  o += 4;
+  if (o + sl !== b.length) return null;
+  const shown = decodeReaderState(b.slice(o));
+  if (!shown || !sameStream(pinned, shown)) return null;
+  return { acc, pinned, shown };
 }
 
 /** Strict: refuses any other format number, a field out of range or bytes left over. Null on failure. */

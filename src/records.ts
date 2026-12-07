@@ -1,6 +1,6 @@
 // Batch records: what the stream stores for each batch, as the 64 bytes its `records(from, n)` view returns
 // and a mirror publishes: root (32) || poster (20) || time (uint48, big-endian) || blockNumber (uint48,
-// big-endian). A record page holds the records of batches 64k .. 64k+63: up to 4,096 bytes, one Swarm chunk.
+// big-endian). A record page holds the records of batches 64k .. 64k+63: exactly 4,096 bytes, one Swarm chunk.
 // Records are untrusted wherever they come from: a reader checks them against the stream's head (count, acc).
 
 import { assertLength, concat, equal, readUintBE, uintBE, type Bytes } from "./bytes.ts";
@@ -33,17 +33,18 @@ export function decodeRecords(b: Bytes): BatchRecord[] | null {
   return out;
 }
 
-/** Page k: the records of batches 64k .. 64k + records.length - 1 (at most 64). */
+/**
+ * Page k: the records of batches 64k .. 64k + 63, exactly 64 of them, equal to `records(64k, 64)`. A page is
+ * written once and never replaced; the tail after the last full page is read from the stream's `records` view.
+ */
 export function encodeRecordPage(records: BatchRecord[]): Bytes {
-  if (records.length === 0 || records.length > RECORDS_PER_PAGE) throw new Error("a page holds 1 to 64 records");
+  if (records.length !== RECORDS_PER_PAGE) throw new Error("a page holds exactly 64 records");
   return concat(...records.map(encodeRecord));
 }
 
-/** A page's Swarm chunk address (span = its length). A full page is exactly one 4,096-byte chunk. */
+/** A page's Swarm chunk address: one 4,096-byte chunk, span 4,096. */
 export function recordPageAddress(page: Bytes): Bytes {
-  if (page.length === 0 || page.length % RECORD_SIZE !== 0 || page.length > RECORD_SIZE * RECORDS_PER_PAGE) {
-    throw new Error("not a record page");
-  }
+  if (page.length !== RECORD_SIZE * RECORDS_PER_PAGE) throw new Error("not a record page");
   return chunkAddress(page);
 }
 
@@ -59,6 +60,7 @@ export function verifyRecordsFrom(
 ): boolean {
   assertLength(from.acc, 32, "acc");
   // A wrong starting fingerprint (at count 0 anything but zero) cannot reach the head's.
+  if (!Number.isInteger(from.count) || !Number.isInteger(head.count)) return false;
   if (from.count < 0 || head.count < from.count) return false;
   if (records.length !== head.count - from.count) return false;
   let acc = from.acc;

@@ -119,10 +119,11 @@ ticket should carry its promise):
 -- if live code (always last) --
 +0-7     at (uint64, big-endian): the time the owner signed this code
 ```
-A QR carries the payload as base45 text (RFC 9285) in QR alphanumeric mode: a scanner that hands back text keeps
-every byte. (Proposed; confirmed by the scan test from screens and paper.) A static code works for as long as the
-ticket does; a live code is the owner key's fresh signature over its own time, so a copy of it stops working once
-the door's tolerance has passed (§7).
+A QR carries the payload as base45 text (RFC 9285) in QR alphanumeric mode (P): a scanner that hands back text keeps
+every byte. (Proposed; to be confirmed by the scan test from screens and paper.) The text can hold spaces, so nothing
+between camera and decoder may change it in any way; a ticket's text begins with V, W, X or Y and never ends with a
+space. A static code works for as long as the ticket does; a live code is the owner key's fresh signature over its
+own time, so a copy of it stops working once the door's tolerance has passed (§7).
 
 **Batch.** 25 entries = 4,000 bytes. `root = keccak256(span || bmtRoot)`, span = 4000 as 8-byte little-endian,
 bmtRoot over the payload zero-padded to 4,096 bytes, 32-byte segments, pairwise keccak256: Swarm's content-addressed
@@ -133,9 +134,11 @@ tag segment alone proves only that the tag is there. Swarm copies go through `PO
 
 **Batch record** (64 bytes) = `root (32) || poster (20) || time (uint48, big-endian) || blockNumber (uint48,
 big-endian)`: what the stream stores for a batch, as its `records` view returns it and a mirror publishes it. A
-**record page** holds the records of batches 64k to 64k + 63 in order: up to 4,096 bytes, one Swarm chunk
-(span = its length), so a full page is exactly the bytes `records(64k, 64)` returns. Records are never trusted for
-their source: a reader rebuilds `acc` over them from a pair (count, acc) it trusts and compares with `head()`.
+**record page** holds exactly the records of batches 64k to 64k + 63 in order: 4,096 bytes, one Swarm chunk
+(span 4,096), the bytes `records(64k, 64)` returns. A page is written once, when its last batch is final, and never
+replaced; the tail after the last full page (at most 63 records) is read from `records` at the block of the head.
+Records are never trusted for their source: a reader rebuilds `acc` over them from a pair (count, acc) it trusts and
+compares with `head()`.
 
 **Terms** = the canonical ABI encoding of (P):
 ```
@@ -202,10 +205,12 @@ views: count(), head() -> (count, acc), batch(index) -> (root, poster, time, blo
 ```
 No cap, no fee, no branching on content. The payload stays in that transaction's input: that is the record. A batch
 may also reach the stream through a deposit from the base layer, where caller and origin are the same address: a
-reader takes the payload from that transaction's input as from any other.
+reader takes the payload from that transaction's input as from any other. So "a plain key" holds only for
+transactions sent on the chain itself: a deposit's sender may be a contract on the base layer, arriving under an
+address with no code.
 **Stream fingerprint `acc`** commits to every batch in order. A reader that trusts one (count, acc) pair may take
-every root, time and payload from any source; so a mirror also publishes the batch records, in record pages (§4).
-`records` lets a reader with no mirror take many records in one call.
+every root, time and payload from any source; so a mirror also publishes the batch records, in full record pages
+(§4). `records` gives the tail, and lets a reader with no mirror take many records in one call.
 
 **Registry** (`constructor(stream)`; no signatures; the account is `msg.sender`):
 ```
@@ -307,7 +312,10 @@ and hashes of the terms versions and of the key history.
   if the chain shows a version or key with fromBatch below c that the checkpoint did not know, the checkpoint is
   discarded and the device reads from the start. A failed check is shown, never silently replaced. The device
   keeps one checkpoint for the read under its accepted versions and keys and, when they differ, one for the read
-  under what the chain shows.
+  under what the chain shows, both at the same count and together with (c, acc) in one set of bytes under one
+  authentication. When the organiser accepts everything the chain showed, the second becomes the first; accepting
+  only part of it means a read from the start, which is not a failed check. Admissions are not in a checkpoint:
+  the device keeps them itself.
 - A terms version or account key that the pass does not pin is not used until the organiser accepts it on the lead
   device, which then pins it. Until then the device says that the event changed after the pass was made, and
   answers "cannot confirm" for any ticket whose state or promise depends on a batch at or after that version's or
@@ -344,10 +352,12 @@ and hashes of the terms versions and of the key history.
 
 **Scanner checks, in order; every failure names its reason.**
 1. Version 1, no unknown parts bits, and the length the parts give: 94, 202 (promise), 102 (live) or 210 (both).
-2. Event matches the pass; slot < N; event not cancelled; the slot's class supported, under the accepted versions
-   and under every version the chain shows (unsupported is grey "cannot confirm", never "no ticket").
+2. Event matches the pass; slot < N; event not cancelled.
 3. The owner's signature recovers `owner`: DoorPass for a static code, DoorPassLive over the code's own `at` for a
-   live one; it and the Promise signature follow the signature rules of entries (§4).
+   live one; it and the Promise signature follow the signature rules of entries (§4). Then the slot's class is
+   supported, under the accepted versions and under every version the chain shows (unsupported is grey "cannot
+   confirm", never "no ticket"), and its state verified. So grey and amber are only ever shown for a code that the
+   key it names signed.
 4. State `owned` with owner_s = owner: refuse if a counting refusal exists for (slot, the state's n); otherwise
    admit ("on chain").
 5. Otherwise, with a promise: no counting refusal for (slot, the promise's epoch); the terms in force are VALID and
@@ -366,11 +376,14 @@ and hashes of the terms versions and of the key history.
    less).
 
 **Door policy.** Set by the organiser in the pass and changeable on the lead device: whether only live codes are
-admitted, and the tolerance (proposed: 90 seconds, to be measured; it is the window in which a copied live code
-still works). Every ticket keeps a static code, so it can always be admitted where the organiser chooses: a help
-desk that checks the holder, or switching live codes off on the lead device. Nothing the policy does needs an
-operator. On "code out of date" the device shows how far the code's time is from its clock, so staff can tell a
-wrong phone clock from a copy.
+admitted, and the tolerance (proposed: 90 seconds, to be measured). A copied live code works for the tolerance
+plus however far the holder's clock is ahead of the door's: at most twice the tolerance. A tolerance under about
+60 seconds needs a tighter clock warning too. Every ticket keeps a static code, so it can always be admitted where
+the organiser chooses: a help desk that checks the holder, or switching live codes off on the lead device. Nothing
+the policy does needs an operator. On "code out of date" the device shows how far the code's time is from its
+clock, so staff can tell a wrong phone clock from a copy. A live code proves that the owner key signed at about
+that time; it does not stop a holder who passes on the key itself (a ticket link that carries it) or who signs codes
+ahead of time. A copied code still admits only once.
 
 **A refusal for (slot, e) counts** if signed by the account's current key, by a delegate with VOID in the terms in
 force with device time <= notAfter, or by the key that signed this QR's promise when e is that promise's epoch.
@@ -508,6 +521,7 @@ power is explicit.
 | The till's operator gone for good | Sold tickets still enter: QR with promise + a lead device with k_E + a scanner installed in advance + any two RPCs. No new sales through that till |
 | An RPC gives false answers | Signers come only from what the pass pins or the organiser accepted on the lead device. Two operators together can hide recent batches, or show a false change or a false cancel; the first two can only make the door answer "cannot confirm", the last "event cancelled" |
 | A refund while nothing can be posted | A signed refusal reaches the door by any channel |
+| A copied door code | Admits once; the real holder then reads "already in". With live codes required, a copy works for at most twice the tolerance; a holder who passes on the key itself is not stopped |
 | Junk batches | Bounded by the sender's gas. Readers read their own posters first. Exit: new events name a new stream |
 | Nodes stop serving old blocks | The Swarm mirror, checked against stored roots |
 | Reorg | Finality as in §6; the door uses promises |

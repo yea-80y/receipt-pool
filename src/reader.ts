@@ -491,6 +491,25 @@ export function readEvent(input: ReadInput, from?: ReaderState): ReadResult {
   };
 }
 
+/** The shapes `applyRule` can produce; a checkpoint holding any other state was not written by this reader. */
+function stateCouldBe(st: SlotState, lastTouch: number | null): boolean {
+  if ((st.flags & FLAGS_RESERVED_MASK) !== 0 || st.owner.length !== 20) return false;
+  const zeroOwner = isZero(st.owner);
+  const toReturn = equal(st.owner, RETURN_ADDRESS);
+  switch (st.status) {
+    case "unclaimed":
+      return st.n === 0 && st.v === 0 && zeroOwner && st.flags === 0;
+    case "void":
+      return st.n >= 1 && st.v === 0 && zeroOwner && st.flags === 0 && lastTouch !== null;
+    case "returned":
+      return st.v >= 1 && toReturn && lastTouch !== null;
+    case "owned":
+      return !zeroOwner && !toReturn && lastTouch !== null;
+    default:
+      return false;
+  }
+}
+
 /**
  * Puts a checkpoint's slot states back. The history before the checkpoint must be the same: the same
  * event, every version and key with fromBatch < its count unchanged, and the same slot openings.
@@ -525,6 +544,7 @@ function restore(from: ReaderState, input: ReadInput, groups: Group[]): void {
       throw new CheckpointMismatch("other slot openings");
     }
     if (s.lastTouch !== null && s.lastTouch >= from.count) throw new CheckpointMismatch("a slot touched after it");
+    if (!stateCouldBe(s.state, s.lastTouch)) throw new CheckpointMismatch("a slot state this reader never writes");
     g.state = { ...s.state, owner: s.state.owner.slice() };
     g.lastTouch = s.lastTouch;
   });

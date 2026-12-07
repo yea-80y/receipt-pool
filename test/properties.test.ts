@@ -10,9 +10,13 @@ import {
   buildDoorView,
   checkTicket,
   accNext,
+  decodeCheckpoint,
   decodeReaderState,
   decodeRecords,
+  encodeCheckpoint,
   encodeReaderState,
+  encodeTicketQr,
+  ticketQrText,
   verifyRecordsFrom,
   buildSlotTree,
   concat,
@@ -289,6 +293,112 @@ test("resume: a door that synced while a change was unaccepted resumes each read
   assert.deepEqual(strip(resumed.read), strip(full.read));
 });
 
+test("resume: after accepting what the chain showed, the shown checkpoint becomes the accepted one", () => {
+  const sc = standard(new Scenario({ name: "prop/door-accept", slotClasses: [GIFT, GIFT] }));
+  sc.post([claim(sc, 0, K.holderA, K.till)]);
+  const oldPins = pinsOf(sc);
+  sc.terms(baseTerms(2, { transferCutoff: sc.time + 30n * DAY }));
+  sc.post([claim(sc, 1, K.holderA, K.till)]);
+  const before = buildDoorView(oldPins, syncOf(sc), sc.input().slots);
+  assert.ok(before.unpinnedFrom !== null);
+  // The organiser accepts everything the chain showed.
+  const newPins = pinsOf(sc);
+  sc.post([move(sc, 0, { n: 0, v: 0 }, K.holderB, K.holderA)]);
+  const input = sc.input();
+  const c = before.read.resume!.count;
+  const later = { ...syncOf(sc), batches: input.batches.filter((x) => x.index >= c) };
+  // The old pair no longer fits: loud, and a read from the start is the remedy, not an alarm.
+  assert.throws(
+    () => buildDoorView(newPins, later, input.slots, { pinned: before.read.resume!, shown: before.snapshot.read.resume! }),
+    CheckpointMismatch,
+  );
+  const resumed = buildDoorView(newPins, later, input.slots, { pinned: before.snapshot.read.resume! });
+  const full = buildDoorView(newPins, syncOf(sc), input.slots);
+  assert.equal(full.unpinnedFrom, null);
+  const strip = (r: ReturnType<typeof readEvent>) => ({ ...(readResultToJson(r) as object), applied: null });
+  assert.deepEqual(strip(resumed.read), strip(full.read));
+});
+
+test("checkpoint: one set of bytes holds the fingerprint and both reads; strict", () => {
+  const sc = standard(new Scenario({ name: "prop/checkpoint", slotClasses: [GIFT, GIFT] }));
+  sc.post([claim(sc, 0, K.holderA, K.till)]);
+  const pins = pinsOf(sc);
+  sc.terms(baseTerms(2, { transferCutoff: sc.time + 30n * DAY }));
+  sc.post([]);
+  const view = buildDoorView(pins, syncOf(sc), sc.input().slots);
+  const acc = testBytes32("acc");
+  const cp = { acc, pinned: view.read.resume!, shown: view.snapshot.read.resume! };
+  const bytes = encodeCheckpoint(cp);
+  const back = decodeCheckpoint(bytes)!;
+  assert.ok(back);
+  assert.deepEqual(back.acc, acc);
+  assert.deepEqual(encodeCheckpoint(back), bytes);
+  const single = encodeCheckpoint({ acc, pinned: cp.pinned, shown: null });
+  assert.equal(decodeCheckpoint(single)!.shown, null);
+  assert.equal(decodeCheckpoint(new Uint8Array([...single, 0])), null);
+  // Nothing left over, nothing short, no other format, no reads of different counts.
+  assert.equal(decodeCheckpoint(new Uint8Array([...bytes, 0])), null);
+  assert.equal(decodeCheckpoint(bytes.slice(0, -1)), null);
+  const other = bytes.slice();
+  other[0] = 2;
+  assert.equal(decodeCheckpoint(other), null);
+  const later = { ...cp.shown, count: cp.shown.count + 1 };
+  assert.throws(() => encodeCheckpoint({ acc, pinned: cp.pinned, shown: later }));
+  for (let i = 0; i < bytes.length; i += 7) {
+    const m = bytes.slice();
+    m[i] = m[i]! ^ 1;
+    const d = decodeCheckpoint(m);
+    if (d) assert.deepEqual(encodeCheckpoint(d), m, `byte ${i}`);
+  }
+});
+
+test("resume: a checkpoint holding a state the reader never writes is refused", () => {
+  const sc = standard(new Scenario({ name: "prop/shape", slotClasses: [GIFT, GIFT] }));
+  sc.post([claim(sc, 0, K.holderA, K.till)]);
+  const input = sc.input();
+  const good = readEvent(input).resume!;
+  assert.doesNotThrow(() => readEvent({ ...input, batches: [] }, good));
+  const zero = new Uint8Array(20);
+  const bad: [string, (s: ReturnType<typeof readEvent>["resume"] & object) => void][] = [
+    ["unclaimed with an owner", (s) => (s.groups[1]!.state.owner = K.holderA.addr)],
+    ["unclaimed at epoch 1", (s) => (s.groups[1]!.state.n = 1)],
+    ["reserved flag bits", (s) => (s.groups[0]!.state.flags = 2)],
+    ["owned by nobody", (s) => (s.groups[0]!.state.owner = zero)],
+    ["owned, never touched", (s) => (s.groups[0]!.lastTouch = null)],
+    ["void at epoch 0", (s) => Object.assign(s.groups[0]!.state, { status: "void", n: 0, v: 0, owner: zero, flags: 0 })],
+    ["returned at version 0", (s) => Object.assign(s.groups[0]!.state, { status: "returned", v: 0 })],
+  ];
+  for (const [name, change] of bad) {
+    const s = structuredClone(good);
+    change(s);
+    assert.throws(() => readEvent({ ...input, batches: [] }, s), CheckpointMismatch, name);
+  }
+});
+
+test("qr text: a ticket's base45 text never begins or ends with a space", () => {
+  for (const liveAt of [null, 1_800_000_000n]) {
+    for (const withPromise of [false, true]) {
+      for (let i = 0; i < 200; i++) {
+        const sc = { name: `prop/qr-space/${i}` };
+        const t = ticketQrText(
+          encodeTicketQr({
+            eventKey: testBytes32(`${sc.name}/ek`),
+            slot: i,
+            owner: testBytes32(`${sc.name}/o`).slice(12),
+            doorPassSig: concat(testBytes32(`${sc.name}/r`), testBytes32(`${sc.name}/s`)),
+            promise: withPromise
+              ? { epoch: i, ref: testBytes32(`${sc.name}/ref`), expiresAt: 1n, sig: concat(testBytes32(`${sc.name}/pr`), testBytes32(`${sc.name}/ps`)) }
+              : null,
+            liveAt,
+          }),
+        );
+        assert.match(t[0]!, /[VWXY]/);
+        assert.notEqual(t[t.length - 1], " ");
+      }
+    }
+  }
+});
+
 test("records: a start before batch 0 must be the zero fingerprint; counts must line up", () => {
   const recs = [0, 1].map((k) => ({ root: testBytes32(`p/r/${k}`), poster: testBytes32(`p/p/${k}`).slice(0, 20), time: 1n, blockNumber: 2n }));
   let acc: Bytes = new Uint8Array(32);
@@ -298,6 +408,7 @@ test("records: a start before batch 0 must be the zero fingerprint; counts must 
   assert.equal(verifyRecordsFrom({ count: 0, acc: testBytes32("not zero") }, recs, head), false);
   assert.equal(verifyRecordsFrom({ count: 0, acc: new Uint8Array(32) }, recs.slice(1), head), false);
   assert.equal(verifyRecordsFrom({ count: 3, acc }, [], head), false);
+  assert.equal(verifyRecordsFrom({ count: 1.5, acc }, [], { count: 1.5, acc }), false);
   assert.equal(decodeRecords(new Uint8Array(65)), null);
 });
 

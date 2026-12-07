@@ -69,7 +69,7 @@ export interface DoorPolicy {
   liveTolerance: bigint;
 }
 
-export const DEFAULT_DOOR_POLICY: DoorPolicy = { liveOnly: false, liveTolerance: 90n };
+export const DEFAULT_DOOR_POLICY: Readonly<DoorPolicy> = Object.freeze({ liveOnly: false, liveTolerance: 90n });
 
 /**
  * admit: green. refuse: red. cannot-confirm: grey, staff decide. retry: amber, the holder can show
@@ -104,8 +104,11 @@ export interface Verdict {
   syncStale: boolean;
   /** Seconds since the device synced, by its own clock. */
   syncAge: bigint;
-  /** At sync, the device clock was more than 30 seconds from the latest block's time. */
-  clockWarning: boolean;
+  /**
+   * At sync, the device clock was more than 30 seconds from the latest block's time; null when the sync read no
+   * latest block, so the clock was not checked.
+   */
+  clockWarning: boolean | null;
   eventChanged: boolean;
   /** For a live code: its time minus the device clock, in seconds. */
   liveSkew: bigint | null;
@@ -145,6 +148,10 @@ export interface DoorView {
  * Checkpoints to resume from: the read under the accepted versions and keys, and (when they differ)
  * the read under everything the chain showed. Both come from an earlier view's `read.resume` and
  * `snapshot.read.resume`.
+ *
+ * When the organiser accepts everything the chain showed, the shown checkpoint becomes the accepted one:
+ * pass `{ pinned: old.snapshot.read.resume }`. Accepting only part of it means reading from the start;
+ * that is not a failed check. A checkpoint that no longer fits throws `CheckpointMismatch`.
  */
 export interface DoorResume {
   pinned: ReaderState;
@@ -290,7 +297,8 @@ export function checkTicket(
     listNotFinal: cutoffUnknown || !(view.syncTime > transferCutoff),
     syncStale: abs(view.deviceTimeAtSync - view.syncTime) > SYNC_STALE_SECONDS,
     syncAge: deviceTime - view.deviceTimeAtSync,
-    clockWarning: view.latestBlockTime !== null && abs(view.deviceTimeAtSync - view.latestBlockTime) > CLOCK_WARNING_SECONDS,
+    clockWarning:
+      view.latestBlockTime === null ? null : abs(view.deviceTimeAtSync - view.latestBlockTime) > CLOCK_WARNING_SECONDS,
     eventChanged: view.unpinnedFrom !== null,
   };
   let liveSkew: bigint | null = null;
@@ -308,27 +316,18 @@ export function checkTicket(
   const qr = dec.qr;
   const slot = qr.slot;
   if (qr.liveAt !== null) liveSkew = qr.liveAt - deviceTime;
+  // With live codes not required, an old live code proves no less than a static one.
   if (policy.liveOnly) {
     if (qr.liveAt === null) liveHold = "live-code-needed";
     else if (abs(qr.liveAt - deviceTime) > policy.liveTolerance) liveHold = "code-out-of-date";
   }
 
-  // (2) Event, slot, cancel, class supported.
+  // (2) Event, slot, cancel.
   if (!equal(qr.eventKeyPrefix, view.pins.eventKey.slice(0, 4))) return verdict("refuse", "other-event", slot);
   if (slot >= view.pins.N) return verdict("refuse", "no-ticket", slot);
   if (view.cancelled) return verdict("refuse", "event-cancelled", slot);
-  const opening = view.slots.get(slot);
-  const result = view.read.slots.find((s) => s.index === slot);
-  if (!opening || !result) throw new Error("unreachable: the view holds every slot's opening");
-  if (result.view.kind === "unsupported") return verdict("cannot-confirm", "unsupported", slot);
-  // A version the pass does not pin may make the event or this slot's class unsupported: that greys the
-  // ticket now, so accepting the change never turns an admission into anything else. Unpinned data never admits.
-  const snap = view.snapshot.read.slots.find((s) => s.index === slot);
-  if (snap && snap.view.kind === "unsupported") return verdict("cannot-confirm", "unsupported", slot);
-  if (result.view.kind === "unverified") return verdict("cannot-confirm", "unverified", slot);
-  const st = result.view.state;
 
-  // (3) Signatures.
+  // (3) Signatures, before any grey: amber and grey are only ever shown for a code its named key signed.
   const ek = view.pins.eventKey;
   // A live code is signed as DoorPassLive over its own time: a static signature with a time added, or a
   // live signature with its time removed, recovers another address.
@@ -346,6 +345,19 @@ export function checkTicket(
     );
     if (!promiseSigner) return verdict("refuse", "bad-signature", slot);
   }
+
+  // (2, continued) The class supported, the state verified.
+  const opening = view.slots.get(slot);
+  const result = view.read.slots.find((s) => s.index === slot);
+  if (!opening || !result) throw new Error("unreachable: the view holds every slot's opening");
+  if (result.view.kind === "unsupported") return verdict("cannot-confirm", "unsupported", slot);
+  // A version the pass does not pin may make the event or this slot's class unsupported: that greys the
+  // ticket now, so accepting the change never turns an admission into anything else. Unpinned data never admits.
+  const snap = view.snapshot.read.slots.find((s) => s.index === slot);
+  if (snap && snap.view.kind === "unsupported") return verdict("cannot-confirm", "unsupported", slot);
+  if (result.view.kind === "unverified") return verdict("cannot-confirm", "unverified", slot);
+  const st = result.view.state;
+
   const promiseEpoch = qr.promise ? qr.promise.epoch : null;
   const counts = (epoch: number) =>
     refusalCounts(view, view, opts.refusals, slot, epoch, deviceTime, promiseSigner, promiseEpoch);
@@ -353,8 +365,7 @@ export function checkTicket(
     refusalCounts(view, view.snapshot, opts.refusals, slot, epoch, deviceTime, promiseSigner, promiseEpoch);
   const touchedSinceUnpinned =
     view.unpinnedFrom !== null && result.lastTouch !== null && result.lastTouch >= view.unpinnedFrom;
-  // With live codes not required, an old live code proves no less than a static one.
-  const admit = (reason: "on-chain" | "by-promise"): Verdict => {
+  const admit =(reason: "on-chain" | "by-promise"): Verdict => {
     if (opts.admitted.has(result.group)) return verdict("refuse", "already-in", slot);
     return verdict("admit", reason, slot);
   };

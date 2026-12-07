@@ -106,7 +106,7 @@ export interface DoorCaseOutput {
     reason: VerdictReason;
     listNotFinal?: boolean;
     syncStale?: boolean;
-    clockWarning?: boolean;
+    clockWarning?: boolean | null;
     eventChanged?: boolean;
     liveSkew?: bigint | null;
     syncAge?: bigint;
@@ -556,7 +556,7 @@ export const doorCases: DoorCase[] = [
   },
   {
     name: "no-latest-block",
-    about: "A sync that read no latest block gives no clock warning.",
+    about: "A sync that read no latest block did not check the clock: the warning is null, not false.",
     run() {
       const sc = four(this.name);
       sc.post([claim(sc, 0, A, TILL)]);
@@ -564,7 +564,7 @@ export const doorCases: DoorCase[] = [
         sc,
         qr: ticket(sc, 0, A, tillPromise),
         latestBlockTime: null,
-        expect: { result: "admit", reason: "on-chain", clockWarning: false },
+        expect: { result: "admit", reason: "on-chain", clockWarning: null },
       };
     },
   },
@@ -1304,6 +1304,31 @@ function liveCases(): DoorCase[] {
           policy: LIVE,
           qr: ticket(sc, 0, A, tillPromise, { passSigner: B }),
           expect: { result: "refuse", reason: "bad-signature" },
+        };
+      },
+    },
+    {
+      name: "bad-signature-unverified",
+      about: "A code its named key did not sign is refused before any grey: here the slot's state is unverified.",
+      run() {
+        const sc = owned(this.name);
+        sc.post([]);
+        sc.markMissing(1);
+        return { sc, qr: ticket(sc, 0, A, tillPromise, { passSigner: B }), expect: { result: "refuse", reason: "bad-signature" } };
+      },
+    },
+    {
+      name: "live-only-forged-fresh-code-unverified",
+      about: "Live codes only: a fresh time on a code its named key did not sign is still refused, never grey.",
+      run() {
+        const sc = owned(this.name);
+        sc.post([]);
+        sc.markMissing(1);
+        return {
+          sc,
+          policy: LIVE,
+          qr: ticket(sc, 0, A, tillPromise, { liveAt: dt(sc), passSigner: B }),
+          expect: { result: "refuse", reason: "bad-signature", liveSkew: 0n },
         };
       },
     },

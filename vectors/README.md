@@ -19,7 +19,7 @@ durations in seconds, schema numbers, secp256k1 scalars) are decimal strings; sm
 | `acc.json` | the stream fingerprint over four batches |
 | `stamps.json` | a timestamp entry and the proof that an item existed by a batch |
 | `qr.json` | ticket QR payloads (94, 202, 102 and 210 bytes: static, with a promise, live, live with a promise) with the base45 text a QR carries, payloads a scanner must refuse, and RFC 9285's own base45 examples |
-| `records.json` | 64-byte batch records with the fingerprint after each, and two record pages (a full one = one 4,096-byte chunk, and a partial one) with their Swarm chunk addresses |
+| `records.json` | 64-byte batch records with the fingerprint after each, and a record page (exactly 64 records = one 4,096-byte chunk) with its Swarm chunk address; the two records after it are a tail, not a page |
 | `reader.json` | reader-rule cases: `input` (registry snapshot, `count`, batches, slot openings) -> `output` |
 | `door.json` | one-device scanner cases: pins, sync, refusals, already admitted, device time, QR -> `verdict` |
 
@@ -40,8 +40,8 @@ are final is the caller's business.
   with its `fromBatch`. A pin list is compared with the chain's list as a prefix.
 - `admitted`: the slots already admitted, each named by its group (the lowest index sharing its slotHash).
 - The sync's `syncTime` is the time of the finalised block it read; `deviceTimeAtSync` is the scanner's clock when it
-  synced, and `latestBlockTime` the latest block's time it read then (or null). `deviceTime` is the scanner's clock
-  at the scan.
+  synced, and `latestBlockTime` the latest block's time it read then (or null: then `verdict.clockWarning` is null,
+  the clock was not checked). `deviceTime` is the scanner's clock at the scan.
 - `policy`: whether only live codes are admitted, and the tolerance in seconds.
 - `verdict.result` `retry` is amber: the holder can show another code; it is not an admission attempt.
   `syncAge` is `deviceTime - deviceTimeAtSync`; `liveSkew` is a live code's `at` minus `deviceTime`.

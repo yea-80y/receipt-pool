@@ -68,6 +68,6 @@ def acc_next(acc: bytes, root: bytes, poster: bytes, time: int, block_number: in
 
 
 def record_page_address(page: bytes) -> bytes:
-    if not page or len(page) % 64 or len(page) > 4096:
-        raise ValueError("not a record page")
+    if len(page) != 4096:
+        raise ValueError("not a record page: exactly 64 records")
     return chunk_address(page)

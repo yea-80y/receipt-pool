@@ -332,12 +332,16 @@ test("records: 64-byte batch records, pages and the fingerprint", () => {
   }));
   const chain = accChain(recs);
   v.records.forEach((r: any, k: number) => assert.equal(h(chain[k]!), r.acc));
-  const pages = [recs.slice(0, 64), recs.slice(64)];
-  v.pages.forEach((p: any, k: number) => {
-    assert.equal(h(encodeRecordPage(pages[k]!)), p.bytes);
+  v.pages.forEach((p: any) => {
+    const page = recs.slice(64 * p.index, 64 * p.index + 64);
+    assert.equal(h(encodeRecordPage(page)), p.bytes);
     assert.equal(h(recordPageAddress(b(p.bytes))), p.address);
-    assert.deepEqual(decodeRecords(b(p.bytes))!.map((r) => h(r.root)), pages[k]!.map((r: any) => h(r.root)));
+    assert.deepEqual(decodeRecords(b(p.bytes))!.map((r) => h(r.root)), page.map((r: any) => h(r.root)));
   });
+  // The tail after the last full page is not a page: it comes from the stream's records view.
+  assert.throws(() => encodeRecordPage(recs.slice(64)));
+  assert.throws(() => recordPageAddress(new Uint8Array(128)));
+  assert.equal(decodeRecords(new Uint8Array(128))!.length, 2);
   const head = { count: recs.length, acc: b(v.records[recs.length - 1].acc) };
   assert.ok(verifyRecordsFrom({ count: 0, acc: new Uint8Array(32) }, recs, head));
   assert.ok(verifyRecordsFrom({ count: 64, acc: b(v.records[63].acc) }, recs.slice(64), head));
