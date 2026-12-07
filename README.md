@@ -7,10 +7,11 @@ is created. The holder keeps the ticket; the chain keeps fingerprints. No proof 
 setup, no pairing curve: keccak-256, secp256k1 signatures and domain-separated hashing only.
 
 This repository is the reference library and the frozen test vectors for v1. Status: pre-release.
-Formats are firm in shape and freeze with these vectors.
+Formats are firm in shape and freeze with these vectors. The specification is [SPEC.md](SPEC.md).
 
 ## Layout
 
+- `SPEC.md` - the v1 specification: formats, contracts, the reader rule, the door
 - `src/` - the library (TypeScript, runtime dependencies `@noble/hashes` and `@noble/curves` only)
   - `slots.ts` event key, slot secrets, slot tree and paths · `tags.ts` holder and organiser tags
   - `entry.ts` 160-byte entries (synthetic IV, keystream) · `eip712.ts`, `sig.ts` signed types, strict EIP-2098
