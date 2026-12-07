@@ -3,6 +3,8 @@
 import {
   SCOPE,
   SECP256K1_HALF_N,
+  concat,
+  encodeTerms,
   encodeTicketQr,
   signDoorPass,
   signPromise,
@@ -653,7 +655,7 @@ export const doorCases: DoorCase[] = [
   },
   {
     name: "unpinned-schema-2-untouched",
-    about: "An unpinned version of another schema greys every ticket, even one on chain that nothing touched since: accepting it can only grey.",
+    about: "An unpinned version of another schema greys every ticket, even one on chain that nothing touched since: accepting a change never turns an admission into anything else.",
     run() {
       const sc = four(this.name);
       sc.post([claim(sc, 0, A, TILL)]);
@@ -689,13 +691,13 @@ export const doorCases: DoorCase[] = [
   },
   {
     name: "hidden-change-unclaimed",
-    about: "A hidden change, no promise, a slot nothing touched: no version can change an untouched slot, so no ticket (with the note).",
+    about: "A hidden change, no promise, a slot nothing touched: the hidden version may make the event or the class unsupported, and unsupported is never 'no ticket'.",
     run() {
       const sc = four(this.name);
       sc.post([claim(sc, 0, A, TILL)]);
       const pins = pinsOf(sc);
       pins.versions.push(testBytes32("hidden-version-pin"));
-      return { sc, pins, qr: ticket(sc, 1, A), expect: { result: "refuse", reason: "no-ticket", eventChanged: true } };
+      return { sc, pins, qr: ticket(sc, 1, A), expect: { result: "cannot-confirm", reason: "event-changed", eventChanged: true } };
     },
   },
   {
@@ -824,6 +826,143 @@ export const doorCases: DoorCase[] = [
       const sc = standard(new Scenario({ name: this.name, slotClasses: [GIFT, GIFT, EXCHANGE, 9], sameSecretAs: { 3: 1 } }));
       sc.post([]);
       return { sc, qr: ticket(sc, 3, A, tillPromise), expect: { result: "admit", reason: "by-promise" } };
+    },
+  },
+  {
+    name: "unpinned-key-refusal",
+    about: "A refusal signed by a new account key the organiser has not accepted greys a ticket on chain: accepting the key would refuse it.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      const pins = pinsOf(sc);
+      sc.setKey(K.issuer2);
+      sc.post([]);
+      return {
+        sc,
+        pins,
+        qr: ticket(sc, 0, A, tillPromise),
+        refusals: [refusal(sc, 0, 0, K.issuer2)],
+        expect: { result: "cannot-confirm", reason: "event-changed", eventChanged: true },
+      };
+    },
+  },
+  {
+    name: "unpinned-void-delegate-refusal",
+    about: "A refusal by a VOID delegate that only an unaccepted version names greys a ticket on chain.",
+    run() {
+      const sc = standard(new Scenario({ name: this.name, slotClasses: [GIFT, GIFT, EXCHANGE, LOCKED] }), { delegates: [] });
+      sc.post([claim(sc, 0, A, TILL)]);
+      const pins = pinsOf(sc);
+      sc.terms(baseTerms(4));
+      sc.post([]);
+      return {
+        sc,
+        pins,
+        qr: ticket(sc, 0, A, tillPromise),
+        refusals: [refusal(sc, 0, 0, DEL)],
+        expect: { result: "cannot-confirm", reason: "event-changed", eventChanged: true },
+      };
+    },
+  },
+  {
+    name: "invalid-terms-key-promise",
+    about: "While the terms in force are not VALID no promise holds, not even the account key's: a claim would not count.",
+    run() {
+      const sc = four(this.name);
+      sc.terms(concat(encodeTerms(baseTerms(4)), new Uint8Array(32)));
+      sc.post([]);
+      return { sc, qr: ticket(sc, 1, A, { signer: ISS, epoch: 0 }), expect: { result: "refuse", reason: "no-ticket" } };
+    },
+  },
+  {
+    name: "hidden-key-refusal",
+    about: "A key the pass pins and the sync does not show yet is the accepted key: its refusal refuses.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      const pins = pinsOf(sc);
+      pins.keys.push({ key: K.issuer2.addr, fromBatch: sc.count });
+      return {
+        sc,
+        pins,
+        qr: ticket(sc, 0, A, tillPromise),
+        refusals: [refusal(sc, 0, 0, K.issuer2)],
+        expect: { result: "refuse", reason: "refused-by-organiser", eventChanged: true },
+      };
+    },
+  },
+  {
+    name: "hidden-key-replaced-key-refusal",
+    about: "Under a hidden key, the key it replaced no longer refuses; the slot reads under a change the sync does not show, so it greys.",
+    run() {
+      const sc = four(this.name);
+      sc.post([claim(sc, 0, A, TILL)]);
+      const pins = pinsOf(sc);
+      pins.keys.push({ key: K.issuer2.addr, fromBatch: sc.count });
+      return {
+        sc,
+        pins,
+        qr: ticket(sc, 0, A, tillPromise),
+        refusals: [refusal(sc, 0, 0, ISS)],
+        expect: { result: "cannot-confirm", reason: "event-changed", eventChanged: true },
+      };
+    },
+  },
+  {
+    name: "unpinned-later-cutoff",
+    about: "An unpinned version with a later transferCutoff turns the list-not-final note on (a note only adds caution).",
+    run() {
+      const sc = four(this.name);
+      sc.versions = [];
+      sc.terms(baseTerms(4, { transferCutoff: T0 }));
+      sc.post([claim(sc, 0, A, TILL)]);
+      const pins = pinsOf(sc);
+      sc.terms(baseTerms(4));
+      sc.post([]);
+      return {
+        sc,
+        pins,
+        qr: ticket(sc, 0, A, tillPromise),
+        expect: { result: "admit", reason: "on-chain", listNotFinal: true, eventChanged: true },
+      };
+    },
+  },
+  {
+    name: "unpinned-delegate-limit-from-its-version",
+    about: "A VOID delegate named only by an unaccepted later version is capped from that version's time (400 days), not the accepted one's: its refusal greys.",
+    run() {
+      const sc = standard(new Scenario({ name: this.name, slotClasses: [GIFT, GIFT, EXCHANGE, LOCKED] }), { delegates: [] });
+      sc.post([claim(sc, 0, A, TILL)]);
+      const pins = pinsOf(sc);
+      sc.terms(baseTerms(4, { delegates: [delegate(DEL, SCOPE.VOID, T0 + 500n * DAY)] }), T0 + 200n * DAY);
+      sc.post([], T0 + 200n * DAY + WINDOW);
+      return {
+        sc,
+        pins,
+        syncTime: T0 + 450n * DAY,
+        qr: ticket(sc, 0, A),
+        refusals: [refusal(sc, 0, 0, DEL)],
+        expect: { result: "cannot-confirm", reason: "event-changed", listNotFinal: false, eventChanged: true },
+      };
+    },
+  },
+  {
+    name: "unpinned-invalid-terms-cutoff",
+    about: "An unpinned schema-1 version that is not VALID leaves no cut-off to read, so the list-not-final note stays on.",
+    run() {
+      const sc = four(this.name);
+      sc.versions = [];
+      sc.terms(baseTerms(4, { transferCutoff: T0 }));
+      sc.post([claim(sc, 0, A, TILL)]);
+      const pins = pinsOf(sc);
+      sc.terms(concat(encodeTerms(baseTerms(4, { transferCutoff: T0 })), new Uint8Array(32)));
+      sc.post([]);
+      return {
+        sc,
+        pins,
+        qr: ticket(sc, 0, A, tillPromise),
+        expect: { result: "admit", reason: "on-chain", listNotFinal: true, eventChanged: true },
+      };
     },
   },
 ];

@@ -92,7 +92,7 @@ function bentTerms(r: Rng, t: TermsV1): Bytes {
       bytes[32 + 64] = 1; // high bits in transferCutoff (uint64)
       return bytes;
     case 2:
-      bytes[32 + 31] = (bytes[32 + 31]! + 32) & 0xff; // classes offset moved
+      bytes[32 + 63] = (bytes[32 + 63]! + 32) & 0xff; // classes offset moved (its word is bytes 64..95)
       return bytes;
     case 3:
       bytes[31] = 0x40; // first word not 0x20: schema 0

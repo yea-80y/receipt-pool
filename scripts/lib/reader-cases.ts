@@ -452,6 +452,16 @@ export const readerCases: ReaderCase[] = [
     },
   },
   {
+    name: "batch-not-4000-bytes",
+    about: "A payload that is not 4,000 bytes counts as missing, even when the root is its true chunk address.",
+    run() {
+      const sc = standard(four(this.name));
+      sc.post([claim(sc, 0, A, ISS)]);
+      sc.markOversize(0);
+      return { sc, expect: { 0: { unverified: 0 }, 1: { unverified: 0 }, 2: { unverified: 0 }, 3: { unverified: 0 } } };
+    },
+  },
+  {
     name: "before-registration",
     about: "State starts at the first version's fromBatch: entries in earlier batches are ignored.",
     run() {

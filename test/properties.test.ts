@@ -150,6 +150,15 @@ test("the reader refuses inconsistent inputs instead of guessing", () => {
   assert.throws(() => readEvent({ ...ok, event: { ...ok.event, versions: [] } }));
 });
 
+test("Door: the view needs every slot's opening", () => {
+  const sc = standard(new Scenario({ name: "prop/door-subset", slotClasses: [GIFT, GIFT] }));
+  sc.post([]);
+  const input = sc.input();
+  const sync = { event: input.event, count: input.count, batches: input.batches, syncTime: sc.time };
+  assert.throws(() => buildDoorView(pinsOf(sc), sync, input.slots.slice(0, 1)), /every slot/);
+  assert.doesNotThrow(() => buildDoorView(pinsOf(sc), sync, input.slots));
+});
+
 test("Door: one admission per slot across scans", () => {
   const sc = standard(new Scenario({ name: "prop/door", slotClasses: [GIFT, GIFT] }));
   sc.post([claim(sc, 0, K.holderA, K.till)]);

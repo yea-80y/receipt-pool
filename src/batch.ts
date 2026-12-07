@@ -96,7 +96,12 @@ export function segmentProof(payload: Bytes, segmentIndex: number): Bytes[] {
   return path;
 }
 
-/** Checks a segment against a chunk address; refuses any path that is not depth 7. */
+const is32 = (x: unknown): x is Bytes => x instanceof Uint8Array && x.length === 32;
+
+/**
+ * Checks a segment against a chunk address; refuses any path that is not depth 7. Proofs come from outside:
+ * any malformed input is refused (false), never thrown.
+ */
 export function verifySegmentProof(
   address: Bytes,
   span: number,
@@ -104,14 +109,15 @@ export function verifySegmentProof(
   segment: Bytes,
   path: Bytes[],
 ): boolean {
-  if (path.length !== BMT_DEPTH) return false;
+  if (!Array.isArray(path) || path.length !== BMT_DEPTH) return false;
   if (!Number.isInteger(segmentIndex) || segmentIndex < 0 || segmentIndex >= SEGMENTS) return false;
-  assertLength(segment, SEGMENT_SIZE, "segment");
+  if (!Number.isInteger(span) || span < 0 || span > 2 ** 53 - 1) return false;
+  if (!is32(segment)) return false;
   let h = segment;
   let idx = segmentIndex;
   for (let j = 0; j < BMT_DEPTH; j++) {
-    const sib = path[j]!;
-    assertLength(sib, 32, "BMT sibling");
+    const sib = path[j];
+    if (!is32(sib)) return false;
     h = (idx & 1) === 1 ? keccak256(concat(sib, h)) : keccak256(concat(h, sib));
     idx >>>= 1;
   }
@@ -138,10 +144,14 @@ export function entryProof(payload: Bytes, offset: number): Bytes[][] {
 
 /** Checks a whole 160-byte entry at `offset` against a batch root: one depth-7 path per segment. */
 export function verifyEntryProof(root: Bytes, offset: number, entry: Bytes, paths: Bytes[][]): boolean {
-  assertLength(entry, ENTRY_SIZE, "entry");
-  if (paths.length !== ENTRY_SEGMENTS) return false;
+  if (!(entry instanceof Uint8Array) || entry.length !== ENTRY_SIZE) return false;
+  if (!Number.isInteger(offset) || offset < 0 || offset >= BATCH_ENTRIES) return false;
+  if (!Array.isArray(paths) || paths.length !== ENTRY_SEGMENTS) return false;
   const first = entryTagSegmentIndex(offset);
-  return paths.every((path, k) =>
-    verifySegmentProof(root, BATCH_SIZE, first + k, entry.slice(k * SEGMENT_SIZE, (k + 1) * SEGMENT_SIZE), path),
-  );
+  // An indexed loop, not paths.every: every() skips the holes of a sparse array, which would pass unchecked.
+  for (let k = 0; k < ENTRY_SEGMENTS; k++) {
+    const segment = entry.slice(k * SEGMENT_SIZE, (k + 1) * SEGMENT_SIZE);
+    if (!verifySegmentProof(root, BATCH_SIZE, first + k, segment, paths[k]!)) return false;
+  }
+  return true;
 }

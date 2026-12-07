@@ -218,6 +218,23 @@ test("batch: BMT root, chunk address, entry proofs", () => {
   otherBody[100] = otherBody[100]! ^ 1;
   assert.ok(!verifyEntryProof(b(v.root), ep.offset, otherBody, paths), "same tag, another body");
   assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry), paths.slice(0, 1)), "the tag segment alone");
+  // Malformed proofs are refused, never thrown and never passed unchecked.
+  assert.ok(!verifyEntryProof(b(v.root), ep.offset, otherBody, new Array(5)), "five holes");
+  const holed = paths.slice();
+  delete holed[3];
+  assert.ok(!verifyEntryProof(b(v.root), ep.offset, otherBody, holed), "one hole where the body differs");
+  assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry), holed), "one hole");
+  assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry), [...paths, paths[0]!]), "six paths");
+  assert.ok(!verifyEntryProof(b(v.root), 25, b(ep.entry), paths), "offset past the batch");
+  assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry).slice(0, 159), paths), "short entry");
+  const shortSibling = paths.map((p: Uint8Array[]) => p.slice());
+  shortSibling[0]![2] = shortSibling[0]![2]!.slice(0, 31);
+  assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry), shortSibling), "a 31-byte sibling");
+  const nullSibling = paths.map((p: Uint8Array[]) => p.slice());
+  (nullSibling[1] as unknown[])[4] = null;
+  assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry), nullSibling), "a sibling that is not bytes");
+  assert.ok(!verifySegmentProof(b(v.root), 4000, ep.offset * 5, b(ep.entry).slice(0, 31), paths[0]!), "a 31-byte segment");
+  assert.ok(!verifySegmentProof(b(v.root), -1, ep.offset * 5, b(ep.entry).slice(0, 32), paths[0]!), "a negative span");
 });
 
 test("acc: the stream fingerprint", () => {

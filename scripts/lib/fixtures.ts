@@ -6,8 +6,11 @@ import {
   ENTRY_SIZE,
   BATCH_ENTRIES,
   addressOf,
+  BATCH_SIZE,
+  CHUNK_SIZE,
   batchRoot,
   buildBatch,
+  chunkAddress,
   buildSlotTree,
   concat,
   leaf,
@@ -187,6 +190,18 @@ export class Scenario {
   /** The reader cannot get this batch's bytes. */
   markMissing(index: number): this {
     this.missing.add(index);
+    return this;
+  }
+
+  /**
+   * Batch `index` becomes a full 4,096-byte chunk (its 4,000 bytes and 96 zero bytes) under that chunk's true
+   * address: the root and the bytes agree, but a batch is 4,000 bytes.
+   */
+  markOversize(index: number): this {
+    const b = this.batches[index]!;
+    const big = concat(b.payload!, new Uint8Array(CHUNK_SIZE - BATCH_SIZE));
+    b.payload = big;
+    b.root = chunkAddress(big);
     return this;
   }
 

@@ -66,8 +66,7 @@ export type VerdictReason =
   | "bad-signature"
   | "refused-by-organiser"
   | "another-owner"
-  | "already-in"
-  | "slot-unknown";
+  | "already-in";
 
 export interface Verdict {
   result: VerdictResult;
@@ -93,6 +92,7 @@ export interface DoorView {
   /** Terms in force for the door: the latest pinned version's, or null if it is not VALID. */
   terms: TermsV1 | null;
   termsTime: bigint;
+  /** The last pinned key, also when the chain the device synced does not show it yet. */
   currentKey: Bytes | null;
   /**
    * The same, from every version and key the chain shows, pinned or not. Used ONLY to answer
@@ -116,6 +116,8 @@ function pinnedPrefix<T>(chain: T[], pins: T[], same: (a: T, b: T) => boolean): 
  */
 export function buildDoorView(pins: DoorPins, sync: DoorSync, slots: SlotOpening[]): DoorView {
   const ev = sync.event;
+  // Every opening: a duplicate slotHash is read through the event's lowest index, which a subset could miss.
+  if (slots.length !== pins.N) throw new Error("the door needs every slot's opening");
   if (
     ev.chainId !== pins.chainId ||
     !equal(ev.pool, pins.pool) ||
@@ -152,6 +154,8 @@ export function buildDoorView(pins: DoorPins, sync: DoorSync, slots: SlotOpening
   const keys = ev.keys.slice(0, pk);
   const read = readEvent({ event: { ...ev, versions, keys }, count: sync.count, batches: sync.batches, slots });
   const pinned = termsOf(versions, keys);
+  // A key the pass pins and the sync does not show yet is still the organiser's accepted key.
+  if (pins.keys.length > pk) pinned.currentKey = pins.keys[pins.keys.length - 1]!.key;
   const showsMore = pv < ev.versions.length || pk < ev.keys.length;
   const snapshot = showsMore
     ? { read: readEvent({ event: ev, count: sync.count, batches: sync.batches, slots }), ...termsOf(ev.versions, ev.keys) }
@@ -170,9 +174,17 @@ export function buildDoorView(pins: DoorPins, sync: DoorSync, slots: SlotOpening
   };
 }
 
+/** Which signers are in force: the door's pinned view, or (grey-only) what the chain shows. */
+interface SignerView {
+  terms: TermsV1 | null;
+  termsTime: bigint;
+  currentKey: Bytes | null;
+}
+
 /** A refusal for (slot, epoch) counts if its signer is in force at the device time. */
 function refusalCounts(
   view: DoorView,
+  under: SignerView,
   refusals: SignedRefuse[],
   slot: number,
   epoch: number,
@@ -185,14 +197,14 @@ function refusalCounts(
     if (!equal(m.eventKey, view.pins.eventKey) || m.slot !== slot || m.epoch !== epoch) continue;
     const signer = recoverRefuse(view.ctx, m, r.sig);
     if (!signer) continue;
-    if (view.currentKey && equal(signer, view.currentKey)) return true;
+    if (under.currentKey && equal(signer, under.currentKey)) return true;
     if (
-      view.terms &&
-      view.terms.delegates.some(
+      under.terms &&
+      under.terms.delegates.some(
         (d) =>
           equal(d.key, signer) &&
           (d.scopes & SCOPE.VOID) !== 0 &&
-          deviceTime <= delegateLimit(d, view.termsTime),
+          deviceTime <= delegateLimit(d, under.termsTime),
       )
     ) {
       return true;
@@ -212,9 +224,14 @@ export function checkTicket(
   opts: { deviceTime: bigint; refusals: SignedRefuse[]; admitted: ReadonlySet<number> },
 ): Verdict {
   const { deviceTime } = opts;
-  const transferCutoff = view.terms?.transferCutoff ?? 0n;
+  // Under an unpinned change the later cut-off of the two views; terms that are not VALID give no cut-off, so the
+  // list cannot be final. The note only ever adds caution.
+  const pinnedCutoff = view.terms?.transferCutoff ?? 0n;
+  const shownCutoff = view.unpinnedFrom !== null ? (view.snapshot.terms?.transferCutoff ?? 0n) : 0n;
+  const transferCutoff = shownCutoff > pinnedCutoff ? shownCutoff : pinnedCutoff;
+  const cutoffUnknown = view.terms === null || (view.unpinnedFrom !== null && view.snapshot.terms === null);
   const notes = {
-    listNotFinal: !(view.syncTime > transferCutoff),
+    listNotFinal: cutoffUnknown || !(view.syncTime > transferCutoff),
     syncStale:
       (deviceTime > view.syncTime ? deviceTime - view.syncTime : view.syncTime - deviceTime) > SYNC_STALE_SECONDS,
     eventChanged: view.unpinnedFrom !== null,
@@ -238,10 +255,10 @@ export function checkTicket(
   if (view.cancelled) return verdict("refuse", "event-cancelled", slot);
   const opening = view.slots.get(slot);
   const result = view.read.slots.find((s) => s.index === slot);
-  if (!opening || !result) return verdict("cannot-confirm", "slot-unknown", slot);
+  if (!opening || !result) throw new Error("unreachable: the view holds every slot's opening");
   if (result.view.kind === "unsupported") return verdict("cannot-confirm", "unsupported", slot);
   // A version the pass does not pin may make the event or this slot's class unsupported: that greys the
-  // ticket now, so accepting the change never turns a verdict more cautious. Unpinned data never admits.
+  // ticket now, so accepting the change never turns an admission into anything else. Unpinned data never admits.
   const snap = view.snapshot.read.slots.find((s) => s.index === slot);
   if (snap && snap.view.kind === "unsupported") return verdict("cannot-confirm", "unsupported", slot);
   if (result.view.kind === "unverified") return verdict("cannot-confirm", "unverified", slot);
@@ -262,7 +279,9 @@ export function checkTicket(
   }
   const promiseEpoch = qr.promise ? qr.promise.epoch : null;
   const counts = (epoch: number) =>
-    refusalCounts(view, opts.refusals, slot, epoch, deviceTime, promiseSigner, promiseEpoch);
+    refusalCounts(view, view, opts.refusals, slot, epoch, deviceTime, promiseSigner, promiseEpoch);
+  const countsAsShown = (epoch: number) =>
+    refusalCounts(view, view.snapshot, opts.refusals, slot, epoch, deviceTime, promiseSigner, promiseEpoch);
   const touchedSinceUnpinned =
     view.unpinnedFrom !== null && result.lastTouch !== null && result.lastTouch >= view.unpinnedFrom;
   const admit = (reason: "on-chain" | "by-promise"): Verdict => {
@@ -274,6 +293,9 @@ export function checkTicket(
   if (st.status === "owned" && equal(st.owner, qr.owner)) {
     if (counts(st.n)) return verdict("refuse", "refused-by-organiser", slot);
     if (touchedSinceUnpinned) return verdict("cannot-confirm", "event-changed", slot);
+    // A refusal that counts only under a key or VOID delegate the organiser has not accepted greys:
+    // accepting the change would refuse, and accepting a change never turns an admission into anything else.
+    if (view.unpinnedFrom !== null && countsAsShown(st.n)) return verdict("cannot-confirm", "event-changed", slot);
     return admit("on-chain");
   }
   // The slot's state depends on a batch read under a change the pins do not cover: only a counting
@@ -327,6 +349,9 @@ export function checkTicket(
     }
   }
   if (st.status === "owned") return verdict("refuse", "another-owner", slot);
+  // The sync is older than the pass: a version it does not show may make this slot unsupported, and
+  // unsupported is never "no ticket".
+  if (view.hidden) return verdict("cannot-confirm", "event-changed", slot);
   return verdict("refuse", "no-ticket", slot);
 }
 

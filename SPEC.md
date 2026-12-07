@@ -292,16 +292,21 @@ and hashes of the terms versions and of the key history.
   - A promise that is live and fills the slot is refused on its signer or its slot's class only if it fails both
     under the accepted versions and keys and under the latest the chain shows; otherwise it is "cannot confirm".
   - A version the device has not accepted that makes the event or the slot's class unsupported makes the ticket
-    "cannot confirm" now, so accepting it can only grey a verdict, never the reverse.
+    "cannot confirm" now, so accepting a change never turns an admission into anything else.
+  - A refusal that counts only under a key or delegate the device has not accepted makes the ticket "cannot
+    confirm".
   - If the pass pins a version or key the chain does not show, the sync is older than the pass: f is the first
-    batch, and a promise that is live and fills the slot is never refused on its signer. A slot no entry touched
-    reads the same under any versions and keys, so a ticket without a promise on it keeps its verdict.
-  - Unpinned data never admits.
+    batch, the last key the pass pins is the account's current key, and a promise that is live and fills the slot
+    is never refused on its signer or its slot's class. A version the chain does not show may make the event or a
+    class unsupported, so no ticket is answered "no ticket": whatever passes checks 1-3 and meets no counting
+    refusal is "cannot confirm".
+  - Unpinned data never admits. The "list not final" note reads the later transferCutoff of the accepted terms and
+    the latest the chain shows.
 - It reads the stream's `head()` and the registry at one finalised block from two RPC operators, which must agree.
   Bytes may come from anywhere (either RPC, a mirror by root): they are checked against the roots.
 - If the finalised block's time is more than 30 minutes from the device clock, every verdict carries the note
   "cannot confirm this is current". Until its last sync is after transferCutoff plus finality, every verdict
-  carries the note "list not final".
+  carries the note "list not final"; while the terms in force are not VALID there is no cut-off, so the note stays.
 - A live promise never outranks an owner. It fills a slot that is unclaimed (epoch 0), or returned or void (epoch
   n + 1), and nothing else. A counting refusal always refuses.
 
@@ -312,8 +317,8 @@ and hashes of the terms versions and of the key history.
 3. The DoorPass signature recovers `owner`; it and the Promise signature follow the signature rules of entries (§4).
 4. State `owned` with owner_s = owner: refuse if a counting refusal exists for (slot, the state's n); otherwise
    admit ("on chain").
-5. Otherwise, with a promise: no counting refusal for (slot, the promise's epoch); the slot's class is in the terms
-   in force; its signer is the account's current key, or (epoch 0 only) a till in the terms in force with device
+5. Otherwise, with a promise: no counting refusal for (slot, the promise's epoch); the terms in force are VALID and
+   hold the slot's class; its signer is the account's current key, or (epoch 0 only) a till in the terms in force with device
    time <= notAfter and the slot in its range, or (epoch >= 1 only) a delegate with REISSUE and device time <=
    notAfter; device time <= expiresAt; and
    (unclaimed, n = 0, epoch = 0) or (returned or void, epoch = n + 1): admit ("by promise"). Otherwise refuse
