@@ -18,7 +18,10 @@
     "check": "tsc --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
     "vectors": "node --import tsx scripts/gen-vectors.ts",
-    "vectors:check": "node --import tsx scripts/gen-vectors.ts --check"
+    "vectors:check": "node --import tsx scripts/gen-vectors.ts --check",
+    "test:python": "python3 py/run_vectors.py",
+    "differential": "node --import tsx scripts/differential.ts",
+    "bee-check": "node --import tsx scripts/bee-check.ts"
   },
   "dependencies": {
     "@noble/curves": "^2.5.0",

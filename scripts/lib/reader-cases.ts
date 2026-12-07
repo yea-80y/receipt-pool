@@ -625,6 +625,80 @@ export const readerCases: ReaderCase[] = [
     },
   },
   {
+    name: "return-keeps-entry-flags",
+    about: "A return's state is owner RETURN with the move entry's flags (here the locked bit).",
+    run() {
+      const sc = standard(four(this.name));
+      sc.post([claim(sc, 0, A, ISS)]);
+      sc.post([move(sc, 0, { n: 0, v: 0 }, "RETURN", A, { flags: 1 })]);
+      return { sc, expect: { 0: { status: "returned", owner: "RETURN", v: 1, flags: 1 } }, applied: 2 };
+    },
+  },
+  {
+    name: "return-after-cutoff",
+    about: "time(b) <= transferCutoff binds returns too; only maxMoves exempts them.",
+    run() {
+      const sc = standard(four(this.name), { transferCutoff: T0 + 2n * WINDOW });
+      sc.post([claim(sc, 2, A, ISS)], T0 + WINDOW);
+      sc.post([move(sc, 2, { n: 0, v: 0 }, "RETURN", A)], T0 + 2n * WINDOW + 1n);
+      return { sc, expect: { 2: { status: "owned", owner: A } }, applied: 1 };
+    },
+  },
+  {
+    name: "schema-2-shadowed",
+    about: "A schema-2 version shadowed by a schema-1 version at the same fromBatch still makes the event unsupported.",
+    run() {
+      const sc = new Scenario({ name: this.name, slotClasses: [GIFT, GIFT, EXCHANGE, LOCKED] });
+      sc.setKey(ISS);
+      sc.terms({ ...baseTerms(4), schema: 2 });
+      sc.terms(baseTerms(4));
+      sc.post([claim(sc, 0, A, ISS)]);
+      return { sc, expect: Object.fromEntries([0, 1, 2, 3].map((i) => [i, { unsupported: 0 }])) };
+    },
+  },
+  {
+    name: "schema-2-at-count",
+    about: "A schema-2 update with no batch after it yet: the event already reads unsupported from count.",
+    run() {
+      const sc = standard(four(this.name));
+      sc.post([claim(sc, 0, A, ISS)]);
+      sc.terms({ ...baseTerms(4), schema: 2 });
+      return { sc, expect: Object.fromEntries([0, 1, 2, 3].map((i) => [i, { unsupported: 1 }])) };
+    },
+  },
+  {
+    name: "same-secret-lowest-index",
+    about: "Two slots with one slotHash are read through the lower index: its class and its place in a till's range.",
+    run() {
+      const sc = new Scenario({ name: this.name, slotClasses: [GIFT, GIFT, GIFT, 9], sameSecretAs: { 3: 1 } });
+      standard(sc, { tills: [till(TILL, T0 + 30n * DAY, 2, 2)] });
+      sc.post([claim(sc, 3, A, TILL), claim(sc, 2, B, TILL)]);
+      sc.post([claim(sc, 3, C, ISS)]);
+      sc.post([move(sc, 3, { n: 0, v: 0 }, A, C)]);
+      return {
+        sc,
+        expect: {
+          1: { status: "owned", owner: A, v: 1, group: 1 },
+          2: { status: "owned", owner: B },
+          3: { status: "owned", owner: A, v: 1, group: 1 },
+        },
+        applied: 3,
+      };
+    },
+  },
+  {
+    name: "delegate-cap-per-version",
+    about: "The 400-day cap counts from the time of the version in force: a delegate carried into a later version gets that version's cap.",
+    run() {
+      const terms = baseTerms(4, { delegates: [delegate(DEL, SCOPE.VOID | SCOPE.REISSUE, T0 + 500n * DAY)] });
+      const sc = standard(four(this.name), terms);
+      sc.post([claim(sc, 0, A, ISS)], T0 + WINDOW);
+      sc.terms(terms, T0 + 300n * DAY);
+      sc.post([voidE(sc, 0, 0, DEL)], T0 + 401n * DAY);
+      return { sc, expect: { 0: { status: "void", n: 1 } }, applied: 2 };
+    },
+  },
+  {
     name: "holder-view",
     about: "A holder's reader with one slot opening reaches the same state for that slot as the organiser's.",
     run() {

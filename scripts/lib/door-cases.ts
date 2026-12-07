@@ -577,6 +577,17 @@ export const doorCases: DoorCase[] = [
     },
   },
   {
+    name: "till-promise-below-range",
+    about: "A till's promise counts only for a slot in its range: below firstSlot it does not.",
+    run() {
+      const sc = four(this.name);
+      sc.versions = [];
+      sc.terms(baseTerms(4, { tills: [till(TILL, T0 + 30n * DAY, 2, 2)] }));
+      sc.post([]);
+      return { sc, qr: ticket(sc, 1, A, tillPromise), expect: { result: "refuse", reason: "no-ticket" } };
+    },
+  },
+  {
     name: "refusal-while-unpinned",
     about: "A counting refusal still refuses a slot touched under an unpinned change.",
     run() {

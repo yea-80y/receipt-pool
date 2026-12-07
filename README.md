@@ -20,16 +20,23 @@ Formats are firm in shape and freeze with these vectors.
 - `vectors/` - frozen test vectors (JSON). Every key in them is a TEST key derived from a public label.
 - `scripts/gen-vectors.ts` - regenerates the vectors; refuses to write a reader or door case whose
   result differs from its hand-written expectation (`scripts/lib/*-cases.ts`).
+- `py/` - a second reader in Python, standard library only, written from the format text alone.
+- `scripts/differential.ts` - random streams read by both readers; every output must agree.
+- `scripts/bee-check.ts` - stores the vectors' chunks on a local test Bee and compares addresses.
 
 ## Use
 
 ```
 npm install
-npm test               # cross-checks (viem, Swarm BMT), properties, vector runner, freshness
-npm run vectors:check  # the vector files match the generator
+npm test                   # cross-checks (viem, Swarm BMT), properties, vector runner, freshness
+npm run vectors:check      # the vector files match the generator
+npm run test:python        # the Python reader against the vectors
+npm run differential -- --streams 300 --seed 1
+npm run bee-check -- --bee http://127.0.0.1:11633 --batch <batch id>   # local test cluster only
 ```
 
-Writing another implementation: start from `test/vectors.test.ts`, which reads only `vectors/`.
+Writing another implementation: start from `test/vectors.test.ts`, which reads only `vectors/`;
+`vectors/README.md` describes the files.
 
 ## License
 
