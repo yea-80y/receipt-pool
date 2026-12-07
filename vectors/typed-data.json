@@ -1,0 +1,58 @@
+{
+  "note": "Receipt Pool v1 test vectors. Every key here is a TEST key derived from a public label; never use one for anything real.",
+  "domain": {
+    "name": "Receipt Pool",
+    "version": "1",
+    "chainId": "31337",
+    "verifyingContract": "0x37db583211244824d381b7a12b066d57af5e2afc"
+  },
+  "domainSeparator": "0xf3fb96244abbf2917252073df40856b2dc1735bc03023f61787843a92d2c23a4",
+  "signerPrivateKey": "0x6a435dd3faf12aca8c3f3e2c2b059c9f79ce1baf032f07728c1fb14d364d7b3c",
+  "signer": "0xf560e75e0229009bdaea1f94492d5f01bfaadab6",
+  "Entry": {
+    "message": {
+      "eventKey": "0xc7afb5da6c775c6c549c9e69516b02b5e7881a1c71d92491ec6b137bb4cc4a21",
+      "tag": "0x3c37a3695cf8d6d6344275ceb77b3c9698fcda6c08cae8405187b1fbf00de373",
+      "kind": 1,
+      "flags": 1,
+      "owner": "0x7ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5",
+      "ref": "0x15fe305598f3b56d9cf6020fddebaee9794d40c5a3d786432ba5eb1e6f87d452"
+    },
+    "structHash": "0x00394dde9c23167964a56f75d3fa302d6dabce3fe4e464da849af43822055823",
+    "digest": "0x54668789ac229d4154f2f99c6d0a2c7d779404a97eb3e8024ba422dc5b30f6a5",
+    "sig": "0x9075878ad1f9c466b310dcc701331df408d24c609e6ce68c26a17c9daf0b89944622256e35368c142d40a5bd0ce37942bcc95c36873a2f7fc5e95f168bbce104"
+  },
+  "Promise": {
+    "message": {
+      "eventKey": "0xc7afb5da6c775c6c549c9e69516b02b5e7881a1c71d92491ec6b137bb4cc4a21",
+      "slot": 3,
+      "epoch": 1,
+      "owner": "0x35fac62f32668962e0d5b80115de61b8966942e1",
+      "ref": "0x7bb2bce3f3c23706990380e19a8b2b836a1970eb6e226e59cf9d72547756ade8",
+      "expiresAt": "1800086400"
+    },
+    "structHash": "0xe18c8069f4f274d6978b5416cf4954bd7de36c7a9504d0476124024481b00015",
+    "digest": "0x96ccf3fbad01a7040f164018266dfb066ddd1d43a99d5dd7e3c0ed3776e5c237",
+    "sig": "0x3f6f3e2b9497c21f475c13643fc3813abf963069a846c8b8f0537595e9dedee2b8cef61cd3b53bb9876057c693240a44078169867f62499ad94a1e18f13f2ae6"
+  },
+  "DoorPass": {
+    "message": {
+      "eventKey": "0xc7afb5da6c775c6c549c9e69516b02b5e7881a1c71d92491ec6b137bb4cc4a21",
+      "slot": 3,
+      "owner": "0x35fac62f32668962e0d5b80115de61b8966942e1"
+    },
+    "structHash": "0x8194b8c4afb0d587e1f355b860a76e4d3d7eb6ae149fb430cdff30d21513571c",
+    "digest": "0xc7d3af90b56ce6912535d0e7b9a065bb5d052426ee9378e464f7999555cbccfd",
+    "sig": "0xbd96da36a0e34d8649c1cbc7265ddea142c117206b4ca6bc7d52aa6291e19c1424504bc3912c18aee7e870516fbb835cf844bbb643c77f6a91b317a82d25ada5"
+  },
+  "Refuse": {
+    "message": {
+      "eventKey": "0xc7afb5da6c775c6c549c9e69516b02b5e7881a1c71d92491ec6b137bb4cc4a21",
+      "slot": 3,
+      "epoch": 1
+    },
+    "structHash": "0xf720032438b950958f118bcf3830e9cdd3320a36e08458b1427bb311c64be9a9",
+    "digest": "0x36b2fc68e20c91f4decdd12fc24d00d3e1b1f6cd9b3bcaf6b0da22b986bdb275",
+    "sig": "0x79c0b7c1288ac1951963214efdac502a988864a9257feb51cb51b364320a4c22d9afde34f40d323a697750731a061bef63af184e19d26d091e7c6fb8b74adbf9"
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "name": "receipt-pool",
+  "version": "0.1.0",
+  "description": "Receipt Pool: a privacy pool for tickets. Reference library and test vectors.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "vectors": "node --import tsx scripts/gen-vectors.ts",
+    "vectors:check": "node --import tsx scripts/gen-vectors.ts --check"
+  },
+  "dependencies": {
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0"
+  },
+  "devDependencies": {
+    "@ethersphere/core-sdk": "^0.2.2",
+    "@types/node": "^24.0.0",
+    "tsx": "^4.23.15",
+    "typescript": "~5.9.3",
+    "viem": "^2.58.10"
+  }
+}

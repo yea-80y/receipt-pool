@@ -1,0 +1,73 @@
+{
+  "note": "Receipt Pool v1 test vectors. Every key here is a TEST key derived from a public label; never use one for anything real.",
+  "rule": "valid only if r in [1, n-1], s in [1, n/2] after masking the parity bit, and the recovered address is non-zero",
+  "signer": "0x3b080238b9ebe9201fe74a064731e9fddc69847e",
+  "cases": [
+    {
+      "name": "valid",
+      "digest": "0xd8d758975f820944fe93840d139ac32021d244f57ba0d952cc5b1a5b1048f18a",
+      "sig": "0x6d07ba4607a6ea95119a83a63c53b05e229e466be484fd58d8415f0cdc4936f8f7424aa7ccda1e92f141c10c3020e5a5bec4f651e155db2f444f5165569110d8",
+      "recovered": "0x3b080238b9ebe9201fe74a064731e9fddc69847e"
+    },
+    {
+      "name": "valid-other-parity",
+      "digest": "0x350039590f4327c2e82cf4c0d76614935d3dd02b9aad18c910fbe889932a5ae3",
+      "sig": "0x82b5e4270cb10b427c5ba07e5cb3c479281267b4986049125c7c24e23a31bf15281a1ac7fbfe3daab557ecec1c4ec894b8294990572761c626fbe9a8c14dcf02",
+      "recovered": "0x3b080238b9ebe9201fe74a064731e9fddc69847e"
+    },
+    {
+      "name": "s-half-n",
+      "digest": "0xd8d758975f820944fe93840d139ac32021d244f57ba0d952cc5b1a5b1048f18a",
+      "sig": "0x6d07ba4607a6ea95119a83a63c53b05e229e466be484fd58d8415f0cdc4936f8ffffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0",
+      "recovered": "0xc28e4d0c882c659b6c7dc9b3e1c524ed6139d1b8"
+    },
+    {
+      "name": "s-half-n-plus-1",
+      "digest": "0xd8d758975f820944fe93840d139ac32021d244f57ba0d952cc5b1a5b1048f18a",
+      "sig": "0x6d07ba4607a6ea95119a83a63c53b05e229e466be484fd58d8415f0cdc4936f8ffffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a1",
+      "recovered": null
+    },
+    {
+      "name": "s-max-compact",
+      "digest": "0xd8d758975f820944fe93840d139ac32021d244f57ba0d952cc5b1a5b1048f18a",
+      "sig": "0x6d07ba4607a6ea95119a83a63c53b05e229e466be484fd58d8415f0cdc4936f8ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "recovered": null
+    },
+    {
+      "name": "s-zero",
+      "digest": "0xd8d758975f820944fe93840d139ac32021d244f57ba0d952cc5b1a5b1048f18a",
+      "sig": "0x6d07ba4607a6ea95119a83a63c53b05e229e466be484fd58d8415f0cdc4936f88000000000000000000000000000000000000000000000000000000000000000",
+      "recovered": null
+    },
+    {
+      "name": "r-zero",
+      "digest": "0xd8d758975f820944fe93840d139ac32021d244f57ba0d952cc5b1a5b1048f18a",
+      "sig": "0x0000000000000000000000000000000000000000000000000000000000000000f7424aa7ccda1e92f141c10c3020e5a5bec4f651e155db2f444f5165569110d8",
+      "recovered": null
+    },
+    {
+      "name": "r-n",
+      "digest": "0xd8d758975f820944fe93840d139ac32021d244f57ba0d952cc5b1a5b1048f18a",
+      "sig": "0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141f7424aa7ccda1e92f141c10c3020e5a5bec4f651e155db2f444f5165569110d8",
+      "recovered": null
+    },
+    {
+      "name": "r-not-on-curve",
+      "digest": "0xd8d758975f820944fe93840d139ac32021d244f57ba0d952cc5b1a5b1048f18a",
+      "sig": "0x0000000000000000000000000000000000000000000000000000000000000005f7424aa7ccda1e92f141c10c3020e5a5bec4f651e155db2f444f5165569110d8",
+      "recovered": null
+    },
+    {
+      "name": "parity-flipped",
+      "digest": "0xd8d758975f820944fe93840d139ac32021d244f57ba0d952cc5b1a5b1048f18a",
+      "sig": "0x6d07ba4607a6ea95119a83a63c53b05e229e466be484fd58d8415f0cdc4936f877424aa7ccda1e92f141c10c3020e5a5bec4f651e155db2f444f5165569110d8",
+      "recovered": "0x367c9aaed37d07f97678072627575a59de1e38a3"
+    },
+    {
+      "name": "wrong-digest",
+      "digest": "0x5cf62f0d21a36242b0f6f405c658d09686772e0db8dbde7d73e00b43cb373530",
+      "sig": "0x6d07ba4607a6ea95119a83a63c53b05e229e466be484fd58d8415f0cdc4936f8f7424aa7ccda1e92f141c10c3020e5a5bec4f651e155db2f444f5165569110d8",
+      "recovered": "0x817a560eba90d23223ac99187c98946db23432b9"
+    }
+  ]
+}

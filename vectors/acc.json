@@ -1,0 +1,34 @@
+{
+  "note": "Receipt Pool v1 test vectors. Every key here is a TEST key derived from a public label; never use one for anything real.",
+  "start": "0x0000000000000000000000000000000000000000000000000000000000000000",
+  "batches": [
+    {
+      "root": "0xb9cfe32faf5c27687e5d3bf404a3a2902e806a3c9700560bdc70fd0b43566a17",
+      "poster": "0xb2cd21f407607be879c376523f76ef4f83a40992",
+      "time": "1800000000",
+      "blockNumber": "1000",
+      "acc": "0xd409e80deb5ffbcc4591364d9e14d9eedfdfe3842f1e2a602175cce49b83dcc4"
+    },
+    {
+      "root": "0x77e74870a593618bc3633caa6fbfc5223f0575cc74855e7b4b2526edccfd530a",
+      "poster": "0x802e1b6207fceb7f085da08f932429fc4919b543",
+      "time": "1800000600",
+      "blockNumber": "1300",
+      "acc": "0xa855d3945449aa6ec46350c13e11a877531ce0e86eed8838020601e3efbf190c"
+    },
+    {
+      "root": "0x9c4a2735f58e082f4eb11bf52636e91e0330c35963ae68feee8804f4d2572048",
+      "poster": "0xb2cd21f407607be879c376523f76ef4f83a40992",
+      "time": "1800001200",
+      "blockNumber": "1600",
+      "acc": "0xbdaf47ef7ccee3cc3cf3e5ae94943c1be9a9d1351bfb03c32b079e60d4f83f2c"
+    },
+    {
+      "root": "0x7f0ca25d59c480d21c0bbf2fdb4b9cf02117b9aebbccd07b9c9306a1dc66cf71",
+      "poster": "0x802e1b6207fceb7f085da08f932429fc4919b543",
+      "time": "1800001800",
+      "blockNumber": "1900",
+      "acc": "0xce982ded4df334ddb2ba1f50c93d9c3320cf4fe23ae5eb7b2c625c0dbf0cc2eb"
+    }
+  ]
+}

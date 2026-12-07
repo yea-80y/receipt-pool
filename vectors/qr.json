@@ -1,0 +1,69 @@
+{
+  "note": "Receipt Pool v1 test vectors. Every key here is a TEST key derived from a public label; never use one for anything real.",
+  "valid": [
+    {
+      "name": "without-promise",
+      "bytes": "0x0100c7afb5da000000037ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5a23b577fb07f34a92a6a711ac9d80ae9557c1dc1cb84a284c0cb17e82ac0874554a92a3dfda06f66733ae2e988af9aeeee01d1bb8b2b3a63a6ad0cdb7f43ff31",
+      "fields": {
+        "eventKeyPrefix": "0xc7afb5da",
+        "slot": 3,
+        "owner": "0x7ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5",
+        "doorPassSig": "0xa23b577fb07f34a92a6a711ac9d80ae9557c1dc1cb84a284c0cb17e82ac0874554a92a3dfda06f66733ae2e988af9aeeee01d1bb8b2b3a63a6ad0cdb7f43ff31",
+        "promise": null
+      },
+      "doorPassSigner": "0x7ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5"
+    },
+    {
+      "name": "with-promise",
+      "bytes": "0x0101c7afb5da000000037ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5a23b577fb07f34a92a6a711ac9d80ae9557c1dc1cb84a284c0cb17e82ac0874554a92a3dfda06f66733ae2e988af9aeeee01d1bb8b2b3a63a6ad0cdb7f43ff31000000007c956fddf24e9f4dc33358ef4375b5c42d1765b07ba913210ff04f6033efa7a3000000006b4b238032c6627d981d502fb4457f74fc93f35bf18b5617127fea352f7eff1a5ed0d2871ad5335239cc525295405a3876d9e8398cb3ca08ad4f44079ae25f60795777e0",
+      "fields": {
+        "eventKeyPrefix": "0xc7afb5da",
+        "slot": 3,
+        "owner": "0x7ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5",
+        "doorPassSig": "0xa23b577fb07f34a92a6a711ac9d80ae9557c1dc1cb84a284c0cb17e82ac0874554a92a3dfda06f66733ae2e988af9aeeee01d1bb8b2b3a63a6ad0cdb7f43ff31",
+        "promise": {
+          "epoch": 0,
+          "ref": "0x7c956fddf24e9f4dc33358ef4375b5c42d1765b07ba913210ff04f6033efa7a3",
+          "expiresAt": "1800086400",
+          "sig": "0x32c6627d981d502fb4457f74fc93f35bf18b5617127fea352f7eff1a5ed0d2871ad5335239cc525295405a3876d9e8398cb3ca08ad4f44079ae25f60795777e0"
+        }
+      },
+      "doorPassSigner": "0x7ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5",
+      "promiseSigner": "0xb21131c0029664bc093243146d836c3ac4ceaafd"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "93-bytes",
+      "bytes": "0x0100c7afb5da000000037ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5a23b577fb07f34a92a6a711ac9d80ae9557c1dc1cb84a284c0cb17e82ac0874554a92a3dfda06f66733ae2e988af9aeeee01d1bb8b2b3a63a6ad0cdb7f43ff"
+    },
+    {
+      "name": "95-bytes",
+      "bytes": "0x0100c7afb5da000000037ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5a23b577fb07f34a92a6a711ac9d80ae9557c1dc1cb84a284c0cb17e82ac0874554a92a3dfda06f66733ae2e988af9aeeee01d1bb8b2b3a63a6ad0cdb7f43ff3100"
+    },
+    {
+      "name": "201-bytes",
+      "bytes": "0x0101c7afb5da000000037ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5a23b577fb07f34a92a6a711ac9d80ae9557c1dc1cb84a284c0cb17e82ac0874554a92a3dfda06f66733ae2e988af9aeeee01d1bb8b2b3a63a6ad0cdb7f43ff31000000007c956fddf24e9f4dc33358ef4375b5c42d1765b07ba913210ff04f6033efa7a3000000006b4b238032c6627d981d502fb4457f74fc93f35bf18b5617127fea352f7eff1a5ed0d2871ad5335239cc525295405a3876d9e8398cb3ca08ad4f44079ae25f60795777"
+    },
+    {
+      "name": "version-2",
+      "bytes": "0x0200c7afb5da000000037ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5a23b577fb07f34a92a6a711ac9d80ae9557c1dc1cb84a284c0cb17e82ac0874554a92a3dfda06f66733ae2e988af9aeeee01d1bb8b2b3a63a6ad0cdb7f43ff31"
+    },
+    {
+      "name": "version-0",
+      "bytes": "0x0000c7afb5da000000037ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5a23b577fb07f34a92a6a711ac9d80ae9557c1dc1cb84a284c0cb17e82ac0874554a92a3dfda06f66733ae2e988af9aeeee01d1bb8b2b3a63a6ad0cdb7f43ff31"
+    },
+    {
+      "name": "parts-bit-1",
+      "bytes": "0x0102c7afb5da000000037ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5a23b577fb07f34a92a6a711ac9d80ae9557c1dc1cb84a284c0cb17e82ac0874554a92a3dfda06f66733ae2e988af9aeeee01d1bb8b2b3a63a6ad0cdb7f43ff31"
+    },
+    {
+      "name": "promise-bit-on-94",
+      "bytes": "0x0101c7afb5da000000037ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5a23b577fb07f34a92a6a711ac9d80ae9557c1dc1cb84a284c0cb17e82ac0874554a92a3dfda06f66733ae2e988af9aeeee01d1bb8b2b3a63a6ad0cdb7f43ff31"
+    },
+    {
+      "name": "promise-bit-off-202",
+      "bytes": "0x0100c7afb5da000000037ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5a23b577fb07f34a92a6a711ac9d80ae9557c1dc1cb84a284c0cb17e82ac0874554a92a3dfda06f66733ae2e988af9aeeee01d1bb8b2b3a63a6ad0cdb7f43ff31000000007c956fddf24e9f4dc33358ef4375b5c42d1765b07ba913210ff04f6033efa7a3000000006b4b238032c6627d981d502fb4457f74fc93f35bf18b5617127fea352f7eff1a5ed0d2871ad5335239cc525295405a3876d9e8398cb3ca08ad4f44079ae25f60795777e0"
+    }
+  ]
+}

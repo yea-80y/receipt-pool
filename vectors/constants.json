@@ -1,0 +1,90 @@
+{
+  "note": "Receipt Pool v1 test vectors. Every key here is a TEST key derived from a public label; never use one for anything real.",
+  "domainPrefix": "receipt-pool/v1/",
+  "domains": {
+    "event-key": "0x52a22cc96f03a1e97cc007a4ae136b6bf14c23b47d617247ff2b3b19b5253d19",
+    "slot-secret": "0xe8251c700973651abda818da2ffb2d5de5125959b56f0baa18390e7801e31202",
+    "slot-hash": "0x4bde6ce023bae85b89ecca2e465900102902140c0dcd56e092c1eaa87b12c173",
+    "leaf": "0x63bf398437783974c7fdc03303505b7ea2dae11cd6e2b190bdfaf5b4479bbf53",
+    "pad": "0x13b59fe09ad0d1997934b5999b11af830c83df51442852b22bf1ef4ac270c5c9",
+    "node": "0xc5161259712927c374f6b6bfd86fe22654cb9de6e2cf9c4924c76e359e4bf7a9",
+    "tag": "0x1397619ad44c9f626ba01892b841ee643f0e9db5516a935f5ce4672193690cbb",
+    "org-tag": "0xf80b9044645ca702b0c2f074a62ba9521abff8e414fddb8f6c35111380b39914",
+    "body-key": "0x08eccd32c3748b9a784563266d2588fc0e2b29cb217eeb7d1701e03c775a71f3",
+    "body-iv": "0x06e7f6fbb6b18d0edd6c34463685463832cf9fa623a916247e33ff8090f1b0f2",
+    "body-ks": "0xbc7af7d84223ff3f08d94965b0b31672d0f6ceb8be6edae3c85f194f57f765cd",
+    "stamp-tag": "0xa0aeb5037a112a73e83b7e61df795f801dc06d49b6c4d35532891b60c2eb981e",
+    "stamp-key": "0x2c446a1da783f4800c92c4fcc16d00dd96588e3ded64c57ee38597ab83152c84",
+    "stamp-ks": "0xbf721cdd4228d38518b858c1071c9e3ec6e34a6a9d77bb1a56ee0f4d27503858"
+  },
+  "RETURN": "0x97737585ff200596a8d1118c78388eee918db445",
+  "eip712": {
+    "name": "Receipt Pool",
+    "version": "1",
+    "types": {
+      "EIP712Domain": "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+      "Entry": "Entry(bytes32 eventKey,bytes32 tag,uint8 kind,uint8 flags,address owner,bytes32 ref)",
+      "Promise": "Promise(bytes32 eventKey,uint32 slot,uint32 epoch,address owner,bytes32 ref,uint64 expiresAt)",
+      "DoorPass": "DoorPass(bytes32 eventKey,uint32 slot,address owner)",
+      "Refuse": "Refuse(bytes32 eventKey,uint32 slot,uint32 epoch)"
+    },
+    "typehashes": {
+      "EIP712Domain": "0x8b73c3c69bb8fe3d512ecc4cf759cc79239f7b179b0ffacaa9a75d522b39400f",
+      "Entry": "0xef4633ee78b76ba4ada7864945cbfe07b861a8362c4541fb76d6758a73b83c0e",
+      "Promise": "0xc8f1d7ef15586a72111ca151a55c264482db4ce0b29707e68e705e3c90ee6f47",
+      "DoorPass": "0xee96cf4df03bd7ec09d2741f915edf0b19edbe825d10cc9568a60b667040d79d",
+      "Refuse": "0x5d45bdd62060449aea1237c90d0dedcb65987f816d654d53a3d79159df64ccca"
+    },
+    "testDomain": {
+      "chainId": "31337",
+      "verifyingContract": "0x37db583211244824d381b7a12b066d57af5e2afc"
+    },
+    "testDomainSeparator": "0xf3fb96244abbf2917252073df40856b2dc1735bc03023f61787843a92d2c23a4"
+  },
+  "sizes": {
+    "entry": 160,
+    "tag": 32,
+    "iv": 10,
+    "pt": 118,
+    "batchEntries": 25,
+    "batch": 4000,
+    "chunk": 4096,
+    "bmtDepth": 7,
+    "qr": 94,
+    "qrWithPromise": 202,
+    "termsMax": 8192
+  },
+  "kinds": {
+    "CLAIM": 1,
+    "MOVE": 2,
+    "VOID": 3,
+    "REISSUE": 4
+  },
+  "flags": {
+    "locked": 1,
+    "reservedMask": 254
+  },
+  "moveModes": {
+    "LOCKED": 0,
+    "EXCHANGE_ONLY": 1,
+    "GIFT": 2
+  },
+  "payModes": {
+    "till": 0
+  },
+  "scopes": {
+    "VOID": 1,
+    "REISSUE": 2,
+    "reservedMask": 252
+  },
+  "delegateMaxSeconds": "34560000",
+  "stampOffset": 0,
+  "qr": {
+    "version": 1,
+    "partPromise": 1
+  },
+  "secp256k1": {
+    "n": "0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+    "halfN": "0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0"
+  }
+}

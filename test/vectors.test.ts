@@ -1,0 +1,289 @@
+// The vector runner: reads only the JSON in vectors/ and recomputes every output from its inputs,
+// the way a second implementation would.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  DOM,
+  RETURN_ADDRESS,
+  TYPEHASH,
+  accChain,
+  batchRoot,
+  bmtRoot,
+  bodyIv,
+  bodyKey,
+  buildDoorView,
+  checkTerms,
+  checkTicket,
+  chunkAddress,
+  decodeTicketQr,
+  domain,
+  domainSeparator,
+  doorPassDigest,
+  doorPassStructHash,
+  encodePt,
+  encodeTerms,
+  encodeTicketQr,
+  entryDigest,
+  entryStructHash,
+  eventKey,
+  fromHex,
+  holderTag,
+  keystream,
+  leaf,
+  openEntry,
+  orgTag,
+  padLeaf,
+  promiseDigest,
+  promiseStructHash,
+  readEvent,
+  recoverDigest,
+  recoverDoorPass,
+  recoverPromise,
+  refuseDigest,
+  refuseStructHash,
+  rootFromPath,
+  slotHash,
+  slotSecret,
+  stampEntry,
+  stampKey,
+  stampTag,
+  toHex,
+  treeDepth,
+  verifySegmentProof,
+  type TermsV1,
+} from "../src/index.ts";
+import {
+  openingsFromJson,
+  pinsFromJson,
+  readInputFromJson,
+  readResultToJson,
+  refusalsFromJson,
+  syncFromJson,
+  verdictToJson,
+} from "../scripts/lib/json.ts";
+
+const DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "vectors");
+const load = (f: string): any => JSON.parse(readFileSync(join(DIR, f), "utf8"));
+const b = (x: string) => fromHex(x);
+const h = toHex;
+
+test("constants", () => {
+  const v = load("constants.json");
+  for (const [name, value] of Object.entries(v.domains)) assert.equal(h(domain(name)), value, name);
+  assert.equal(h(DOM.tag), v.domains.tag);
+  assert.equal(h(RETURN_ADDRESS), v.RETURN);
+  for (const [name, value] of Object.entries(v.eip712.typehashes)) {
+    assert.equal(h(TYPEHASH[name as keyof typeof TYPEHASH]), value, name);
+  }
+  const ctx = { chainId: BigInt(v.eip712.testDomain.chainId), pool: b(v.eip712.testDomain.verifyingContract) };
+  assert.equal(h(domainSeparator(ctx)), v.eip712.testDomainSeparator);
+});
+
+test("derivations: event key, slot secrets, leaves, pads, paths, tags", () => {
+  const v = load("derivations.json");
+  const c = v.context;
+  const ctx = { chainId: BigInt(c.chainId), pool: b(c.pool) };
+  const ek = eventKey(BigInt(c.chainId), b(c.registry), b(c.account), b(c.salt));
+  assert.equal(h(ek), v.eventKey);
+  assert.equal(treeDepth(v.N), v.depth);
+  for (const d of v.depths) assert.equal(treeDepth(d.N), d.d, `N=${d.N}`);
+  for (const s of v.slots) {
+    const secret = slotSecret(ek, b(c.kE), s.index);
+    assert.equal(h(secret), s.secret);
+    assert.equal(h(slotHash(secret)), s.slotHash);
+    const lf = leaf(ek, s.index, b(s.attrs), slotHash(secret));
+    assert.equal(h(lf), s.leaf);
+    const root = rootFromPath(v.N, s.index, lf, s.path.map(b));
+    assert.equal(root && h(root), v.root);
+    assert.equal(rootFromPath(v.N, s.index, lf, s.path.slice(1).map(b)), null, "short path refused");
+    assert.equal(h(holderTag(ctx, ek, secret, 0, 0)), s.tags["holder(0,0)"]);
+    assert.equal(h(holderTag(ctx, ek, secret, 0, 1)), s.tags["holder(0,1)"]);
+    assert.equal(h(holderTag(ctx, ek, secret, 3, 2)), s.tags["holder(3,2)"]);
+    assert.equal(h(orgTag(ctx, ek, secret, 1)), s.tags["org(1)"]);
+    assert.equal(h(orgTag(ctx, ek, secret, 2)), s.tags["org(2)"]);
+  }
+  assert.equal(rootFromPath(v.N, v.N, b(v.slots[0].leaf), v.slots[0].path.map(b)), null, "i >= N refused");
+  for (const p of v.pads) assert.equal(h(padLeaf(ek, p.index)), p.leaf);
+  const list = v.slots.map((s: any) => s.attrs.slice(2) + s.slotHash.slice(2)).join("");
+  assert.equal(v.leafList, "0x" + list);
+});
+
+test("entries: body key, iv, keystream, encryption, signature", () => {
+  const v = load("entries.json");
+  const ctx = { chainId: BigInt(v.context.chainId), pool: b(v.context.pool) };
+  for (const e of v.entries) {
+    const msg = { eventKey: b(e.eventKey), tag: b(e.tag), kind: e.kind, flags: e.flags, owner: b(e.owner), ref: b(e.ref) };
+    assert.equal(h(entryStructHash(msg)), e.structHash, e.name);
+    assert.equal(h(entryDigest(ctx, msg)), e.digest, e.name);
+    assert.equal(h(recoverDigest(b(e.digest), b(e.sig))!), e.signer, e.name);
+    const pt = encodePt({ kind: e.kind, flags: e.flags, owner: b(e.owner), ref: b(e.ref), sig: b(e.sig) });
+    assert.equal(h(pt), e.pt);
+    const K = bodyKey(ctx, b(e.secret), b(e.tag));
+    assert.equal(h(K), e.bodyKey);
+    assert.equal(h(bodyIv(K, pt)), e.iv);
+    assert.equal(h(keystream(K, b(e.iv))), e.keystream);
+    assert.equal(e.entry, e.tag + e.iv.slice(2) + Buffer.from(b(e.pt).map((x, k) => x ^ b(e.keystream)[k]!)).toString("hex"));
+    const opened = openEntry(ctx, b(e.secret), b(e.entry));
+    assert.ok(opened);
+    assert.equal(h(opened.sig), e.sig);
+  }
+});
+
+test("signatures: the strict rule", () => {
+  const v = load("signatures.json");
+  for (const c of v.cases) {
+    const r = recoverDigest(b(c.digest), b(c.sig));
+    assert.equal(r ? h(r) : null, c.recovered, c.name);
+  }
+});
+
+test("typed data: Entry, Promise, DoorPass, Refuse", () => {
+  const v = load("typed-data.json");
+  const ctx = { chainId: BigInt(v.domain.chainId), pool: b(v.domain.verifyingContract) };
+  assert.equal(h(domainSeparator(ctx)), v.domainSeparator);
+  const e = v.Entry.message;
+  const em = { eventKey: b(e.eventKey), tag: b(e.tag), kind: e.kind, flags: e.flags, owner: b(e.owner), ref: b(e.ref) };
+  assert.equal(h(entryStructHash(em)), v.Entry.structHash);
+  assert.equal(h(entryDigest(ctx, em)), v.Entry.digest);
+  assert.equal(h(recoverDigest(b(v.Entry.digest), b(v.Entry.sig))!), v.signer);
+  const p = v.Promise.message;
+  const pm = { eventKey: b(p.eventKey), slot: p.slot, epoch: p.epoch, owner: b(p.owner), ref: b(p.ref), expiresAt: BigInt(p.expiresAt) };
+  assert.equal(h(promiseStructHash(pm)), v.Promise.structHash);
+  assert.equal(h(promiseDigest(ctx, pm)), v.Promise.digest);
+  assert.equal(h(recoverPromise(ctx, pm, b(v.Promise.sig))!), v.signer);
+  const d = v.DoorPass.message;
+  const dm = { eventKey: b(d.eventKey), slot: d.slot, owner: b(d.owner) };
+  assert.equal(h(doorPassStructHash(dm)), v.DoorPass.structHash);
+  assert.equal(h(doorPassDigest(ctx, dm)), v.DoorPass.digest);
+  assert.equal(h(recoverDoorPass(ctx, dm, b(v.DoorPass.sig))!), v.signer);
+  const r = v.Refuse.message;
+  const rm = { eventKey: b(r.eventKey), slot: r.slot, epoch: r.epoch };
+  assert.equal(h(refuseStructHash(rm)), v.Refuse.structHash);
+  assert.equal(h(refuseDigest(ctx, rm)), v.Refuse.digest);
+});
+
+function termsFromJson(t: any): TermsV1 {
+  return {
+    schema: t.schema,
+    classes: t.classes,
+    transferCutoff: BigInt(t.transferCutoff),
+    tills: t.tills.map((x: any) => ({ key: b(x.key), notAfter: BigInt(x.notAfter), firstSlot: x.firstSlot, slotCount: x.slotCount })),
+    delegates: t.delegates.map((d: any) => ({ key: b(d.key), scopes: d.scopes, notAfter: BigInt(d.notAfter) })),
+    modules: t.modules.map(b),
+    orderKey: b(t.orderKey),
+    leafListRef: b(t.leafListRef),
+    metaRef: b(t.metaRef),
+  };
+}
+
+test("terms: encodings, schema from raw bytes, validity", () => {
+  const v = load("terms.json");
+  for (const c of v.encodings) {
+    assert.equal(h(encodeTerms(termsFromJson(c.terms))), c.bytes, c.name);
+    const r = checkTerms(b(c.bytes), v.N);
+    assert.equal(r.schema.toString(), c.schema, c.name);
+    assert.equal(r.valid, c.valid, c.name);
+  }
+  for (const c of v.raw) {
+    const r = checkTerms(b(c.bytes), v.N);
+    assert.equal(r.schema.toString(), c.schema, c.name);
+    assert.equal(r.valid, c.valid, c.name);
+  }
+});
+
+test("batch: BMT root, chunk address, entry proofs", () => {
+  const v = load("batch.json");
+  const p = b(v.payload);
+  assert.equal(h(bmtRoot(p)), v.bmtRoot);
+  assert.equal(h(batchRoot(p)), v.root);
+  assert.equal(h(batchRoot(new Uint8Array(4000))), v.zeroBatchRoot);
+  for (const pr of v.proofs) {
+    assert.ok(verifySegmentProof(b(v.root), 4000, pr.segmentIndex, b(pr.segment), pr.path.map(b)));
+    assert.ok(!verifySegmentProof(b(v.root), 4000, pr.segmentIndex, b(pr.segment), pr.path.slice(1).map(b)));
+    assert.ok(!verifySegmentProof(b(v.root), 4096, pr.segmentIndex, b(pr.segment), pr.path.map(b)));
+  }
+});
+
+test("acc: the stream fingerprint", () => {
+  const v = load("acc.json");
+  const chain = accChain(
+    v.batches.map((x: any) => ({ root: b(x.root), poster: b(x.poster), time: BigInt(x.time), blockNumber: BigInt(x.blockNumber) })),
+  );
+  v.batches.forEach((x: any, k: number) => assert.equal(h(chain[k]!), x.acc));
+});
+
+test("stamps: entry and the existed-by proof", () => {
+  const v = load("stamps.json");
+  const c = load("constants.json");
+  const ctx = { chainId: BigInt(c.eip712.testDomain.chainId), pool: b(c.eip712.testDomain.verifyingContract) };
+  const listRoot = chunkAddress(b(v.listPayload));
+  assert.equal(h(listRoot), v.listRoot);
+  assert.equal(h(stampTag(ctx, listRoot)), v.stampTag);
+  assert.equal(h(stampKey(ctx, listRoot)), v.stampKey);
+  assert.equal(h(stampEntry(ctx, listRoot)), v.entry);
+  const ip = v.proof.itemInList;
+  assert.ok(verifySegmentProof(listRoot, ip.span, ip.segmentIndex, b(v.items[v.proof.item]), ip.path.map(b)));
+  assert.equal(h(batchRoot(b(v.proof.batchPayload))), v.proof.batchRoot);
+  const ep = v.proof.entryInBatch;
+  assert.ok(verifySegmentProof(b(v.proof.batchRoot), ep.span, ep.segmentIndex, stampTag(ctx, listRoot), ep.path.map(b)));
+});
+
+test("qr: payload layout and check (1)", () => {
+  const v = load("qr.json");
+  for (const c of v.valid) {
+    const d = decodeTicketQr(b(c.bytes));
+    assert.ok(d.ok, c.name);
+    const f = c.fields;
+    assert.equal(h(d.qr.eventKeyPrefix), f.eventKeyPrefix);
+    assert.equal(d.qr.slot, f.slot);
+    assert.equal(h(d.qr.owner), f.owner);
+    assert.equal(h(d.qr.doorPassSig), f.doorPassSig);
+    if (f.promise === null) assert.equal(d.qr.promise, null);
+    else {
+      assert.equal(d.qr.promise!.epoch, f.promise.epoch);
+      assert.equal(h(d.qr.promise!.ref), f.promise.ref);
+      assert.equal(d.qr.promise!.expiresAt.toString(), f.promise.expiresAt);
+      assert.equal(h(d.qr.promise!.sig), f.promise.sig);
+    }
+    const again = encodeTicketQr({
+      eventKey: concat32(b(f.eventKeyPrefix)),
+      slot: f.slot,
+      owner: b(f.owner),
+      doorPassSig: b(f.doorPassSig),
+      promise: f.promise && { epoch: f.promise.epoch, ref: b(f.promise.ref), expiresAt: BigInt(f.promise.expiresAt), sig: b(f.promise.sig) },
+    });
+    assert.equal(h(again), c.bytes);
+  }
+  for (const c of v.invalid) assert.equal(decodeTicketQr(b(c.bytes)).ok, false, c.name);
+});
+
+function concat32(prefix: Uint8Array): Uint8Array {
+  const out = new Uint8Array(32);
+  out.set(prefix, 0);
+  return out;
+}
+
+test("reader: every case", () => {
+  const v = load("reader.json");
+  for (const c of v.cases) {
+    const out = readEvent(readInputFromJson(c.input));
+    assert.deepEqual(readResultToJson(out), c.output, c.name);
+  }
+});
+
+test("door: every case", () => {
+  const v = load("door.json");
+  for (const c of v.cases) {
+    const view = buildDoorView(pinsFromJson(c.pins), syncFromJson(c.sync), openingsFromJson(c.slots));
+    const verdict = checkTicket(view, b(c.qr), {
+      deviceTime: BigInt(c.deviceTime),
+      refusals: refusalsFromJson(c.refusals),
+      admitted: new Set(c.admitted),
+    });
+    assert.deepEqual(verdictToJson(verdict), c.verdict, c.name);
+  }
+});

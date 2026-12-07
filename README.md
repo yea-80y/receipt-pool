@@ -1,0 +1,36 @@
+# Receipt Pool
+
+A privacy pool for tickets: a shared public stream of sealed, fixed-size entries in which a
+ticket's sale, gift, return, void and reissue are recorded without revealing which event an entry
+is for, whether it is real, or how many tickets were sold. Supply is fixed in public when an event
+is created. The holder keeps the ticket; the chain keeps fingerprints. No proof system, no trusted
+setup, no pairing curve: keccak-256, secp256k1 signatures and domain-separated hashing only.
+
+This repository is the reference library and the frozen test vectors for v1. Status: pre-release.
+Formats are firm in shape and freeze with these vectors.
+
+## Layout
+
+- `src/` - the library (TypeScript, runtime dependencies `@noble/hashes` and `@noble/curves` only)
+  - `slots.ts` event key, slot secrets, slot tree and paths · `tags.ts` holder and organiser tags
+  - `entry.ts` 160-byte entries (synthetic IV, keystream) · `eip712.ts`, `sig.ts` signed types, strict EIP-2098
+  - `terms.ts` TermsV1 canonical encoding, schema from raw bytes, validity
+  - `batch.ts` 4,000-byte batches as Swarm chunks (BMT) · `stream.ts` the `acc` fingerprint · `stamp.ts` timestamps
+  - `qr.ts` the ticket QR payload · `reader.ts` the reader rule · `door.ts` scanner checks for one lead device
+- `vectors/` - frozen test vectors (JSON). Every key in them is a TEST key derived from a public label.
+- `scripts/gen-vectors.ts` - regenerates the vectors; refuses to write a reader or door case whose
+  result differs from its hand-written expectation (`scripts/lib/*-cases.ts`).
+
+## Use
+
+```
+npm install
+npm test               # cross-checks (viem, Swarm BMT), properties, vector runner, freshness
+npm run vectors:check  # the vector files match the generator
+```
+
+Writing another implementation: start from `test/vectors.test.ts`, which reads only `vectors/`.
+
+## License
+
+MIT - see [LICENSE](LICENSE).
