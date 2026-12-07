@@ -358,11 +358,12 @@ and hashes of the terms versions and of the key history.
    ("refused by the organiser" / "another owner" / "no ticket").
 6. One admission per slot.
 7. Not synced past transferCutoff plus finality: "list not final".
-8. **Live codes** (door policy, below): a ticket that would be admitted is held back (amber, "show the code again")
-   when the policy asks for live codes and the code is static ("live code needed"), or is live with `at` more than
-   the tolerance from the device clock, either way ("code out of date"). An amber answer is not an admission
-   attempt. The policy never turns a refusal into anything else, and with live codes not required, a live code of
-   any age counts as a static code (it proves no less).
+8. **Live codes** (door policy, below): when the policy asks for live codes, a code that is static ("live code
+   needed"), or live with `at` more than the tolerance from the device clock either way ("code out of date"), is
+   held back (amber, "show the code again") wherever it would be admitted or grey: grey goes to people, who should
+   only ever see a live code. An amber answer is not an admission attempt. The policy never turns a refusal into
+   anything else, and with live codes not required, a live code of any age counts as a static code (it proves no
+   less).
 
 **Door policy.** Set by the organiser in the pass and changeable on the lead device: whether only live codes are
 admitted, and the tolerance (proposed: 90 seconds, to be measured; it is the window in which a copied live code

@@ -294,13 +294,13 @@ export function checkTicket(
     eventChanged: view.unpinnedFrom !== null,
   };
   let liveSkew: bigint | null = null;
-  const verdict = (result: VerdictResult, reason: VerdictReason, slot: number | null): Verdict => ({
-    result,
-    reason,
-    slot,
-    ...notes,
-    liveSkew,
-  });
+  // Live codes required: a code that fails the live check is never admitted or greyed (grey goes to people, who
+  // must only ever see a live code), it is held back as amber. A refusal stays a refusal.
+  let liveHold: VerdictReason | null = null;
+  const verdict = (result: VerdictResult, reason: VerdictReason, slot: number | null): Verdict =>
+    liveHold !== null && (result === "admit" || result === "cannot-confirm")
+      ? { result: "retry", reason: liveHold, slot, ...notes, liveSkew }
+      : { result, reason, slot, ...notes, liveSkew };
 
   // (1) Shape.
   const dec = decodeTicketQr(qrBytes);
@@ -308,6 +308,10 @@ export function checkTicket(
   const qr = dec.qr;
   const slot = qr.slot;
   if (qr.liveAt !== null) liveSkew = qr.liveAt - deviceTime;
+  if (policy.liveOnly) {
+    if (qr.liveAt === null) liveHold = "live-code-needed";
+    else if (abs(qr.liveAt - deviceTime) > policy.liveTolerance) liveHold = "code-out-of-date";
+  }
 
   // (2) Event, slot, cancel, class supported.
   if (!equal(qr.eventKeyPrefix, view.pins.eventKey.slice(0, 4))) return verdict("refuse", "other-event", slot);
@@ -349,14 +353,9 @@ export function checkTicket(
     refusalCounts(view, view.snapshot, opts.refusals, slot, epoch, deviceTime, promiseSigner, promiseEpoch);
   const touchedSinceUnpinned =
     view.unpinnedFrom !== null && result.lastTouch !== null && result.lastTouch >= view.unpinnedFrom;
-  // The live-code policy only ever holds back an admission; it never turns a refusal into anything else.
   // With live codes not required, an old live code proves no less than a static one.
   const admit = (reason: "on-chain" | "by-promise"): Verdict => {
     if (opts.admitted.has(result.group)) return verdict("refuse", "already-in", slot);
-    if (policy.liveOnly) {
-      if (qr.liveAt === null) return verdict("retry", "live-code-needed", slot);
-      if (abs(qr.liveAt - deviceTime) > policy.liveTolerance) return verdict("retry", "code-out-of-date", slot);
-    }
     return verdict("admit", reason, slot);
   };
 

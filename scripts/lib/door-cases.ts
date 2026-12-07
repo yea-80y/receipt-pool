@@ -1253,6 +1253,61 @@ function liveCases(): DoorCase[] {
       },
     },
     {
+      name: "live-only-static-grey",
+      about: "Live codes only: a static code that would be grey is amber too; grey goes to people, who only see live codes.",
+      run() {
+        const sc = owned(this.name);
+        sc.post([]);
+        sc.markMissing(1);
+        return { sc, policy: LIVE, qr: ticket(sc, 0, A, tillPromise), expect: { result: "retry", reason: "live-code-needed" } };
+      },
+    },
+    {
+      name: "live-only-live-grey",
+      about: "Live codes only: a fresh live code that cannot be confirmed is grey, as without the policy.",
+      run() {
+        const sc = owned(this.name);
+        sc.post([]);
+        sc.markMissing(1);
+        return {
+          sc,
+          policy: LIVE,
+          qr: ticket(sc, 0, A, tillPromise, { liveAt: dt(sc) }),
+          expect: { result: "cannot-confirm", reason: "unverified", liveSkew: 0n },
+        };
+      },
+    },
+    {
+      name: "live-only-old-code-event-changed",
+      about: "Live codes only: an out-of-date live code on a slot touched since an unaccepted change is amber, not grey.",
+      run() {
+        const sc = owned(this.name);
+        const pins = pinsOf(sc);
+        sc.terms(baseTerms(4, { delegates: [] }));
+        sc.post([move(sc, 0, { n: 0, v: 0 }, B, A)]);
+        return {
+          sc,
+          pins,
+          policy: LIVE,
+          qr: ticket(sc, 0, B, undefined, { liveAt: dt(sc) - 300n }),
+          expect: { result: "retry", reason: "code-out-of-date", eventChanged: true, liveSkew: -300n },
+        };
+      },
+    },
+    {
+      name: "live-only-bad-signature",
+      about: "Live codes only: a static code with a signature from another key is still refused, not amber.",
+      run() {
+        const sc = owned(this.name);
+        return {
+          sc,
+          policy: LIVE,
+          qr: ticket(sc, 0, A, tillPromise, { passSigner: B }),
+          expect: { result: "refuse", reason: "bad-signature" },
+        };
+      },
+    },
+    {
       name: "live-only-refused",
       about: "Live codes only: a counting refusal refuses a static code, never amber.",
       run() {
