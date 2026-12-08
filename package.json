@@ -9,7 +9,8 @@
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./chain": "./src/chain/index.ts"
   },
   "engines": {
     "node": ">=20"
@@ -24,7 +25,8 @@
     "bee-check": "node --import tsx scripts/bee-check.ts",
     "fixtures:contracts": "node --import tsx scripts/gen-contract-fixtures.ts",
     "fixtures:contracts:check": "node --import tsx scripts/gen-contract-fixtures.ts --check",
-    "contracts:test": "cd contracts && forge test"
+    "contracts:test": "cd contracts && forge test",
+    "test:chain": "cd contracts && forge build -q && cd .. && node --import tsx --test test/chain/*.test.ts"
   },
   "dependencies": {
     "@noble/curves": "^2.5.0",

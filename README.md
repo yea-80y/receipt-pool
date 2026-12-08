@@ -22,6 +22,9 @@ root and evaluates the batches it is given: which of them are final is the calle
   - `qr.ts` the ticket QR payload, `base45.ts` its text form · `records.ts` batch records and record pages
   - `reader.ts` the reader rule, resumable · `checkpoint.ts` a reader's state as bytes · `door.ts` scanner checks
     for one lead device
+  - `chain/` (entry point `receipt-pool/chain`) reads one event at one finalised block from two RPC operators,
+    which must agree byte for byte; records and payloads from either, or any other source, checked against the
+    head and the roots; resumes from a checkpoint
 - `contracts/` - the stream, the registry and the key store (Solidity, Foundry; immutable, no admin). Terms and
   notes are kept as contract code. A pinned build (`foundry.toml`, no metadata hash) and a CREATE2 deploy script,
   so the addresses follow from the build alone; `test/Build.t.sol` fails if the bytecode moves. The tests read
@@ -45,6 +48,8 @@ npm run vectors:check      # the vector files match the generator
 npm run test:python        # the Python reader against the vectors
 npm run differential -- --streams 300 --seed 1
 npm run bee-check -- --bee http://127.0.0.1:11633 --batch <batch id>   # local test cluster only
+npm run contracts:test     # the contracts (Foundry)
+npm run test:chain         # the chain reader against local anvil chains (needs anvil and forge)
 ```
 
 Writing another implementation: start from `test/vectors.test.ts`, which reads only `vectors/`;
