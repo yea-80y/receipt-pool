@@ -12,7 +12,7 @@ import { entryAt, equal, toHex, type Bytes } from "../../src/index.ts";
 import { Engine, ROLE_DEFAULTS, type EngineConfig, type TickReport } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
-import { FakeChain } from "./fake-chain.ts";
+import { FakeChain, SELLER, SELLERS } from "./fake-chain.ts";
 
 const W = 600;
 const T0 = 1000 * W * 1000 + 1000;
@@ -25,7 +25,9 @@ const BASE: Omit<EngineConfig, "role" | "otherKeys"> = {
   resendSeconds: 30,
   handoverQuietBlocks: ROLE_DEFAULTS.handoverQuietBlocks,
   standbyWindows: ROLE_DEFAULTS.standbyWindows,
+  sellers: SELLERS,
 };
+const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, SELLER);
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -49,8 +51,8 @@ async function pair() {
   await main.init();
   await standby.init();
   const both = (e: Bytes) => {
-    ms.add(e, "till", clock.t);
-    ss.add(e, "till", clock.t);
+    ms.add(e, SELLER, clock.t);
+    ss.add(e, SELLER, clock.t);
   };
   const standbyAddrs = new Set<string>(standbyPort.addresses);
   const byStandby = () => chain.landed.filter((b) => standbyAddrs.has(toHex(b.poster)));
@@ -173,7 +175,7 @@ test("a standby's posts, keys and fees never depend on its queue", async () => {
   for (const busy of [false, true]) {
     const p = await pair();
     const now = Math.floor(T0 / 1000);
-    const b = makeBooking(now, now + 4 * W, 400) as Booking;
+    const b = book(now, now + 4 * W, 400) as Booking;
     p.ss.addBooking(b, T0);
     p.ms.addBooking(b, T0);
     await p.minute([p.main, p.standby]);
@@ -201,7 +203,7 @@ test("the main back during a booking: its booked batches wait until the standby 
   }
   // A booking whose hour starts as the main comes back: items every 100 s.
   const now = Math.floor(p.clock.t / 1000);
-  const b = makeBooking(now - 3600, now, 36 * 18) as Booking;
+  const b = book(now - 3600, now, 36 * 18) as Booking;
   p.ms.bookings.push(b); // made an hour ago (the journal path is tested elsewhere)
   p.ss.bookings.push(b);
   // The main's first batch lands in a block of its own, after the standby's last: from then on only the quiet
@@ -221,7 +223,7 @@ test("the main back during a booking: its booked batches wait until the standby 
 test("a takeover mid-booking: the standby posts the booked items due after the main's last batch, none before", async () => {
   const p = await pair();
   const now = Math.floor(T0 / 1000);
-  const b = makeBooking(now, now + 3600, 18 * 18) as Booking; // 18 items, one every 200 s
+  const b = book(now, now + 3600, 18 * 18) as Booking; // 18 items, one every 200 s
   p.ms.addBooking(b, T0);
   p.ss.addBooking(b, T0);
   // The main runs into the booking hour and dies 20 minutes in.

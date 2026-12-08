@@ -1,16 +1,17 @@
-// The poster's inbox over HTTP. Tills (bearer token) hand in entries and announce bookings; a till's answer comes
-// after the entry is on disk. The open endpoint takes a holder's entry: exactly 160 bytes in, nothing kept but the
+// The poster's inbox over HTTP. Sellers hand in entries and announce bookings, each request signed by the seller's
+// own key (seller.ts); the poster knows sellers by address only. A seller's answer comes after the entry is on disk. The open endpoint takes a holder's entry: exactly 160 bytes in, nothing kept but the
 // rate limit's counters, and the answer is sent BEFORE anything is checked or stored, so not even its timing says
 // whether the entry was new, a repeat, over the limit, or carried a tag already waiting. A holder learns the
 // outcome only from the stream, as anyone does.
 
-import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { makeBooking } from "./schedule.ts";
+import { signedBy } from "./seller.ts";
 import type { Store } from "./store.ts";
 
 export interface InboxConfig {
-  tillTokens: string[];
+  /** The sellers' addresses, lowercase. */
+  sellers: ReadonlySet<string>;
   /** Open submissions per client address per minute; the rest are not stored (same answer). */
   openPerMinute: number;
   /** Bookings with items still to post, at most; a new one past this is refused (default 200). */
@@ -34,18 +35,17 @@ function readBody(req: IncomingMessage, limit: number): Promise<Buffer | null> {
   });
 }
 
-const digest = (s: string) => createHash("sha256").update(s).digest();
+const header = (req: IncomingMessage, name: string): string | undefined => {
+  const v = req.headers[name];
+  return typeof v === "string" ? v : undefined;
+};
 
 export function inbox(store: Store, cfg: InboxConfig, clock: () => number = () => Date.now()) {
-  const tokens = cfg.tillTokens.map(digest);
-  const isTill = (req: IncomingMessage) => {
-    const h = req.headers.authorization ?? "";
-    if (!h.startsWith("Bearer ")) return false;
-    const d = digest(h.slice(7));
-    let ok = false;
-    for (const t of tokens) ok = timingSafeEqual(t, d) || ok;
-    return ok;
-  };
+  for (const s of cfg.sellers) if (!/^0x[0-9a-f]{40}$/.test(s)) throw new Error(`seller ${s}: a lowercase address`);
+  /** A known seller's address in the header: checked before the body is read, so strangers cost no signature check. */
+  const claimsSeller = (req: IncomingMessage) => cfg.sellers.has((header(req, "x-seller") ?? "").toLowerCase());
+  const seller = (req: IncomingMessage, path: string, body: Buffer) =>
+    signedBy(cfg.sellers, header(req, "x-seller"), header(req, "x-seller-signature"), path, new Uint8Array(body));
   const counts = new Map<string, { minute: number; n: number }>();
   const underLimit = (who: string) => {
     const minute = Math.floor(clock() / 60_000);
@@ -89,22 +89,27 @@ export function inbox(store: Store, cfg: InboxConfig, clock: () => number = () =
       return;
     }
     if (req.url === "/v1/till") {
-      if (!isTill(req)) return end(401);
+      if (!claimsSeller(req)) return end(401);
       const body = await readBody(req, ENTRY);
       if (!body || body.length !== ENTRY) return end(400, JSON.stringify({ error: "an entry is exactly 160 bytes" }));
+      const from = seller(req, "/v1/till", body);
+      if (!from) return end(401);
       try {
-        store.add(new Uint8Array(body), "till", clock());
+        store.add(new Uint8Array(body), from, clock());
       } catch {
         return end(500, JSON.stringify({ error: "not stored: send it again" }));
       }
       return end(204);
     }
     if (req.url === "/v1/booking") {
-      if (!isTill(req)) return end(401);
+      if (!claimsSeller(req)) return end(401);
       const body = await readBody(req, 1024);
+      if (!body) return end(400, JSON.stringify({ error: "a booking is at most 1,024 bytes" }));
+      const from = seller(req, "/v1/booking", body);
+      if (!from) return end(401);
       let q: unknown;
       try {
-        q = JSON.parse(body?.toString("utf8") ?? "");
+        q = JSON.parse(body.toString("utf8"));
       } catch {
         q = null;
       }
@@ -112,7 +117,7 @@ export function inbox(store: Store, cfg: InboxConfig, clock: () => number = () =
         return end(400, JSON.stringify({ error: "a booking is JSON {start, supply}, both numbers" }));
       }
       const { start, supply } = q as { start: number; supply: number };
-      const b = makeBooking(Math.floor(clock() / 1000), start, supply);
+      const b = makeBooking(Math.floor(clock() / 1000), start, supply, from);
       if (typeof b === "string") return end(400, JSON.stringify({ error: b }));
       if (store.bookings.some((x) => x.id === b.id)) return end(200, JSON.stringify(b));
       if (store.activeBookings() >= (cfg.maxActiveBookings ?? 200)) return end(429, JSON.stringify({ error: "too many bookings waiting" }));

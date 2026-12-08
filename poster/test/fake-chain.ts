@@ -9,6 +9,10 @@ import type { StreamPoint, StreamSync } from "../../src/chain/index.ts";
 import type { ChainPort, Fees } from "../src/engine.ts";
 import type { SignedTx } from "../src/store.ts";
 
+/** The tests' seller, with every till place of a base batch. */
+export const SELLER = "0x00000000000000000000000000000000000000aa" as const;
+export const SELLERS: ReadonlyMap<string, number> = new Map([[SELLER, 18]]);
+
 interface FakeTx {
   hash: Hex;
   key: number;

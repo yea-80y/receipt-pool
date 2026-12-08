@@ -2,17 +2,19 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { entryAt, equal } from "../../src/index.ts";
-import { OPEN_PLACES, TICKET_PLACES, assemble, type Waiting } from "../src/assemble.ts";
+import { OPEN_PLACES, TICKET_PLACES, assemble, checkShares, systemRandom, type Waiting } from "../src/assemble.ts";
+import { SELLER, SELLERS } from "./fake-chain.ts";
 import { DEFAULT_SCHEDULE, MAX_BOOKING_AHEAD_SECONDS, MAX_BOOKING_SUPPLY, bookedDueAt, bookingCount, due, makeBooking, slotId, type Booking } from "../src/schedule.ts";
 
+const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, SELLER);
 const entry = () => new Uint8Array(randomBytes(160));
 const places = (payload: Uint8Array, e: Uint8Array) => Array.from({ length: 25 }, (_, k) => k).filter((k) => equal(entryAt(payload, k), e));
 
 test("assemble: oldest first, never offset 0, at most 6 open, every entry once, the rest filler", () => {
   const q: Waiting[] = [];
   for (let k = 0; k < 10; k++) q.push({ entry: entry(), source: "open" });
-  for (let k = 0; k < 30; k++) q.push({ entry: entry(), source: "till" });
-  const a = assemble(q);
+  for (let k = 0; k < 30; k++) q.push({ entry: entry(), source: SELLER });
+  const a = assemble(q, SELLERS);
   assert.equal(a.payload.length, 4000);
   assert.equal(a.placed.length, TICKET_PLACES);
   const open = a.placed.filter((e) => q.find((w) => w.entry === e)!.source === "open");
@@ -25,12 +27,44 @@ test("assemble: oldest first, never offset 0, at most 6 open, every entry once, 
   }
   for (const w of q.slice(28)) assert.equal(places(a.payload, w.entry).length, 0);
 
-  const few = assemble(q.slice(0, 8).concat(q.slice(10, 12)));
+  const few = assemble(q.slice(0, 8).concat(q.slice(10, 12)), SELLERS);
   assert.equal(few.placed.length, 8);
-  const empty = assemble([]);
+  const empty = assemble([], SELLERS);
   assert.equal(empty.placed.length, 0);
-  assert.notDeepEqual(empty.payload, assemble([]).payload, "filler is random");
-  assert.throws(() => assemble([{ entry: new Uint8Array(159), source: "till" }]));
+  assert.notDeepEqual(empty.payload, assemble([], SELLERS).payload, "filler is random");
+  assert.throws(() => assemble([{ entry: new Uint8Array(159), source: SELLER }], SELLERS));
+});
+
+test("assemble: each seller first its share, a flood holds back no one else; spare places to sellers, or filler", () => {
+  const A = "0x00000000000000000000000000000000000000a1";
+  const B = "0x00000000000000000000000000000000000000b2";
+  const C = "0x00000000000000000000000000000000000000c3"; // not a seller here
+  const shares = new Map([
+    [A, 12],
+    [B, 6],
+  ]);
+  const q: Waiting[] = [];
+  for (let k = 0; k < 40; k++) q.push({ entry: entry(), source: A });
+  const b = Array.from({ length: 3 }, () => ({ entry: entry(), source: B }) as Waiting);
+  const c = { entry: entry(), source: C } as Waiting;
+  q.push(...b, c, { entry: entry(), source: "open" });
+  const shareOnly = [...q.slice(0, 12).map((w) => w.entry), ...b.map((w) => w.entry), q.at(-1)!.entry];
+  const strict = assemble(q, shares, systemRandom, false);
+  assert.deepEqual(strict.placed, shareOnly);
+  // Default: the 8 places left free go to A's next entries, oldest first.
+  const a = assemble(q, shares);
+  assert.deepEqual(a.placed, [...shareOnly, ...q.slice(12, 20).map((w) => w.entry)]);
+  for (const x of [a, strict]) assert.equal(places(x.payload, c.entry).length, 0, "a seller with no share gets no place, spare or not");
+  // Only A waiting: 12, the other 12 places filler; or all 24 A's (never an open place's worth beyond them).
+  assert.equal(assemble(q.slice(0, 40), shares, systemRandom, false).placed.length, 12);
+  assert.equal(assemble(q.slice(0, 40), shares).placed.length, 24);
+  const opens = Array.from({ length: 10 }, () => ({ entry: entry(), source: "open" }) as Waiting);
+  assert.equal(assemble([...opens, ...q.slice(0, 2)], shares).placed.length, 8, "spare places never lift the open cap");
+  assert.throws(() => checkShares(new Map([[A, 19]])), /at most 18/);
+  assert.throws(() => checkShares(new Map([[A, 10], [B, 9]])), /at most 18/);
+  assert.throws(() => checkShares(new Map([[A.toUpperCase().replace("0X", "0x"), 1]])), /lowercase/);
+  assert.throws(() => checkShares(new Map([[A, 1.5]])), /whole number/);
+  assert.throws(() => assemble([], new Map([[A, 19]])), "assemble refuses shares past 18 too");
 });
 
 test("assemble: a lone entry's place is uniform over 1-24", () => {
@@ -38,7 +72,7 @@ test("assemble: a lone entry's place is uniform over 1-24", () => {
   const runs = 4800;
   for (let k = 0; k < runs; k++) {
     const e = entry();
-    counts[places(assemble([{ entry: e, source: "till" }]).payload, e)[0]!]++;
+    counts[places(assemble([{ entry: e, source: SELLER }], SELLERS).payload, e)[0]!]++;
   }
   assert.equal(counts[0], 0);
   // 200 expected per place; 5 standard deviations is about +-70.
@@ -63,9 +97,11 @@ test("schedule: one base batch per window; above the ceiling only every 6 window
 
 test("bookings: an hour ahead, ceil(S/18), evenly through the first hour, wait above the ceiling, never dropped", () => {
   const now = 2_000_000;
-  assert.equal(typeof makeBooking(now, now + 3599, 100), "string");
-  assert.equal(typeof makeBooking(now, now + 3600, 0), "string");
-  const b = makeBooking(now, now + 3600, 1000) as Booking;
+  assert.equal(typeof book(now, now + 3599, 100), "string");
+  assert.equal(typeof book(now, now + 3600, 0), "string");
+  assert.match(makeBooking(now, now + 3600, 100, "0x00000000000000000000000000000000000000AA") as string, /lowercase address/);
+  assert.match(makeBooking(now, now + 3600, 100, "0xaa") as string, /lowercase address/);
+  const b = book(now, now + 3600, 1000) as Booking;
   assert.equal(b.count, 56);
   assert.equal(bookingCount(18), 1);
   assert.equal(bookingCount(19), 2);
@@ -88,11 +124,11 @@ test("bookings: an hour ahead, ceil(S/18), evenly through the first hour, wait a
 
 test("bookings are bounded: supply, how far ahead, and a finished one is not walked; another poster's items skipped", () => {
   const now = 2_000_000;
-  assert.match(makeBooking(now, now + 3600, MAX_BOOKING_SUPPLY + 1) as string, /at most/);
-  assert.equal(typeof makeBooking(now, now + 3600, MAX_BOOKING_SUPPLY), "object");
-  assert.match(makeBooking(now, now + MAX_BOOKING_AHEAD_SECONDS + 1, 100) as string, /90 days/);
-  assert.equal(typeof makeBooking(now, now + MAX_BOOKING_AHEAD_SECONDS, 100), "object");
-  const b = makeBooking(now, now + 3600, 180) as Booking; // 10 items
+  assert.match(book(now, now + 3600, MAX_BOOKING_SUPPLY + 1) as string, /at most/);
+  assert.equal(typeof book(now, now + 3600, MAX_BOOKING_SUPPLY), "object");
+  assert.match(book(now, now + MAX_BOOKING_AHEAD_SECONDS + 1, 100) as string, /90 days/);
+  assert.equal(typeof book(now, now + MAX_BOOKING_AHEAD_SECONDS, 100), "object");
+  const b = book(now, now + 3600, 180) as Booking; // 10 items
   const later = b.start + 7200;
   const base = { lastBaseWindow: Math.floor(later / W), booked: new Set<string>() };
   const items = (p: Parameters<typeof due>[3]) => due(later, under, cfg, p, [b], 100).filter((s) => s.kind === "booked");

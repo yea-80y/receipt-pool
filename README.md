@@ -25,8 +25,9 @@ root and evaluates the batches it is given: which of them are final is the calle
   - `chain/` (entry point `receipt-pool/chain`) reads one event at one finalised block from two RPC operators,
     which must agree byte for byte; records and payloads from either, or any other source, checked against the
     head and the roots; resumes from a checkpoint
-- `poster/` - a poster (its own package; dependency `viem`). Takes entries from tills and, through an open
-  endpoint, from holders; posts a batch each timetable window and each booked slot, from keys in rotation, at
+- `poster/` - a poster (its own package; dependency `viem`). Takes entries from sellers and, through an open
+  endpoint, from holders; a seller signs each request with its own key (the poster holds no seller secret) and
+  is sure of its share of each batch, so one seller's flood holds no other back; posts a batch each timetable window and each booked slot, from keys in rotation, at
   times, fees and keys that never depend on what is queued. Every entry and every signed transaction is on disk
   (an fsynced journal) before it is acknowledged or sent; an entry leaves only when its batch is final, and goes
   back only when nothing can bring its batch back. A standby mode takes over when the main poster's keys fall

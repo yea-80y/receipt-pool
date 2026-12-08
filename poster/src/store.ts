@@ -52,7 +52,7 @@ type Rec =
   | { t: "shadow"; e: Hex; index: number; root: Hex }
   | { t: "unshadow"; e: Hex }
   | { t: "fin"; index: number; root: Hex; tags: Hex[]; acc: Hex; poster: Hex; block: string; time: string }
-  | { t: "booking"; id: string; start: number; count: number; at: number };
+  | { t: "booking"; id: string; start: number; count: number; seller: Hex; at: number };
 
 export type AddResult = "stored" | "duplicate" | "tag-waiting" | "tag-in-stream";
 
@@ -219,7 +219,7 @@ export class Store {
         return;
       }
       case "booking":
-        this.bookings.push({ id: r.id, start: r.start, count: r.count });
+        this.bookings.push({ id: r.id, start: r.start, count: r.count, seller: r.seller });
         return;
     }
   }
@@ -285,7 +285,7 @@ export class Store {
   }
 
   addBooking(b: Booking, at: number): void {
-    this.write({ t: "booking", id: b.id, start: b.start, count: b.count, at });
+    this.write({ t: "booking", id: b.id, start: b.start, count: b.count, seller: b.seller, at });
   }
 
   openBatches(): OurBatch[] {
