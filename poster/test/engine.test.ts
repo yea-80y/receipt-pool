@@ -374,6 +374,29 @@ test("junk at a ticket's tag, final in another poster's batch, neither stands in
   chain.finalise();
   await engine.tick();
   assert.equal(occurrences(chain, real2), 1);
+  // Two open entries at one tag go out; the tag is free again for a third (a real move after two junk ones).
+  const a = entry();
+  const [b, c] = [1, 2].map((k) => {
+    const x = new Uint8Array(a);
+    x[60 + k] = x[60 + k]! ^ 1;
+    return x;
+  });
+  assert.equal(store.add(a, "open", T0), "stored");
+  assert.equal(store.add(b!, "open", T0), "stored");
+  advance(W);
+  await engine.tick();
+  chain.mine();
+  chain.finalise();
+  await engine.tick();
+  assert.equal(store.entries.size, 0);
+  assert.equal(store.add(c!, "open", T0), "stored", "nothing waits at the tag any more");
+  advance(W);
+  await engine.tick();
+  chain.mine();
+  chain.finalise();
+  await engine.tick();
+  const idx = store as unknown as { byTag: Map<string, unknown>; byId: Map<string, unknown> };
+  assert.equal(idx.byTag.size + idx.byId.size, 0, "nothing left in the indexes once every entry is final");
 });
 
 test("a key with a post in flight is passed over; with every key busy the slot waits", async () => {
