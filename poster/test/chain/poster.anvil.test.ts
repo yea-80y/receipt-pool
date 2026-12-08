@@ -14,7 +14,7 @@ import { syncStream, httpTransport } from "../../../src/chain/index.ts";
 import { TEST_CHAIN_ID, TEST_POOL } from "../../../scripts/lib/fixtures.ts";
 import { installContracts, startAnvil, type Anvil } from "../../../scripts/lib/anvil.ts";
 import { RpcChain } from "../../src/chain.ts";
-import { Engine, type EngineConfig } from "../../src/engine.ts";
+import { Engine, ROLE_DEFAULTS, type EngineConfig } from "../../src/engine.ts";
 import { DEFAULT_SCHEDULE } from "../../src/schedule.ts";
 import { Store } from "../../src/store.ts";
 
@@ -38,19 +38,19 @@ const CFG: EngineConfig = {
   gasLimit: 250_000n,
   landTimeoutSeconds: 3,
   resendSeconds: 1,
+  ...ROLE_DEFAULTS,
 };
 
-async function poster(keys = 2) {
+async function poster(keys = 2, cfg: EngineConfig = CFG, sub = "", clock = { t: Math.floor(Date.now() / 2000) * 2000 + 100 }) {
+  // (The clock starts at a window's start, so the half-second steps below never cross into another one.)
   const priv = Array.from({ length: keys }, () => toHex(new Uint8Array(randomBytes(32))) as Hex);
   for (const k of priv) await a.fund(Buffer.from(privateKeyToAccount(k).address.slice(2), "hex"));
   const chain = new RpcChain(
     { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }] },
     priv,
   );
-  // At the start of a window, so the half-second steps below never cross into another one.
-  const clock = { t: Math.floor(Date.now() / 2000) * 2000 + 100 };
-  const store = Store.open(dir);
-  const engine = new Engine(store, chain, CFG, () => clock.t);
+  const store = Store.open(join(dir, sub));
+  const engine = new Engine(store, chain, cfg, () => clock.t);
   await engine.init();
   return { chain, store, engine, clock };
 }
@@ -80,6 +80,45 @@ test("real transactions: batches land from rotating keys, entries go out once an
   for (const e of es) assert.equal(count(all, e), 1);
   const posters = (await syncStream([{ name: "a", transport: httpTransport(a.url) }, { name: "b", transport: httpTransport(a.url) }], { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { recordsOnly: true })).batches.map((b) => toHex(b.poster));
   assert.notEqual(posters[0], posters[1], "two windows, two keys");
+});
+
+test("a standby on a real node: idle while the main posts, takes over on chain time, filler first, each entry once", async () => {
+  // Windows of 2 s; the standby takes over after 2 silent windows; 2 quiet blocks.
+  const roles = { handoverQuietBlocks: 2n, standbyWindows: { under: 2, over: 2 } };
+  const clock = { t: Math.floor(Date.now() / 2000) * 2000 + 100 };
+  const main = await poster(2, { ...CFG, ...roles, role: "main", otherKeys: [] }, "main", clock);
+  const sb = await poster(1, { ...CFG, ...roles, role: "standby", otherKeys: main.chain.addresses }, "standby", clock);
+  const es = Array.from({ length: 6 }, entry);
+  for (const e of es) {
+    main.store.add(e, "till", clock.t);
+    sb.store.add(e, "till", clock.t);
+  }
+  assert.equal((await main.engine.tick()).posted.length, 1);
+  assert.equal((await sb.engine.tick()).standby, "idle");
+  await a.finalise();
+  // The main is gone. Chain time moves 3 windows on; the standby sees 2 silent windows and takes over.
+  const late = Array.from({ length: 3 }, entry);
+  for (const e of late) sb.store.add(e, "till", clock.t);
+  await a.rpc("evm_increaseTime", [7]);
+  await a.rpc("evm_mine", []);
+  clock.t += 7000;
+  const first = await sb.engine.tick();
+  assert.equal(first.standby, "active");
+  assert.equal(first.filler, true);
+  assert.equal(first.posted.length, 1);
+  clock.t += 2000;
+  await a.rpc("evm_increaseTime", [2]);
+  await a.rpc("anvil_mine", ["0x3"]);
+  const second = await sb.engine.tick();
+  assert.equal(second.filler, false);
+  assert.equal(second.posted.length, 1);
+  await a.finalise();
+  clock.t += 500;
+  await sb.engine.tick();
+  const all = await streamEntries();
+  assert.equal(all.length, 3);
+  for (const e of [...es, ...late]) assert.equal(count(all, e), 1);
+  assert.equal(sb.store.entries.size, 0);
 });
 
 test("a lost post is replaced at its nonce on a real node; its entries then go out once", async () => {

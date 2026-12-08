@@ -5,12 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { buildBatch, entryAt, equal, type Bytes } from "../../src/index.ts";
-import { Engine, type EngineConfig } from "../src/engine.ts";
+import { Engine, ROLE_DEFAULTS, type EngineConfig } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
 import { FakeChain } from "./fake-chain.ts";
 
-const CFG: EngineConfig = { schedule: DEFAULT_SCHEDULE, priorityFeeWei: 1_000_000n, gasLimit: 250_000n, landTimeoutSeconds: 120, resendSeconds: 30 };
+const CFG: EngineConfig = { schedule: DEFAULT_SCHEDULE, priorityFeeWei: 1_000_000n, gasLimit: 250_000n, landTimeoutSeconds: 120, resendSeconds: 30, ...ROLE_DEFAULTS };
 const W = 600;
 const T0 = 1000 * W * 1000 + 1000; // 1 s into window 1000, in ms
 
@@ -161,8 +161,11 @@ test("a cancelled booked batch is due again: a booking is never dropped", async 
   chain.mine();
   advance(3600);
   chain.dropBroadcasts = true;
+  assert.equal(store.activeBookings(), 1);
   const first = await engine.tick();
   assert.ok(first.posted.includes(`b:${b.id}:0`));
+  assert.equal(store.bookedCount.get(b.id), 1);
+  assert.equal(store.activeBookings(), 0, "every item placed: it no longer counts against the cap");
   chain.dropBroadcasts = false;
   advance(90);
   assert.equal((await engine.tick()).cancelled.length, 2, "the window's base batch and the booked one");
@@ -170,6 +173,7 @@ test("a cancelled booked batch is due again: a booking is never dropped", async 
   chain.finalise();
   const back = await engine.tick();
   assert.equal(back.requeued.length, 2);
+  assert.equal(store.bookedCount.get(b.id), 1, "given back by the requeue, taken again by the repost");
   // The booked slot is due again in that same tick; the base window, still the same window, is not.
   assert.deepEqual(back.posted, [`b:${b.id}:0`], JSON.stringify(back));
   assert.deepEqual((await engine.tick()).posted, []);
@@ -245,7 +249,7 @@ test("the store: one entry per tag, exact repeats dropped, the 160-byte rule", (
   assert.equal(s.add(e, "open", 0), "duplicate");
   assert.equal(s.add(sameTag, "till", 0), "tag-waiting");
   assert.throws(() => s.add(new Uint8Array(161), "till", 0));
-  assert.throws(() => s.final(1, "0x00", [], "0x00"), /out of order/);
+  assert.throws(() => s.final({ index: 1, root: "0x00", tags: [], acc: "0x00", poster: "0x00", block: 0n, time: 0n }), /out of order/);
   s.close();
   const again = Store.open(d);
   assert.equal(again.add(sameTag, "till", 0), "tag-waiting", "after a restart too");

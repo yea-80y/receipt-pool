@@ -3,7 +3,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { RpcChain, type ChainConfig } from "./chain.ts";
-import { Engine, type EngineConfig } from "./engine.ts";
+import { Engine, ROLE_DEFAULTS, type EngineConfig } from "./engine.ts";
 import { inbox } from "./inbox.ts";
 import { DEFAULT_SCHEDULE, type ScheduleConfig } from "./schedule.ts";
 import { Store } from "./store.ts";
@@ -11,7 +11,12 @@ import { Store } from "./store.ts";
 type Hex = `0x${string}`;
 
 interface FileConfig {
-  mode: "poster";
+  /** "poster" = the main poster; "standby" = posts only while the main's keys are silent. */
+  mode: "poster" | "standby";
+  /** The other side's published poster addresses (the main's, for a standby; the standby's, for the main). */
+  otherKeys?: Hex[];
+  handoverQuietBlocks?: string;
+  standbyWindows?: { under: number; over: number };
   chainId: string;
   stream: Hex;
   operators: ChainConfig["operators"];
@@ -21,7 +26,7 @@ interface FileConfig {
   /** JSON array of till tokens, readable by the owner only. */
   tillTokensFile: string;
   dataDir: string;
-  inbox: { host: string; port: number; openPerMinute: number };
+  inbox: { host: string; port: number; openPerMinute: number; maxActiveBookings?: number };
   schedule?: Partial<Omit<ScheduleConfig, "feeCeilingWei">> & { feeCeilingWei?: string };
   priorityFeeWei?: string;
   gasLimit?: string;
@@ -40,7 +45,8 @@ async function main() {
   const path = process.argv[2];
   if (!path) throw new Error("usage: main.ts <config.json>");
   const c = JSON.parse(readFileSync(path, "utf8")) as FileConfig;
-  if (c.mode !== "poster") throw new Error(`mode ${String(c.mode)}: only "poster" so far`);
+  if (c.mode !== "poster" && c.mode !== "standby") throw new Error(`mode ${String(c.mode)}: "poster" or "standby"`);
+  if (c.mode === "standby" && !c.otherKeys?.length) throw new Error("a standby needs the main poster's published keys (otherKeys)");
   const keys = JSON.parse(ownerOnly(c.keysFile)) as Hex[];
   const tokens = JSON.parse(ownerOnly(c.tillTokensFile)) as string[];
   const schedule: ScheduleConfig = {
@@ -54,16 +60,23 @@ async function main() {
     gasLimit: BigInt(c.gasLimit ?? "250000"),
     landTimeoutSeconds: c.landTimeoutSeconds ?? 300,
     resendSeconds: c.resendSeconds ?? 30,
+    role: c.mode === "standby" ? "standby" : "main",
+    otherKeys: c.otherKeys ?? [],
+    handoverQuietBlocks: c.handoverQuietBlocks ? BigInt(c.handoverQuietBlocks) : ROLE_DEFAULTS.handoverQuietBlocks,
+    standbyWindows: c.standbyWindows ?? ROLE_DEFAULTS.standbyWindows,
   };
   const store = Store.open(c.dataDir);
   const chain = new RpcChain({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, ...(c.sendUrl ? { sendUrl: c.sendUrl } : {}) }, keys);
   const engine = new Engine(store, chain, cfg);
   await engine.init();
-  const server = createServer(inbox(store, { tillTokens: tokens, openPerMinute: c.inbox.openPerMinute }));
+  const server = createServer(
+    inbox(store, { tillTokens: tokens, openPerMinute: c.inbox.openPerMinute, ...(c.inbox.maxActiveBookings ? { maxActiveBookings: c.inbox.maxActiveBookings } : {}) }),
+  );
   await new Promise<void>((r) => server.listen(c.inbox.port, c.inbox.host, r));
-  console.log(`poster: ${keys.length} keys, inbox on ${c.inbox.host}:${c.inbox.port}, window ${schedule.windowSeconds} s`);
+  console.log(`${c.mode}: ${keys.length} keys, inbox on ${c.inbox.host}:${c.inbox.port}, window ${schedule.windowSeconds} s`);
 
   let running = true;
+  let lastState: string | null = null;
   const stop = () => {
     running = false;
   };
@@ -74,6 +87,9 @@ async function main() {
     const t = Date.now();
     try {
       const r = await engine.tick();
+      const state = `${r.standby ?? "main"}${r.filler ? ", filler only" : ""}`;
+      if (state !== lastState) console.log(`${new Date().toISOString()} ${state}`);
+      lastState = state;
       if (r.finalised || r.posted.length || r.cancelled.length || r.requeued.length || r.skipped.length) {
         console.log(
           `${new Date().toISOString()} posted ${r.posted.length} final ${r.finalised} cancelled ${r.cancelled.length} requeued ${r.requeued.length} skipped ${r.skipped.length} waiting ${store.queued().length}`,

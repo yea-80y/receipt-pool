@@ -13,6 +13,8 @@ export interface InboxConfig {
   tillTokens: string[];
   /** Open submissions per client address per minute; the rest are not stored (same answer). */
   openPerMinute: number;
+  /** Bookings with items still to post, at most; a new one past this is refused (default 200). */
+  maxActiveBookings?: number;
 }
 
 const ENTRY = 160;
@@ -57,7 +59,19 @@ export function inbox(store: Store, cfg: InboxConfig, clock: () => number = () =
     return c.n <= cfg.openPerMinute;
   };
 
+  // No request may take the process down: an unhandled rejection in a handler ends a Node process.
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    try {
+      await handle(req, res);
+    } catch {
+      if (!res.headersSent) {
+        res.writeHead(500);
+        res.end();
+      }
+    }
+  };
+
+  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const end = (status: number, body?: string) => {
       res.writeHead(status, body ? { "content-type": "application/json" } : {});
       res.end(body);
@@ -88,18 +102,23 @@ export function inbox(store: Store, cfg: InboxConfig, clock: () => number = () =
     if (req.url === "/v1/booking") {
       if (!isTill(req)) return end(401);
       const body = await readBody(req, 1024);
-      let q: { start?: unknown; supply?: unknown };
+      let q: unknown;
       try {
         q = JSON.parse(body?.toString("utf8") ?? "");
       } catch {
-        return end(400, JSON.stringify({ error: "a booking is JSON {start, supply}" }));
+        q = null;
       }
-      const b = makeBooking(Math.floor(clock() / 1000), Number(q.start), Number(q.supply));
+      if (typeof q !== "object" || q === null || typeof (q as { start?: unknown }).start !== "number" || typeof (q as { supply?: unknown }).supply !== "number") {
+        return end(400, JSON.stringify({ error: "a booking is JSON {start, supply}, both numbers" }));
+      }
+      const { start, supply } = q as { start: number; supply: number };
+      const b = makeBooking(Math.floor(clock() / 1000), start, supply);
       if (typeof b === "string") return end(400, JSON.stringify({ error: b }));
       if (store.bookings.some((x) => x.id === b.id)) return end(200, JSON.stringify(b));
+      if (store.activeBookings() >= (cfg.maxActiveBookings ?? 200)) return end(429, JSON.stringify({ error: "too many bookings waiting" }));
       store.addBooking(b, clock());
       return end(200, JSON.stringify(b));
     }
     return end(404);
-  };
+  }
 }

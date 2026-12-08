@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { entryAt, equal } from "../../src/index.ts";
 import { OPEN_PLACES, TICKET_PLACES, assemble, type Waiting } from "../src/assemble.ts";
-import { DEFAULT_SCHEDULE, bookedDueAt, bookingCount, due, makeBooking, slotId, type Booking } from "../src/schedule.ts";
+import { DEFAULT_SCHEDULE, MAX_BOOKING_AHEAD_SECONDS, MAX_BOOKING_SUPPLY, bookedDueAt, bookingCount, due, makeBooking, slotId, type Booking } from "../src/schedule.ts";
 
 const entry = () => new Uint8Array(randomBytes(160));
 const places = (payload: Uint8Array, e: Uint8Array) => Array.from({ length: 25 }, (_, k) => k).filter((k) => equal(entryAt(payload, k), e));
@@ -84,4 +84,21 @@ test("bookings: an hour ahead, ceil(S/18), evenly through the first hour, wait a
   const some = new Set(booked(due(at, under, cfg, posted, [b], 10)).map(slotId));
   assert.equal(booked(due(at, under, cfg, { ...posted, booked: some }, [b], 10)).length, 0);
   assert.equal(booked(due(b.start - 1, under, cfg, posted, [b], 10)).length, 0);
+});
+
+test("bookings are bounded: supply, how far ahead, and a finished one is not walked; another poster's items skipped", () => {
+  const now = 2_000_000;
+  assert.match(makeBooking(now, now + 3600, MAX_BOOKING_SUPPLY + 1) as string, /at most/);
+  assert.equal(typeof makeBooking(now, now + 3600, MAX_BOOKING_SUPPLY), "object");
+  assert.match(makeBooking(now, now + MAX_BOOKING_AHEAD_SECONDS + 1, 100) as string, /90 days/);
+  assert.equal(typeof makeBooking(now, now + MAX_BOOKING_AHEAD_SECONDS, 100), "object");
+  const b = makeBooking(now, now + 3600, 180) as Booking; // 10 items
+  const later = b.start + 7200;
+  const base = { lastBaseWindow: Math.floor(later / W), booked: new Set<string>() };
+  const items = (p: Parameters<typeof due>[3]) => due(later, under, cfg, p, [b], 100).filter((s) => s.kind === "booked");
+  assert.equal(items(base).length, 10);
+  assert.equal(items({ ...base, bookedCount: new Map([[b.id, 10]]) }).length, 0, "all placed: skipped without a walk");
+  assert.equal(items({ ...base, bookedCount: new Map([[b.id, 9]]) }).length, 10, "the set still decides which");
+  // Items due at or before another poster's last batch were its to post.
+  assert.equal(items({ ...base, bookedFrom: bookedDueAt(b, 4) }).length, 5);
 });

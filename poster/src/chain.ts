@@ -51,6 +51,10 @@ export class RpcChain implements ChainPort {
     return this.accounts[key]!.address;
   }
 
+  get addresses(): Hex[] {
+    return this.accounts.map((a) => a.address.toLowerCase() as Hex);
+  }
+
   private async one(method: string, params: unknown[]): Promise<unknown> {
     const [r] = await batch(this.send, [{ method, params }]);
     return r;

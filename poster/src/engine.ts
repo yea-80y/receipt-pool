@@ -8,7 +8,7 @@ import { accNext } from "../../src/stream.ts";
 import type { StreamPoint, StreamSync } from "../../src/chain/index.ts";
 import { assemble, systemRandom, type Random } from "./assemble.ts";
 import { due, slotId, type ScheduleConfig, type Slot } from "./schedule.ts";
-import { tagOf, type OurBatch, type SignedTx, type Store } from "./store.ts";
+import { tagOf, type LastBatch, type OurBatch, type SignedTx, type Store } from "./store.ts";
 
 type Hex = `0x${string}`;
 
@@ -21,6 +21,8 @@ export interface Fees {
 /** What the engine needs from the chain; the real one is RpcChain, tests use their own. */
 export interface ChainPort {
   readonly keyCount: number;
+  /** The keys' addresses, lowercase, in key order. */
+  readonly addresses: readonly Hex[];
   /** The latest block's base fee. */
   baseFee(): Promise<bigint>;
   /** The key's next nonce, counting the mempool ("pending"), or as of a block number. */
@@ -43,7 +45,23 @@ export interface EngineConfig {
   landTimeoutSeconds: number;
   /** A post or cancel not seen yet is sent again this often (a lost broadcast, a node restart). */
   resendSeconds: number;
+  /** "main" posts on the timetable; "standby" only while the main's keys have been silent long enough (§9). */
+  role: "main" | "standby";
+  /** The other side's published poster addresses: the main's for a standby, the standby's for the main. */
+  otherKeys: readonly Hex[];
+  /** After a batch from the other side: filler only until this many blocks have passed with none (§9 handover). */
+  handoverQuietBlocks: bigint;
+  /** A standby takes over after this many whole windows with no batch from the main: under / above the ceiling. */
+  standbyWindows: { under: number; over: number };
 }
+
+export const ROLE_DEFAULTS = {
+  role: "main",
+  otherKeys: [],
+  // 10 minutes of 0.2-second blocks: longer than a post takes to land or be cancelled.
+  handoverQuietBlocks: 3000n,
+  standbyWindows: { under: 7, over: 13 },
+} as const satisfies Pick<EngineConfig, "role" | "otherKeys" | "handoverQuietBlocks" | "standbyWindows">;
 
 export interface TickReport {
   finalised: number;
@@ -53,6 +71,10 @@ export interface TickReport {
   shadowed: number;
   unshadowed: number;
   skipped: string[];
+  /** This tick's posts carried filler only (the other side posted recently). */
+  filler: boolean;
+  /** A standby's state this tick; null for the main. */
+  standby: "idle" | "active" | null;
 }
 
 export const BATCH_TAGS = 25;
@@ -90,7 +112,7 @@ export class Engine {
   }
 
   async tick(): Promise<TickReport> {
-    const report: TickReport = { finalised: 0, posted: [], cancelled: [], requeued: [], shadowed: 0, unshadowed: 0, skipped: [] };
+    const report: TickReport = { finalised: 0, posted: [], cancelled: [], requeued: [], shadowed: 0, unshadowed: 0, skipped: [], filler: false, standby: null };
     const now = this.nowSeconds();
 
     // (1) Newly final batches, in order; stop at one whose payload no source gave (its tags are unknown).
@@ -99,7 +121,15 @@ export class Engine {
     for (const b of fin.batches) {
       if (!b.payload) break;
       acc = accNext(acc, b);
-      this.store.final(b.index, toHex(b.root) as Hex, payloadTags(b.payload), toHex(acc) as Hex);
+      this.store.final({
+        index: b.index,
+        root: toHex(b.root) as Hex,
+        tags: payloadTags(b.payload),
+        acc: toHex(acc) as Hex,
+        poster: lower(toHex(b.poster)),
+        block: b.blockNumber,
+        time: b.time,
+      });
       report.finalised++;
     }
 
@@ -156,22 +186,59 @@ export class Engine {
       }
     }
 
-    // (4) What the timetable says is due.
+    // (4) The other side (§9), from the same agreed reads: its last batch and ours, final or latest. Seeing its batch
+    // since our own last means filler only; real entries again once it has been quiet for handoverQuietBlocks. The
+    // same entry in two posters' batches would mark it as real, so neither may post one the other might also post.
     const elapsed = this.lastTick === null ? 1 : Math.max(1, now - this.lastTick);
     this.lastTick = now;
     const gas = baseFee + this.cfg.priorityFeeWei;
-    const slots = due(now, gas, this.cfg.schedule, { lastBaseWindow: this.store.lastBaseWindow, booked: this.store.placedSlots }, this.store.bookings, elapsed);
+    const lastOwn = this.lastOf(new Set(this.chain.addresses.map(lower)), lat);
+    const lastOther = this.lastOf(new Set(this.cfg.otherKeys.map(lower)), lat);
+    const filler = lastOther !== null && ((lastOwn === null || lastOther.index > lastOwn.index) || lat.block.number - lastOther.block < this.cfg.handoverQuietBlocks);
+    report.filler = filler;
+    if (this.cfg.role === "standby") {
+      // Silent whole windows of the main, by chain time; a main batch ends it at once. A main never seen: no trigger.
+      const W = this.cfg.schedule.windowSeconds;
+      const silent = lastOther === null ? -1 : Math.floor(Number(lat.block.time) / W) - Math.floor(Number(lastOther.time) / W) - 1;
+      const need = gas <= this.cfg.schedule.feeCeilingWei ? this.cfg.standbyWindows.under : this.cfg.standbyWindows.over;
+      report.standby = silent >= need ? "active" : "idle";
+      if (report.standby === "idle") return report;
+    }
+
+    // (5) What the timetable says is due. Booked items due before the other side's last batch were its to post.
+    const posted = {
+      lastBaseWindow: this.store.lastBaseWindow,
+      booked: this.store.placedSlots,
+      bookedCount: this.store.bookedCount,
+      ...(lastOther ? { bookedFrom: Number(lastOther.time) } : {}),
+    };
+    const slots = due(now, gas, this.cfg.schedule, posted, this.store.bookings, elapsed);
     for (const s of slots) {
       const id = slotId(s);
+      // While filler only, booked slots wait (never dropped): their capacity is for real entries.
+      if (filler && s.kind === "booked") {
+        report.skipped.push(id);
+        continue;
+      }
       const key = this.pickKey(s, latestRoots);
       if (key === null) {
         report.skipped.push(id);
         continue;
       }
-      await this.post(s, key, baseFee);
+      await this.post(s, key, baseFee, filler);
       report.posted.push(id);
     }
     return report;
+  }
+
+  /** The last batch, final or latest, from any of `keys`. */
+  private lastOf(keys: Set<Hex>, lat: StreamSync): LastBatch | null {
+    let best: LastBatch | null = null;
+    for (const [p, l] of this.store.lastBy) if (keys.has(p) && (!best || l.index > best.index)) best = l;
+    for (const b of lat.batches) {
+      if (keys.has(lower(toHex(b.poster))) && (!best || b.index > best.index)) best = { index: b.index, block: b.blockNumber, time: b.time };
+    }
+    return best;
   }
 
   /** The slot's own key in rotation; a key with a post neither landed nor settled is passed over. */
@@ -198,8 +265,8 @@ export class Engine {
     return { maxFeePerGas: maxB(bump(b.tx.maxFeePerGas), now.maxFeePerGas, prio), maxPriorityFeePerGas: prio, gas: 21_000n };
   }
 
-  private async post(s: Slot, key: number, baseFee: bigint): Promise<void> {
-    const queue = this.store.queued().map((x) => ({ entry: x.entry, source: x.source }));
+  private async post(s: Slot, key: number, baseFee: bigint, fillerOnly: boolean): Promise<void> {
+    const queue = fillerOnly ? [] : this.store.queued().map((x) => ({ entry: x.entry, source: x.source }));
     const { payload, placed } = assemble(queue, this.rnd);
     const nonce = this.nonces[key]!;
     const tx = await this.chain.signPost(key, nonce, payload, this.fees(baseFee));
@@ -210,6 +277,8 @@ export class Engine {
     this.lastSent.set(root, this.clock());
   }
 }
+
+const lower = (h: string) => h.toLowerCase() as Hex;
 
 function hexBytes(h: string): Bytes {
   return Uint8Array.from(Buffer.from(h.slice(2), "hex"));

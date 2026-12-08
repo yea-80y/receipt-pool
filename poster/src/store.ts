@@ -51,10 +51,28 @@ type Rec =
   | { t: "requeue"; root: Hex }
   | { t: "shadow"; e: Hex; index: number; root: Hex }
   | { t: "unshadow"; e: Hex }
-  | { t: "fin"; index: number; root: Hex; tags: Hex[]; acc: Hex }
+  | { t: "fin"; index: number; root: Hex; tags: Hex[]; acc: Hex; poster: Hex; block: string; time: string }
   | { t: "booking"; id: string; start: number; count: number; at: number };
 
 export type AddResult = "stored" | "duplicate" | "tag-waiting" | "tag-in-stream";
+
+/** Where a poster's last final batch sits. */
+export interface LastBatch {
+  index: number;
+  block: bigint;
+  time: bigint;
+}
+
+/** A final batch as the engine hands it over. */
+export interface FinalBatch {
+  index: number;
+  root: Hex;
+  tags: Hex[];
+  acc: Hex;
+  poster: Hex;
+  block: bigint;
+  time: bigint;
+}
 
 const tagOf = (e: Bytes): Hex => toHex(e.slice(0, 32)) as Hex;
 
@@ -66,8 +84,12 @@ export class Store {
   readonly finalTags = new Set<Hex>();
   readonly batches = new Map<Hex, OurBatch>();
   readonly placedSlots = new Set<string>();
+  /** Per booking id, how many of its items are placed (a requeue gives one back). */
+  readonly bookedCount = new Map<string, number>();
   lastBaseWindow: number | null = null;
   readonly bookings: Booking[] = [];
+  /** Each poster address's last final batch (a handful of posters, so a small map). */
+  readonly lastBy = new Map<Hex, LastBatch>();
   /** The stream point every final batch up to has been taken in. */
   point: { count: number; acc: Hex } = { count: 0, acc: toHex(new Uint8Array(32)) as Hex };
   private fd: number;
@@ -120,6 +142,8 @@ export class Store {
         const tx = { hash: r.tx, raw: r.raw, maxFeePerGas: BigInt(r.maxFee), maxPriorityFeePerGas: BigInt(r.prio) };
         this.batches.set(r.root, { root: r.root, slot: r.slot, entries: r.entries, key: r.key, nonce: r.nonce, at: r.at, tx, cancel: null, outcome: "open" });
         this.placedSlots.add(r.slot);
+        const bid = bookingOf(r.slot);
+        if (bid !== null) this.bookedCount.set(bid, (this.bookedCount.get(bid) ?? 0) + 1);
         const w = r.slot.startsWith("w:") ? Number(r.slot.slice(2)) : null;
         if (w !== null && (this.lastBaseWindow === null || w > this.lastBaseWindow)) this.lastBaseWindow = w;
         for (const e of r.entries) {
@@ -142,7 +166,11 @@ export class Store {
         if (!b) return;
         b.outcome = "requeued";
         // A booking is never dropped: its slot is due again. A base window that passed stays passed.
-        if (b.slot.startsWith("b:")) this.placedSlots.delete(b.slot);
+        const bid = bookingOf(b.slot);
+        if (bid !== null) {
+          this.placedSlots.delete(b.slot);
+          this.bookedCount.set(bid, (this.bookedCount.get(bid) ?? 1) - 1);
+        }
         for (const e of b.entries) {
           const x = this.entries.get(e);
           if (x && x.state === "placed" && x.root === r.root) {
@@ -186,6 +214,7 @@ export class Store {
             delete x.index;
           }
         }
+        this.lastBy.set(r.poster, { index: r.index, block: BigInt(r.block), time: BigInt(r.time) });
         this.point = { count: r.index + 1, acc: r.acc };
         return;
       }
@@ -250,9 +279,9 @@ export class Store {
     this.write({ t: "unshadow", e });
   }
 
-  final(index: number, root: Hex, tags: Hex[], acc: Hex): void {
-    if (index !== this.point.count) throw new Error(`final batch ${index} out of order (at ${this.point.count})`);
-    this.write({ t: "fin", index, root, tags, acc });
+  final(f: FinalBatch): void {
+    if (f.index !== this.point.count) throw new Error(`final batch ${f.index} out of order (at ${this.point.count})`);
+    this.write({ t: "fin", index: f.index, root: f.root, tags: f.tags, acc: f.acc, poster: f.poster, block: f.block.toString(), time: f.time.toString() });
   }
 
   addBooking(b: Booking, at: number): void {
@@ -262,6 +291,17 @@ export class Store {
   openBatches(): OurBatch[] {
     return [...this.batches.values()].filter((b) => b.outcome === "open");
   }
+
+  /** Bookings with items still to place: what a till can hold the poster to at once is bounded by the inbox. */
+  activeBookings(): number {
+    return this.bookings.filter((b) => (this.bookedCount.get(b.id) ?? 0) < b.count).length;
+  }
+}
+
+/** "b:{id}:{item}" -> id; a base slot -> null. The id itself has no colon ("{start}-{count}"). */
+function bookingOf(slot: string): string | null {
+  if (!slot.startsWith("b:")) return null;
+  return slot.slice(2, slot.lastIndexOf(":"));
 }
 
 export { tagOf };

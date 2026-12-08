@@ -79,3 +79,44 @@ test("booking: an hour ahead, kept once", async () => {
   assert.equal(store.bookings.length, 1);
   assert.equal((await post("/v1/nothing", "x", "till-secret")).status, 404);
 });
+
+test("booking: a bad body is a 400, never a crash; the number waiting is capped", async () => {
+  const s = Math.floor(now.t / 1000);
+  for (const body of ["null", "[]", "7", '"x"', '{"start":"1","supply":2}', '{"start":1}', "{", ""]) {
+    assert.equal((await post("/v1/booking", body, "till-secret")).status, 400, body);
+  }
+  assert.equal((await post("/v1/booking", JSON.stringify({ start: s + 3600, supply: 100_001 }), "till-secret")).status, 400);
+  // Still serving after all that.
+  assert.equal((await post("/v1/till", randomBytes(160), "till-secret")).status, 204);
+
+  const d = mkdtempSync(join(tmpdir(), "rp-inbox-cap-"));
+  const st = Store.open(d);
+  const capped = createServer(inbox(st, { tillTokens: ["t"], openPerMinute: 1, maxActiveBookings: 2 }, () => now.t));
+  await new Promise<void>((r) => capped.listen(0, "127.0.0.1", r));
+  const u = `http://127.0.0.1:${(capped.address() as AddressInfo).port}/v1/booking`;
+  const book = (start: number) => fetch(u, { method: "POST", body: JSON.stringify({ start, supply: 100 }), headers: { authorization: "Bearer t" } });
+  assert.equal((await book(s + 3600)).status, 200);
+  assert.equal((await book(s + 3700)).status, 200);
+  assert.equal((await book(s + 3800)).status, 429);
+  assert.equal((await book(s + 3600)).status, 200, "a repeat of one held is still answered");
+  capped.close();
+  st.close();
+  rmSync(d, { recursive: true, force: true });
+});
+
+test("a failed write is a 500 to the till, and the inbox keeps serving", async () => {
+  const d = mkdtempSync(join(tmpdir(), "rp-inbox-broken-"));
+  const st = Store.open(d);
+  st.close(); // every write now fails
+  const broken = createServer(inbox(st, { tillTokens: ["t"], openPerMinute: 5 }, () => now.t));
+  await new Promise<void>((r) => broken.listen(0, "127.0.0.1", r));
+  const u = `http://127.0.0.1:${(broken.address() as AddressInfo).port}`;
+  const s = Math.floor(now.t / 1000);
+  const h = { authorization: "Bearer t" };
+  assert.equal((await fetch(`${u}/v1/booking`, { method: "POST", body: JSON.stringify({ start: s + 3600, supply: 10 }), headers: h })).status, 500);
+  assert.equal((await fetch(`${u}/v1/till`, { method: "POST", body: randomBytes(160), headers: h })).status, 500);
+  assert.equal((await fetch(`${u}/v1/open`, { method: "POST", body: randomBytes(160) })).status, 204);
+  assert.equal((await fetch(`${u}/v1/booking`, { method: "POST", body: JSON.stringify({ start: s + 3601, supply: 10 }), headers: h })).status, 500);
+  broken.close();
+  rmSync(d, { recursive: true, force: true });
+});

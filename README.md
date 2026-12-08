@@ -29,7 +29,8 @@ root and evaluates the batches it is given: which of them are final is the calle
   endpoint, from holders; posts a batch each timetable window and each booked slot, from keys in rotation, at
   times, fees and keys that never depend on what is queued. Every entry and every signed transaction is on disk
   (an fsynced journal) before it is acknowledged or sent; an entry leaves only when its batch is final, and goes
-  back only when nothing can bring its batch back. Standby and mirror modes are not written yet.
+  back only when nothing can bring its batch back. A standby mode takes over when the main poster's keys fall
+  silent (§9), with the same handover rule on both sides. The mirror mode is not written yet.
 - `contracts/` - the stream, the registry and the key store (Solidity, Foundry; immutable, no admin). Terms and
   notes are kept as contract code. A pinned build (`foundry.toml`, no metadata hash) and a CREATE2 deploy script,
   so the addresses follow from the build alone; `test/Build.t.sol` fails if the bytecode moves. The tests read

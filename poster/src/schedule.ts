@@ -38,13 +38,21 @@ export interface PostedSoFar {
   lastBaseWindow: number | null;
   /** Ids (slotId) of booked items already placed. */
   booked: ReadonlySet<string>;
+  /** Per booking id, how many of its items are placed: a booking with all of them placed is not walked again. */
+  bookedCount?: ReadonlyMap<string, number>;
+  /** Booked items due at or before this (unix seconds) were another poster's to post (§9 handover). */
+  bookedFrom?: number;
 }
 
 export const BOOKING_LEAD_SECONDS = 3600;
 export const TILL_PLACES = 18;
+/** Limits on what a till can make the poster spend: one booking's supply, and how far ahead it may start. */
+export const MAX_BOOKING_SUPPLY = 100_000;
+export const MAX_BOOKING_AHEAD_SECONDS = 90 * 86_400;
 
 export function bookingCount(supply: number): number {
   if (!Number.isSafeInteger(supply) || supply < 1) throw new Error("supply is a positive integer");
+  if (supply > MAX_BOOKING_SUPPLY) throw new Error(`supply is at most ${MAX_BOOKING_SUPPLY} per booking`);
   return Math.ceil(supply / TILL_PLACES);
 }
 
@@ -52,6 +60,7 @@ export function bookingCount(supply: number): number {
 export function makeBooking(nowSeconds: number, start: number, supply: number): Booking | string {
   if (!Number.isSafeInteger(start)) return "start is unix seconds";
   if (start < nowSeconds + BOOKING_LEAD_SECONDS) return "a booking is made at least an hour before the on-sale";
+  if (start > nowSeconds + MAX_BOOKING_AHEAD_SECONDS) return "a booking starts at most 90 days ahead";
   let count: number;
   try {
     count = bookingCount(supply);
@@ -90,9 +99,11 @@ export function due(
   if (!under) return out;
   const booked: Slot[] = [];
   for (const b of bookings) {
+    if ((posted.bookedCount?.get(b.id) ?? 0) >= b.count) continue;
     for (let j = 0; j < b.count; j++) {
       const dueAt = bookedDueAt(b, j);
       if (dueAt > nowSeconds) break;
+      if (posted.bookedFrom !== undefined && dueAt <= posted.bookedFrom) continue;
       const s: Slot = { kind: "booked", booking: b.id, item: j, dueAt };
       if (!posted.booked.has(slotId(s))) booked.push(s);
     }

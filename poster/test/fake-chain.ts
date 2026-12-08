@@ -3,7 +3,7 @@
 // key, nonce and fees, so two runs can be compared.
 
 import { keccak256, type Hex } from "viem";
-import { chunkAddress, type Bytes } from "../../src/index.ts";
+import { chunkAddress, toHex, type Bytes } from "../../src/index.ts";
 import { accNext } from "../../src/stream.ts";
 import type { StreamPoint, StreamSync } from "../../src/chain/index.ts";
 import type { ChainPort, Fees } from "../src/engine.ts";
@@ -67,6 +67,30 @@ export class FakeChain implements ChainPort {
   ) {
     this.nonces = Array.from({ length: keyCount }, () => 0);
     this.history = [[...this.nonces]];
+  }
+
+  get addresses(): Hex[] {
+    return Array.from({ length: this.keyCount }, (_, k) => toHex(addr(k)) as Hex);
+  }
+
+  /** Keys offset .. offset+count-1 as a chain of their own: two posters on one chain. */
+  view(offset: number, count: number): ChainPort {
+    const c = this;
+    return {
+      keyCount: count,
+      addresses: this.addresses.slice(offset, offset + count),
+      baseFee: () => c.baseFee(),
+      nonce: (k, at) => c.nonce(offset + k, at),
+      stream: (tag, from) => c.stream(tag, from),
+      signPost: (k, n, p, f) => c.signPost(offset + k, n, p, f),
+      signCancel: (k, n, f) => c.signCancel(offset + k, n, f),
+      broadcast: (raw) => c.broadcast(raw),
+    };
+  }
+
+  /** n blocks with nothing in them. */
+  mineEmpty(n: number): void {
+    for (let k = 0; k < n; k++) this.seal();
   }
 
   async baseFee(): Promise<bigint> {
