@@ -135,22 +135,23 @@ function decoded<T>(f: () => T): T {
   }
 }
 
-/** Reads the event at one finalised block both operators show. */
-export async function syncEvent(
-  ops: [Operator, Operator],
-  target: SyncTarget,
-  deviceTime: bigint,
-  opts: SyncOptions = {},
-): Promise<ChainSync> {
-  const from = opts.from ?? STREAM_START;
-  const perCall = opts.recordsPerCall ?? 512;
+interface AgreedBlock {
+  at: Block;
+  latest: [bigint, bigint];
+  /** An eth_call at that block, by hash, canonical only. */
+  call: (to: Bytes, input: Bytes) => Call;
+}
 
-  // (1) Chain id, finalised block and latest block, from each.
+/**
+ * (1) + (2): the chain id, the tagged block and the latest block from each operator; then one block both show:
+ * the lower of the two tagged blocks, which the other must show with the same hash and time.
+ */
+async function agreedBlock(ops: [Operator, Operator], chainId: bigint, tagName: "finalized" | "latest"): Promise<AgreedBlock> {
   const tops = await Promise.all(
     ops.map((op) =>
       ask(op, [
         { method: "eth_chainId", params: [] },
-        { method: "eth_getBlockByNumber", params: ["finalized", false] },
+        { method: "eth_getBlockByNumber", params: [tagName, false] },
         { method: "eth_getBlockByNumber", params: ["latest", false] },
       ]),
     ),
@@ -159,18 +160,16 @@ export async function syncEvent(
   const latest: bigint[] = [];
   for (let k = 0; k < 2; k++) {
     const [id, f, l] = tops[k]!;
-    let chainId: bigint;
+    let got: bigint;
     try {
-      chainId = quantity(id, "chainId");
-      fin.push(block(f, "finalized block"));
+      got = quantity(id, "chainId");
+      fin.push(block(f, `${tagName} block`));
       latest.push(block(l, "latest block").time);
     } catch (e) {
       throw new SyncError("rpc", `${ops[k]!.name}: ${(e as Error).message}`);
     }
-    if (chainId !== target.chainId) throw new SyncError("chain", `${ops[k]!.name} is on chain ${chainId}`);
+    if (got !== chainId) throw new SyncError("chain", `${ops[k]!.name} is on chain ${got}`);
   }
-
-  // (2) One block both call finalised: the lower one, which the other must show with the same hash and time.
   const lo = fin[0]!.number <= fin[1]!.number ? 0 : 1;
   const hi = 1 - lo;
   const at = fin[lo]!;
@@ -185,10 +184,145 @@ export async function syncEvent(
     fin[hi] = other;
   }
   if (!equal(fin[hi]!.hash, at.hash) || fin[hi]!.time !== at.time || fin[hi]!.number !== at.number) {
-    throw new SyncError("operators-disagree", `finalised block ${at.number}`);
+    throw new SyncError("operators-disagree", `${tagName === "finalized" ? "finalised" : "latest"} block ${at.number}`);
   }
   const tag = { blockHash: hex(at.hash), requireCanonical: true };
-  const call = (to: Bytes, input: Bytes): Call => ({ method: "eth_call", params: [{ to: hex(to), data: hex(input) }, tag] });
+  return {
+    at,
+    latest: [latest[0]!, latest[1]!],
+    call: (to, input) => ({ method: "eth_call", params: [{ to: hex(to), data: hex(input) }, tag] }),
+  };
+}
+
+/** (4) Records from the starting pair to the head, from whichever operator gives ones that reach it. */
+async function recordsToHead(
+  ops: [Operator, Operator],
+  call: AgreedBlock["call"],
+  stream: Bytes,
+  from: StreamPoint,
+  head: StreamPoint,
+  perCall: number,
+): Promise<BatchRecord[]> {
+  if (head.count < from.count) {
+    throw new SyncError("head-below-checkpoint", `the stream shows ${head.count} batches, the checkpoint read ${from.count}`);
+  }
+  for (const op of ops) {
+    try {
+      const got: BatchRecord[] = [];
+      for (let i = from.count; i < head.count; i += perCall) {
+        const n = Math.min(perCall, head.count - i);
+        const [r] = await batch(op.transport, [call(stream, CALLS.records(i, n))]);
+        const decodedRecords = decodeRecords(DECODE.records(data(r, "records"), n));
+        if (!decodedRecords) throw new RpcError("records do not decode");
+        got.push(...decodedRecords);
+      }
+      if (verifyRecordsFrom(from, got, head)) return got;
+    } catch (e) {
+      if (!(e instanceof RpcError || e instanceof AbiError)) throw e;
+    }
+  }
+  throw new SyncError(
+    "records-do-not-reach-head",
+    from.count === 0 ? "no operator gave records that reach the head" : "the checkpoint does not continue to the head",
+  );
+}
+
+/** (5) Payloads for the given batches: from the given sources, then either operator; kept only if they fit the root. */
+async function fillPayloads(
+  ops: [Operator, Operator],
+  stream: Bytes,
+  batches: { index: number; root: Bytes; payload: Bytes | null }[],
+  recordOf: (index: number) => BatchRecord,
+  sources: PayloadSource[],
+): Promise<void> {
+  const fits = (p: Bytes | null, root: Bytes) => p !== null && p.length === 4000 && equal(chunkAddress(p), root);
+  for (const source of sources) {
+    for (const b of batches) {
+      if (b.payload) continue;
+      try {
+        const p = await source(b.index, b.root);
+        if (fits(p, b.root)) b.payload = p;
+      } catch {
+        // A source that fails is only one source.
+      }
+    }
+  }
+  for (const op of ops) {
+    const open = batches.filter((b) => !b.payload);
+    if (open.length === 0) break;
+    const found = await payloadsFrom(op, stream, open.map((b) => ({ index: b.index, record: recordOf(b.index) })));
+    for (const b of open) {
+      const p = found.get(b.index) ?? null;
+      if (fits(p, b.root)) b.payload = p;
+    }
+  }
+}
+
+/** One batch of the whole stream, with its record; payload null when no source gave bytes that fit its root. */
+export interface StreamBatchRecord extends BatchRecord {
+  index: number;
+  payload: Bytes | null;
+}
+
+export interface StreamSync {
+  block: { number: bigint; hash: Bytes; time: bigint };
+  head: StreamPoint;
+  from: StreamPoint;
+  /** Batches from.count .. head.count - 1, their records checked against the head. */
+  batches: StreamBatchRecord[];
+  latestBlockTimes: [bigint, bigint];
+}
+
+export interface StreamSyncOptions extends SyncOptions {
+  /** "finalized" (default) for anything that decides a ticket; "latest" for a poster's own bookkeeping. */
+  blockTag?: "finalized" | "latest";
+  /** Skip payloads (records only). */
+  recordsOnly?: boolean;
+}
+
+/**
+ * Reads the whole stream (every event's batches) at one block both operators show: the head, byte for byte from
+ * both, the records from a trusted pair to it, and each batch's payload. For posters and mirrors; a door reads
+ * through syncEvent.
+ */
+export async function syncStream(
+  ops: [Operator, Operator],
+  target: { chainId: bigint; stream: Bytes },
+  opts: StreamSyncOptions = {},
+): Promise<StreamSync> {
+  const from = opts.from ?? STREAM_START;
+  const ab = await agreedBlock(ops, target.chainId, opts.blockTag ?? "finalized");
+  const [h] = await agreed(ops, [ab.call(target.stream, CALLS.head())], () => "head()");
+  const head = decoded(() => DECODE.head(h!));
+  const records = await recordsToHead(ops, ab.call, target.stream, from, head, opts.recordsPerCall ?? 512);
+  const batches: StreamBatchRecord[] = records.map((r, k) => ({ ...r, index: from.count + k, payload: null }));
+  if (!opts.recordsOnly) {
+    await fillPayloads(ops, target.stream, batches, (i) => records[i - from.count]!, opts.payloadSources ?? []);
+  }
+  return {
+    block: { number: ab.at.number, hash: ab.at.hash, time: ab.at.time },
+    head,
+    from: { count: from.count, acc: from.acc },
+    batches,
+    latestBlockTimes: ab.latest,
+  };
+}
+
+/** Reads the event at one finalised block both operators show. */
+export async function syncEvent(
+  ops: [Operator, Operator],
+  target: SyncTarget,
+  deviceTime: bigint,
+  opts: SyncOptions = {},
+): Promise<ChainSync> {
+  const from = opts.from ?? STREAM_START;
+  const perCall = opts.recordsPerCall ?? 512;
+
+  // (1) + (2)
+  const ab = await agreedBlock(ops, target.chainId, "finalized");
+  const at = ab.at;
+  const latest = ab.latest;
+  const call = ab.call;
 
   // (3) Head and registry, both operators, byte for byte.
   const first = await agreed(
@@ -222,65 +356,16 @@ export async function syncEvent(
   const keys: AccountKey[] = second.slice(ev.versionCount).map((b) => decoded(() => DECODE.keyAt(b)));
 
   // (4) Records from the starting pair to the head, from whichever operator gives ones that reach it.
-  if (head.count < from.count) {
-    throw new SyncError("head-below-checkpoint", `the stream shows ${head.count} batches, the checkpoint read ${from.count}`);
-  }
-  let records: BatchRecord[] | null = null;
-  for (const op of ops) {
-    try {
-      const got: BatchRecord[] = [];
-      for (let i = from.count; i < head.count; i += perCall) {
-        const n = Math.min(perCall, head.count - i);
-        const [r] = await batch(op.transport, [call(target.stream, CALLS.records(i, n))]);
-        const decodedRecords = decodeRecords(DECODE.records(data(r, "records"), n));
-        if (!decodedRecords) throw new RpcError("records do not decode");
-        got.push(...decodedRecords);
-      }
-      if (verifyRecordsFrom(from, got, head)) {
-        records = got;
-        break;
-      }
-    } catch (e) {
-      if (!(e instanceof RpcError || e instanceof AbiError)) throw e;
-    }
-  }
-  if (!records) {
-    throw new SyncError(
-      "records-do-not-reach-head",
-      from.count === 0 ? "no operator gave records that reach the head" : "the checkpoint does not continue to the head",
-    );
-  }
+  const records = await recordsToHead(ops, call, target.stream, from, head, perCall);
 
   // (5) Payloads for this event's batches: from the given sources, then either operator; checked against the root.
   const start = Math.max(from.count, versions[0]!.fromBatch);
   const batches: StreamBatch[] = [];
-  const want: number[] = [];
   for (let i = start; i < head.count; i++) {
     const r = records[i - from.count]!;
     batches.push({ index: i, root: r.root, time: r.time, payload: null });
-    want.push(i);
   }
-  const fits = (p: Bytes | null, root: Bytes) => p !== null && p.length === 4000 && equal(chunkAddress(p), root);
-  for (const source of opts.payloadSources ?? []) {
-    for (const b of batches) {
-      if (b.payload) continue;
-      try {
-        const p = await source(b.index, b.root);
-        if (fits(p, b.root)) b.payload = p;
-      } catch {
-        // A source that fails is only one source.
-      }
-    }
-  }
-  for (const op of ops) {
-    const open = batches.filter((b) => !b.payload);
-    if (open.length === 0) break;
-    const found = await payloadsFrom(op, target.stream, open.map((b) => ({ index: b.index, record: records![b.index - from.count]! })));
-    for (const b of open) {
-      const p = found.get(b.index) ?? null;
-      if (fits(p, b.root)) b.payload = p;
-    }
-  }
+  await fillPayloads(ops, target.stream, batches, (i) => records[i - from.count]!, opts.payloadSources ?? []);
 
   return {
     event: {

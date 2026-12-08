@@ -5,8 +5,9 @@
 import { afterEach, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { Door, buildDoorView, keccakString, toHex, type DoorPins, type ReadResult } from "../../src/index.ts";
-import { SyncError, httpTransport, syncDoor, syncEvent, type Operator, type Transport } from "../../src/chain/index.ts";
-import { DAY, K, Scenario, TEST_CHAIN_ID, TEST_POOL, TEST_REGISTRY, testBytes32 } from "../../scripts/lib/fixtures.ts";
+import { SyncError, httpTransport, syncDoor, syncEvent, syncStream, type Operator, type Transport } from "../../src/chain/index.ts";
+import { accChain } from "../../src/stream.ts";
+import { DAY, K, Scenario, TEST_CHAIN_ID, TEST_POOL, TEST_REGISTRY, testAddress, testBytes32 } from "../../scripts/lib/fixtures.ts";
 import { GIFT, baseTerms, claim, move, standard } from "../../scripts/lib/build.ts";
 import { pinsOf, ticket } from "../../scripts/lib/door-cases.ts";
 import { readResultToJson } from "../../scripts/lib/json.ts";
@@ -292,4 +293,37 @@ test("a stream that shows fewer batches than the checkpoint read is refused", as
   } finally {
     b.stop();
   }
+});
+
+test("the whole stream: every batch and payload from the start or a mid point, records only, latest ahead of final", async () => {
+  const sc = standard(new Scenario({ name: "chain/stream", slotClasses: [GIFT, GIFT] }));
+  sc.post([claim(sc, 0, K.holderA, K.issuer)]);
+  sc.post([]);
+  sc.post([claim(sc, 1, K.holderB, K.issuer)]);
+  await replay(a, sc, { deposits: [1] });
+  await a.finalise();
+  const target = { chainId: TEST_CHAIN_ID, stream: TEST_POOL };
+  const all = await syncStream(ops(undefined, undefined, NO_LOGS), target);
+  assert.equal(all.head.count, 3);
+  assert.equal(all.batches.length, 3);
+  for (const b of all.batches) {
+    assert.deepEqual(b.payload, sc.batches[b.index]!.payload);
+    assert.deepEqual(b.poster, testAddress("poster"));
+  }
+  const acc = accChain(all.batches);
+  const mid = await syncStream(ops(undefined, undefined, NO_LOGS), target, { from: { count: 1, acc: acc[0]! } });
+  assert.deepEqual(mid.batches.map((b) => b.index), [1, 2]);
+  assert.deepEqual(mid.batches[0]!.payload, sc.batches[1]!.payload);
+  await expectFailure(syncStream(ops(), target, { from: { count: 1, acc: acc[1]! } }), "records-do-not-reach-head");
+  const recordsOnly = await syncStream(ops(), target, { recordsOnly: true });
+  assert.ok(recordsOnly.batches.every((b) => b.payload === null));
+
+  sc.post([]);
+  await replay(a, sc);
+  const final = await syncStream(ops(), target, { recordsOnly: true });
+  const latest = await syncStream(ops(), target, { recordsOnly: true, blockTag: "latest" });
+  assert.equal(final.head.count, 3);
+  assert.equal(latest.head.count, 4);
+  assert.ok(latest.block.number > final.block.number);
+  await expectFailure(syncStream(ops(), { chainId: 1n, stream: TEST_POOL }), "chain");
 });
