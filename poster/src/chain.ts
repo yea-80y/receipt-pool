@@ -115,3 +115,13 @@ export class RpcChain implements ChainPort {
     }
   }
 }
+
+/** The finalised stream from two operators, for a mirror: no keys, nothing sent. */
+export function finalStream(cfg: Omit<ChainConfig, "sendUrl">): { stream(tag: "finalized", from: StreamPoint): Promise<StreamSync> } {
+  const ops: [Operator, Operator] = [
+    { name: cfg.operators[0].name, transport: httpTransport(cfg.operators[0].url), noLogs: cfg.operators[0].noLogs ?? false },
+    { name: cfg.operators[1].name, transport: httpTransport(cfg.operators[1].url), noLogs: cfg.operators[1].noLogs ?? false },
+  ];
+  const stream = Buffer.from(cfg.stream.slice(2), "hex");
+  return { stream: (tag, from) => syncStream(ops, { chainId: cfg.chainId, stream }, { blockTag: tag, from }) };
+}

@@ -30,7 +30,9 @@ root and evaluates the batches it is given: which of them are final is the calle
   times, fees and keys that never depend on what is queued. Every entry and every signed transaction is on disk
   (an fsynced journal) before it is acknowledged or sent; an entry leaves only when its batch is final, and goes
   back only when nothing can bring its batch back. A standby mode takes over when the main poster's keys fall
-  silent (§9), with the same handover rule on both sides. The mirror mode is not written yet.
+  silent (§9), with the same handover rule on both sides. A mirror mode stores every final batch, junk included,
+  on Swarm as the chunk it already is (`POST /chunks`, span and payload) and checks the address the Bee gives back
+  against the stream's root; it never skips a batch whose payload it could not get. Record pages are not written yet.
 - `contracts/` - the stream, the registry and the key store (Solidity, Foundry; immutable, no admin). Terms and
   notes are kept as contract code. A pinned build (`foundry.toml`, no metadata hash) and a CREATE2 deploy script,
   so the addresses follow from the build alone; `test/Build.t.sol` fails if the bytecode moves. The tests read

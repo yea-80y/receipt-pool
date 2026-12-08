@@ -2,17 +2,24 @@
 
 import { readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
-import { RpcChain, type ChainConfig } from "./chain.ts";
+import { RpcChain, finalStream, type ChainConfig } from "./chain.ts";
 import { Engine, ROLE_DEFAULTS, type EngineConfig } from "./engine.ts";
 import { inbox } from "./inbox.ts";
+import { HttpSwarm, Mirror } from "./mirror.ts";
 import { DEFAULT_SCHEDULE, type ScheduleConfig } from "./schedule.ts";
 import { Store } from "./store.ts";
 
 type Hex = `0x${string}`;
 
 interface FileConfig {
-  /** "poster" = the main poster; "standby" = posts only while the main's keys are silent. */
-  mode: "poster" | "standby";
+  /**
+   * "poster" = the main poster; "standby" = posts only while the main's keys are silent; "mirror" = stores every
+   * final batch on Swarm (needs `bee`, no keys, no inbox).
+   */
+  mode: "poster" | "standby" | "mirror";
+  /** The mirror's Bee and its own postage batch. */
+  bee?: { url: string; batchId: string };
+  mirror?: { maxPerTick?: number };
   /** The other side's published poster addresses (the main's, for a standby; the standby's, for the main). */
   otherKeys?: Hex[];
   handoverQuietBlocks?: string;
@@ -45,7 +52,8 @@ async function main() {
   const path = process.argv[2];
   if (!path) throw new Error("usage: main.ts <config.json>");
   const c = JSON.parse(readFileSync(path, "utf8")) as FileConfig;
-  if (c.mode !== "poster" && c.mode !== "standby") throw new Error(`mode ${String(c.mode)}: "poster" or "standby"`);
+  if (c.mode === "mirror") return runMirror(c);
+  if (c.mode !== "poster" && c.mode !== "standby") throw new Error(`mode ${String(c.mode)}: "poster", "standby" or "mirror"`);
   if (c.mode === "standby" && !c.otherKeys?.length) throw new Error("a standby needs the main poster's published keys (otherKeys)");
   const keys = JSON.parse(ownerOnly(c.keysFile)) as Hex[];
   const tokens = JSON.parse(ownerOnly(c.tillTokensFile)) as string[];
@@ -103,6 +111,35 @@ async function main() {
   }
   server.close();
   store.close();
+}
+
+async function runMirror(c: FileConfig): Promise<void> {
+  if (!c.bee) throw new Error("a mirror needs bee: { url, batchId }");
+  const mirror = Mirror.open(c.dataDir, finalStream({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators }), new HttpSwarm(c.bee.url, c.bee.batchId), {
+    maxPerTick: c.mirror?.maxPerTick ?? 50,
+  });
+  console.log(`mirror: from batch ${mirror.mirrored.count}`);
+  let running = true;
+  const stop = () => {
+    running = false;
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  const tickMs = (c.tickSeconds ?? 30) * 1000;
+  let lastWait: number | null = null;
+  while (running) {
+    const t = Date.now();
+    try {
+      const r = await mirror.tick();
+      if (r.stored) console.log(`${new Date().toISOString()} stored ${r.stored}, mirrored ${r.count} of ${r.head}`);
+      if (r.waitingFor !== lastWait && r.waitingFor !== null) console.log(`${new Date().toISOString()} waiting for the payload of batch ${r.waitingFor}`);
+      lastWait = r.waitingFor;
+    } catch (e) {
+      console.log(`${new Date().toISOString()} mirror tick failed: ${(e as Error).message.slice(0, 200)}`);
+    }
+    const wait = tickMs - (Date.now() - t);
+    if (wait > 0 && running) await new Promise((r) => setTimeout(r, wait));
+  }
 }
 
 main().catch((e) => {
