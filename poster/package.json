@@ -1,0 +1,25 @@
+{
+  "name": "receipt-pool-poster",
+  "version": "0.1.0",
+  "description": "Receipt Pool poster: one program, three modes (poster, standby, mirror).",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "test:chain": "cd ../contracts && forge build -q && cd ../poster && node --import tsx --test test/chain/*.test.ts",
+    "start": "node --import tsx src/main.ts"
+  },
+  "dependencies": {
+    "viem": "2.58.10"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.23.15",
+    "typescript": "~5.9.3"
+  }
+}

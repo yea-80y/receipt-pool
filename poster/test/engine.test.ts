@@ -1,0 +1,332 @@
+import { afterEach, test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, appendFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { buildBatch, entryAt, equal, type Bytes } from "../../src/index.ts";
+import { Engine, type EngineConfig } from "../src/engine.ts";
+import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
+import { Store } from "../src/store.ts";
+import { FakeChain } from "./fake-chain.ts";
+
+const CFG: EngineConfig = { schedule: DEFAULT_SCHEDULE, priorityFeeWei: 1_000_000n, gasLimit: 250_000n, landTimeoutSeconds: 120, resendSeconds: 30 };
+const W = 600;
+const T0 = 1000 * W * 1000 + 1000; // 1 s into window 1000, in ms
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+async function setup(keys = 4, cfg = CFG, dir?: string) {
+  const d = dir ?? mkdtempSync(join(tmpdir(), "rp-poster-"));
+  if (!dir) dirs.push(d);
+  const clock = { t: T0 };
+  const chain = new FakeChain(keys, () => clock.t);
+  const store = Store.open(d);
+  const engine = new Engine(store, chain, cfg, () => clock.t);
+  await engine.init();
+  const advance = (s: number) => (clock.t += s * 1000);
+  return { dir: d, chain, store, engine, clock, advance };
+}
+
+const entry = () => new Uint8Array(randomBytes(160));
+const occurrences = (chain: FakeChain, e: Bytes) =>
+  chain.landed.reduce((n, b) => n + Array.from({ length: 25 }, (_, k) => k).filter((k) => equal(entryAt(b.payload, k), e)).length, 0);
+
+test("a batch a window from keys in rotation; entries land once and leave when final; an empty queue posts too", async () => {
+  const { chain, store, engine, advance } = await setup();
+  const es = Array.from({ length: 30 }, entry);
+  for (const e of es) assert.equal(store.add(e, "till", T0), "stored");
+  assert.deepEqual((await engine.tick()).posted, ["w:1000"]);
+  chain.mine();
+  assert.deepEqual((await engine.tick()).posted, []);
+  advance(200);
+  assert.deepEqual((await engine.tick()).cancelled, [], "a landed post waits for finality, however long");
+  chain.finalise();
+  assert.equal((await engine.tick()).finalised, 1);
+  assert.equal(store.entries.size, 6);
+  advance(W);
+  assert.deepEqual((await engine.tick()).posted, ["w:1001"]);
+  chain.mine();
+  chain.finalise();
+  await engine.tick();
+  assert.equal(store.entries.size, 0);
+  advance(W);
+  assert.deepEqual((await engine.tick()).posted, ["w:1002"]);
+  chain.mine();
+  assert.deepEqual(chain.sent.map((s) => s.key), [0, 1, 2]);
+  assert.deepEqual(chain.sent.map((s) => s.nonce), [0, 0, 0]);
+  for (const e of es) assert.equal(occurrences(chain, e), 1);
+  assert.ok(chain.sent.every((s) => s.gas === 250_000n));
+});
+
+test("when, from which key and at what fee never depend on the queue", async () => {
+  const runs: FakeChain[] = [];
+  for (const busy of [false, true]) {
+    const { chain, store, engine, advance } = await setup(4);
+    const booking = makeBooking(Math.floor(T0 / 1000), Math.floor(T0 / 1000) + 3660, 200);
+    assert.equal(typeof booking, "object");
+    store.addBooking(booking as Booking, T0);
+    for (let w = 0; w < 14; w++) {
+      chain.baseFeeWei = w % 5 === 3 ? 80_000_000n : 5_000_000n + BigInt(w) * 1000n;
+      if (busy) for (let k = 0; k < 7 + w; k++) store.add(entry(), w % 2 ? "open" : "till", T0);
+      for (let s = 0; s < W; s += 60) {
+        await engine.tick();
+        if (s % 120 === 0) chain.mine();
+        if (s === 300) chain.finalise();
+        advance(60);
+      }
+    }
+    runs.push(chain);
+  }
+  assert.ok(runs[0]!.sent.length > 14);
+  assert.deepEqual(runs[1]!.sent, runs[0]!.sent);
+});
+
+test("a post that never lands is replaced at its nonce; only then do its entries go back, and they land once", async () => {
+  const { chain, store, engine, advance } = await setup();
+  const es = Array.from({ length: 5 }, entry);
+  for (const e of es) store.add(e, "till", T0);
+  chain.dropBroadcasts = true;
+  await engine.tick();
+  chain.mine();
+  assert.equal(chain.landed.length, 0);
+  advance(100);
+  assert.deepEqual((await engine.tick()).cancelled, []);
+  chain.dropBroadcasts = false;
+  advance(30);
+  const r = await engine.tick();
+  assert.equal(r.cancelled.length, 1);
+  const cancel = chain.sent.at(-1)!;
+  assert.equal(cancel.kind, "cancel");
+  assert.equal(cancel.nonce, 0);
+  assert.ok(cancel.maxPriorityFeePerGas * 10n >= CFG.priorityFeeWei * 11n);
+  assert.equal(store.queued().length, 0, "nothing goes back before the cancel is mined");
+  chain.mine();
+  assert.equal((await engine.tick()).requeued.length, 0, "nor while the cancel is mined but not final");
+  chain.finalise();
+  assert.equal((await engine.tick()).requeued.length, 1);
+  assert.equal(store.queued().length, 5);
+  advance(W);
+  await engine.tick();
+  chain.mine();
+  chain.finalise();
+  await engine.tick();
+  for (const e of es) assert.equal(occurrences(chain, e), 1);
+  assert.equal(store.entries.size, 0);
+});
+
+test("a reorg that drops the cancel and brings the post back: the entries land once, never twice", async () => {
+  const { chain, store, engine, advance } = await setup();
+  const es = Array.from({ length: 5 }, entry);
+  for (const e of es) store.add(e, "till", T0);
+  chain.dropBroadcasts = true;
+  await engine.tick();
+  chain.dropBroadcasts = false;
+  advance(130);
+  assert.equal((await engine.tick()).cancelled.length, 1);
+  chain.mine(); // the cancel takes nonce 0
+  assert.deepEqual((await engine.tick()).requeued, []);
+  chain.undoBlock(); // ...until a reorg takes it away, and a node that kept the post includes it instead
+  const [post] = store.openBatches();
+  await chain.broadcast(post!.tx.raw);
+  chain.mine();
+  chain.finalise();
+  // Final, but its payload not yet to hand: the nonce is spent and the batch not taken in, yet its root is final.
+  chain.hidePayloads = true;
+  const hidden = await engine.tick();
+  assert.equal(hidden.finalised, 0);
+  assert.deepEqual(hidden.requeued, [], "a final root is never mistaken for a lost post");
+  chain.hidePayloads = false;
+  const r = await engine.tick();
+  assert.deepEqual(r.requeued, []);
+  assert.equal(r.finalised, 1);
+  advance(W);
+  await engine.tick();
+  chain.mine();
+  chain.finalise();
+  await engine.tick();
+  for (const e of es) assert.equal(occurrences(chain, e), 1);
+  assert.equal(store.entries.size, 0);
+});
+
+test("a cancelled booked batch is due again: a booking is never dropped", async () => {
+  const { chain, store, engine, advance } = await setup(4, { ...CFG, landTimeoutSeconds: 60 });
+  const now = Math.floor(T0 / 1000);
+  const b = makeBooking(now, now + 3600, 18) as Booking;
+  store.addBooking(b, T0);
+  await engine.tick(); // the base window
+  chain.mine();
+  advance(3600);
+  chain.dropBroadcasts = true;
+  const first = await engine.tick();
+  assert.ok(first.posted.includes(`b:${b.id}:0`));
+  chain.dropBroadcasts = false;
+  advance(90);
+  assert.equal((await engine.tick()).cancelled.length, 2, "the window's base batch and the booked one");
+  chain.mine();
+  chain.finalise();
+  const back = await engine.tick();
+  assert.equal(back.requeued.length, 2);
+  // The booked slot is due again in that same tick; the base window, still the same window, is not.
+  assert.deepEqual(back.posted, [`b:${b.id}:0`], JSON.stringify(back));
+  assert.deepEqual((await engine.tick()).posted, []);
+});
+
+test("a post stuck in the mempool is replaced: the cancel outbids it on both fees", async () => {
+  const { chain, store, engine, advance } = await setup();
+  store.add(entry(), "till", T0);
+  await engine.tick();
+  assert.equal(chain.pending(), 1);
+  advance(130);
+  assert.equal((await engine.tick()).cancelled.length, 1);
+  assert.equal(chain.sent.at(-1)!.kind, "cancel", "the node took the replacement");
+  assert.equal(chain.pending(), 1);
+  advance(10);
+  assert.deepEqual((await engine.tick()).cancelled, [], "one cancel per post");
+  chain.mine();
+  assert.equal(chain.landed.length, 0);
+});
+
+test("a lost broadcast is sent again, and lands without a cancel", async () => {
+  const { chain, store, engine, advance } = await setup();
+  store.add(entry(), "till", T0);
+  chain.dropBroadcasts = true;
+  await engine.tick();
+  chain.dropBroadcasts = false;
+  advance(20);
+  await engine.tick();
+  assert.equal(chain.pending(), 0, "not before resendSeconds");
+  advance(11);
+  await engine.tick();
+  assert.equal(chain.pending(), 1);
+  chain.mine();
+  assert.equal(chain.landed.length, 1);
+  assert.ok(chain.sent.every((s) => s.kind === "post"));
+});
+
+test("a held entry: a shorter stream keeps it held; another batch at its index, final between ticks, sends it out", async () => {
+  const { chain, store, engine, advance } = await setup();
+  const e = entry();
+  store.add(e, "till", T0);
+  const other = (x: Bytes | null) => buildBatch(Array.from({ length: 25 }, (_, k) => (k === 7 && x ? x : new Uint8Array(randomBytes(160)))));
+  chain.external(other(e));
+  await engine.tick(); // held for index 0; our window batch goes out without it
+  assert.equal([...store.entries.values()][0]!.state, "shadowed");
+  chain.mine();
+  // A read that shows fewer batches than the one that held it back (a lagging operator) releases nothing.
+  const saved = chain.landed.splice(0);
+  advance(1);
+  await engine.tick();
+  assert.equal([...store.entries.values()][0]!.state, "shadowed");
+  chain.landed.push(...saved);
+  // Between two ticks the batch at index 0 is replaced and becomes final.
+  chain.replaceAt(0, other(null));
+  chain.finalise();
+  advance(W);
+  await engine.tick();
+  chain.mine();
+  chain.finalise();
+  await engine.tick();
+  assert.equal(occurrences(chain, e), 1);
+  assert.equal(store.entries.size, 0);
+});
+
+test("the store: one entry per tag, exact repeats dropped, the 160-byte rule", () => {
+  const d = mkdtempSync(join(tmpdir(), "rp-store-"));
+  dirs.push(d);
+  const s = Store.open(d);
+  const e = entry();
+  const sameTag = new Uint8Array(e);
+  sameTag[100] = sameTag[100]! ^ 1;
+  assert.equal(s.add(e, "till", 0), "stored");
+  assert.equal(s.add(e, "open", 0), "duplicate");
+  assert.equal(s.add(sameTag, "till", 0), "tag-waiting");
+  assert.throws(() => s.add(new Uint8Array(161), "till", 0));
+  assert.throws(() => s.final(1, "0x00", [], "0x00"), /out of order/);
+  s.close();
+  const again = Store.open(d);
+  assert.equal(again.add(sameTag, "till", 0), "tag-waiting", "after a restart too");
+  again.close();
+});
+
+test("a key with a post in flight is passed over; with every key busy the slot waits", async () => {
+  const { chain, engine, advance } = await setup(2, { ...CFG, landTimeoutSeconds: 1e9 });
+  chain.dropBroadcasts = true;
+  await engine.tick(); // window 1000 -> key 0, lost
+  advance(2 * W); // window 1002 -> key 0 again, busy
+  await engine.tick();
+  assert.deepEqual(chain.sent, []);
+  chain.dropBroadcasts = false;
+  const one = await setup(1, { ...CFG, landTimeoutSeconds: 1e9 });
+  one.chain.dropBroadcasts = true;
+  await one.engine.tick();
+  one.advance(W);
+  assert.deepEqual((await one.engine.tick()).skipped, ["w:1001"]);
+  void engine;
+});
+
+test("an entry another batch carries waits for it: gone when that batch is final, back if it is reorged away", async () => {
+  const { chain, store, engine, advance } = await setup();
+  const [e, f, g] = [entry(), entry(), entry()];
+  store.add(e, "till", T0);
+  store.add(f, "till", T0);
+  const other = (x: Bytes) => buildBatch(Array.from({ length: 25 }, (_, k) => (k === 3 ? x : new Uint8Array(randomBytes(160)))));
+  chain.external(other(e));
+  chain.external(other(f));
+  await engine.tick(); // both held back, a batch without them goes out
+  chain.mine();
+  assert.equal(occurrences(chain, e), 1);
+  assert.equal(occurrences(chain, f), 1);
+  assert.equal([...store.entries.values()].filter((x) => x.state === "shadowed").length, 2);
+  // The batch carrying f disappears; e's is final.
+  chain.landed.splice(1, 1);
+  chain.finaliseTo(1);
+  advance(W);
+  await engine.tick();
+  assert.equal(store.entries.has(`0x${Buffer.from(e).toString("hex")}`), false, "e left with its final batch");
+  chain.mine();
+  advance(W);
+  await engine.tick();
+  chain.mine();
+  chain.finalise();
+  await engine.tick();
+  assert.equal(occurrences(chain, f), 1, "f went out once, after its other batch was gone");
+  assert.equal(store.entries.size, 0);
+  // An entry whose tag is final in the stream is refused at the door.
+  chain.external(other(g));
+  chain.finalise();
+  await engine.tick();
+  assert.equal(store.add(g, "till", T0), "tag-in-stream");
+});
+
+test("a crash after signing: the journal holds the transaction, and a restart sends it", async () => {
+  const a = await setup(1);
+  const e = entry();
+  a.store.add(e, "till", T0);
+  a.chain.dropBroadcasts = true;
+  await a.engine.tick();
+  a.store.close();
+  // The same directory, a new process: the chain is the same chain.
+  const store = Store.open(a.dir);
+  assert.equal(store.openBatches().length, 1);
+  a.chain.dropBroadcasts = false;
+  const engine = new Engine(store, a.chain, CFG, () => a.clock.t);
+  await engine.init();
+  a.chain.mine();
+  assert.equal(occurrences(a.chain, e), 1);
+  assert.equal(a.chain.landed[0]!.root.length, 32);
+  // The node had never seen nonce 0 when the restart asked it; the journal had. The next post takes nonce 1.
+  a.advance(W);
+  await engine.tick();
+  a.chain.mine();
+  assert.equal(a.chain.landed.length, 2);
+  // A torn last line (a crash mid-write) is ignored; the state before it stands.
+  appendFileSync(join(a.dir, "journal"), '{"t":"add","e":"0x12');
+  store.close();
+  const again = Store.open(a.dir);
+  assert.equal(again.openBatches().length, 2);
+  again.close();
+});
