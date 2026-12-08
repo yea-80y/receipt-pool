@@ -30,10 +30,10 @@ interface FileConfig {
   sendUrl?: string;
   /** JSON array of private keys, readable by the owner only. */
   keysFile: string;
-  /** The sellers this poster takes entries from: public addresses (they sign each request) and places per batch. */
-  sellers: { address: Hex; share: number }[];
-  /** Places left after the shares go to sellers with more waiting (default true); false keeps them filler. */
-  spareToSellers?: boolean;
+  /** The tills this poster takes entries from: public addresses (they sign each request) and places per batch. */
+  tills: { address: Hex; share: number }[];
+  /** Places left after the shares go to tills with more waiting (default true); false keeps them filler. */
+  spareToTills?: boolean;
   dataDir: string;
   inbox: { host: string; port: number; openPerMinute: number; maxActiveBookings?: number };
   schedule?: Partial<Omit<ScheduleConfig, "feeCeilingWei">> & { feeCeilingWei?: string };
@@ -58,8 +58,8 @@ async function main() {
   if (c.mode !== "poster" && c.mode !== "standby") throw new Error(`mode ${String(c.mode)}: "poster", "standby" or "mirror"`);
   if (c.mode === "standby" && !c.otherKeys?.length) throw new Error("a standby needs the main poster's published keys (otherKeys)");
   const keys = JSON.parse(ownerOnly(c.keysFile)) as Hex[];
-  const sellers = new Map((c.sellers ?? []).map((s) => [s.address.toLowerCase(), s.share] as const));
-  if (sellers.size !== (c.sellers ?? []).length) throw new Error("a seller is listed twice");
+  const tills = new Map((c.tills ?? []).map((s) => [s.address.toLowerCase(), s.share] as const));
+  if (tills.size !== (c.tills ?? []).length) throw new Error("a till is listed twice");
   const schedule: ScheduleConfig = {
     ...DEFAULT_SCHEDULE,
     ...c.schedule,
@@ -75,15 +75,15 @@ async function main() {
     otherKeys: c.otherKeys ?? [],
     handoverQuietBlocks: c.handoverQuietBlocks ? BigInt(c.handoverQuietBlocks) : ROLE_DEFAULTS.handoverQuietBlocks,
     standbyWindows: c.standbyWindows ?? ROLE_DEFAULTS.standbyWindows,
-    sellers,
-    spareToSellers: c.spareToSellers ?? true,
+    tills,
+    spareToTills: c.spareToTills ?? true,
   };
   const store = Store.open(c.dataDir);
   const chain = new RpcChain({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, ...(c.sendUrl ? { sendUrl: c.sendUrl } : {}) }, keys);
   const engine = new Engine(store, chain, cfg);
   await engine.init();
   const server = createServer(
-    inbox(store, { sellers: new Set(sellers.keys()), openPerMinute: c.inbox.openPerMinute, ...(c.inbox.maxActiveBookings ? { maxActiveBookings: c.inbox.maxActiveBookings } : {}) }),
+    inbox(store, { tills: new Set(tills.keys()), openPerMinute: c.inbox.openPerMinute, ...(c.inbox.maxActiveBookings ? { maxActiveBookings: c.inbox.maxActiveBookings } : {}) }),
   );
   await new Promise<void>((r) => server.listen(c.inbox.port, c.inbox.host, r));
   console.log(`${c.mode}: ${keys.length} keys, inbox on ${c.inbox.host}:${c.inbox.port}, window ${schedule.windowSeconds} s`);

@@ -12,7 +12,7 @@ import { entryAt, equal, toHex, type Bytes } from "../../src/index.ts";
 import { Engine, ROLE_DEFAULTS, type EngineConfig, type TickReport } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
-import { FakeChain, SELLER, SELLERS } from "./fake-chain.ts";
+import { FakeChain, TILL, TILLS } from "./fake-chain.ts";
 
 const W = 600;
 const T0 = 1000 * W * 1000 + 1000;
@@ -25,9 +25,9 @@ const BASE: Omit<EngineConfig, "role" | "otherKeys"> = {
   resendSeconds: 30,
   handoverQuietBlocks: ROLE_DEFAULTS.handoverQuietBlocks,
   standbyWindows: ROLE_DEFAULTS.standbyWindows,
-  sellers: SELLERS,
+  tills: TILLS,
 };
-const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, SELLER);
+const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, TILL);
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -51,8 +51,8 @@ async function pair() {
   await main.init();
   await standby.init();
   const both = (e: Bytes) => {
-    ms.add(e, SELLER, clock.t);
-    ss.add(e, SELLER, clock.t);
+    ms.add(e, TILL, clock.t);
+    ss.add(e, TILL, clock.t);
   };
   const standbyAddrs = new Set<string>(standbyPort.addresses);
   const byStandby = () => chain.landed.filter((b) => standbyAddrs.has(toHex(b.poster)));

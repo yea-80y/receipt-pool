@@ -17,7 +17,7 @@ import { RpcChain } from "../../src/chain.ts";
 import { Engine, ROLE_DEFAULTS, type EngineConfig } from "../../src/engine.ts";
 import { DEFAULT_SCHEDULE } from "../../src/schedule.ts";
 import { Store } from "../../src/store.ts";
-import { SELLER, SELLERS } from "../fake-chain.ts";
+import { TILL, TILLS } from "../fake-chain.ts";
 
 type Hex = `0x${string}`;
 let a: Anvil;
@@ -40,7 +40,7 @@ const CFG: EngineConfig = {
   landTimeoutSeconds: 3,
   resendSeconds: 1,
   ...ROLE_DEFAULTS,
-  sellers: SELLERS,
+  tills: TILLS,
 };
 
 async function poster(keys = 2, cfg: EngineConfig = CFG, sub = "", clock = { t: Math.floor(Date.now() / 2000) * 2000 + 100 }) {
@@ -68,7 +68,7 @@ const count = (all: Bytes[][], e: Bytes) => all.flat().filter((x) => equal(x, e)
 test("real transactions: batches land from rotating keys, entries go out once and leave when final", async () => {
   const { store, engine, clock } = await poster();
   const es = Array.from({ length: 30 }, entry);
-  for (const e of es) store.add(e, SELLER, clock.t);
+  for (const e of es) store.add(e, TILL, clock.t);
   assert.equal((await engine.tick()).posted.length, 1);
   clock.t += 2000;
   assert.equal((await engine.tick()).posted.length, 1);
@@ -92,15 +92,15 @@ test("a standby on a real node: idle while the main posts, takes over on chain t
   const sb = await poster(1, { ...CFG, ...roles, role: "standby", otherKeys: main.chain.addresses }, "standby", clock);
   const es = Array.from({ length: 6 }, entry);
   for (const e of es) {
-    main.store.add(e, SELLER, clock.t);
-    sb.store.add(e, SELLER, clock.t);
+    main.store.add(e, TILL, clock.t);
+    sb.store.add(e, TILL, clock.t);
   }
   assert.equal((await main.engine.tick()).posted.length, 1);
   assert.equal((await sb.engine.tick()).standby, "idle");
   await a.finalise();
   // The main is gone. Chain time moves 3 windows on; the standby sees 2 silent windows and takes over.
   const late = Array.from({ length: 3 }, entry);
-  for (const e of late) sb.store.add(e, SELLER, clock.t);
+  for (const e of late) sb.store.add(e, TILL, clock.t);
   await a.rpc("evm_increaseTime", [7]);
   await a.rpc("evm_mine", []);
   clock.t += 7000;
@@ -126,7 +126,7 @@ test("a standby on a real node: idle while the main posts, takes over on chain t
 test("a lost post is replaced at its nonce on a real node; its entries then go out once", async () => {
   const { store, engine, clock } = await poster();
   const es = Array.from({ length: 4 }, entry);
-  for (const e of es) store.add(e, SELLER, clock.t);
+  for (const e of es) store.add(e, TILL, clock.t);
   await a.rpc("evm_setAutomine", [false]);
   await engine.tick();
   await a.rpc("anvil_dropAllTransactions", []);

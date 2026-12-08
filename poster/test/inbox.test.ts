@@ -8,22 +8,22 @@ import { randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { addressOf, keccakString, toHex, type Bytes } from "../../src/index.ts";
 import { inbox } from "../src/inbox.ts";
-import { signSubmission } from "../src/seller.ts";
+import { signSubmission } from "../src/till.ts";
 import { Store } from "../src/store.ts";
 
 type Hex = `0x${string}`;
 // Test keys from public labels.
-const KEY = keccakString("receipt-pool poster test: seller A");
+const KEY = keccakString("receipt-pool poster test: till A");
 const ME = toHex(addressOf(KEY)) as Hex;
-const STRANGER = keccakString("receipt-pool poster test: not a seller");
-const SELLERS = new Set([ME]);
+const STRANGER = keccakString("receipt-pool poster test: not a till");
+const TILLS = new Set([ME]);
 
 let dir: string, store: Store, server: Server, url: string;
 const now = { t: 1_000_000_000_000 };
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), "rp-inbox-"));
   store = Store.open(dir);
-  server = createServer(inbox(store, { sellers: SELLERS, openPerMinute: 3 }, () => now.t));
+  server = createServer(inbox(store, { tills: TILLS, openPerMinute: 3 }, () => now.t));
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
@@ -72,7 +72,7 @@ test("open: the same answer whatever comes in; only 160 bytes under the rate lim
 test("open: a limit of 0 turns the endpoint off, with the same answer", async () => {
   const d = mkdtempSync(join(tmpdir(), "rp-inbox-off-"));
   const s = Store.open(d);
-  const off = createServer(inbox(s, { sellers: new Set(), openPerMinute: 0 }, () => now.t));
+  const off = createServer(inbox(s, { tills: new Set(), openPerMinute: 0 }, () => now.t));
   await new Promise<void>((r) => off.listen(0, "127.0.0.1", r));
   const r = await fetch(`http://127.0.0.1:${(off.address() as AddressInfo).port}/v1/open`, { method: "POST", body: randomBytes(160) });
   assert.equal(r.status, 204);
@@ -82,10 +82,10 @@ test("open: a limit of 0 turns the endpoint off, with the same answer", async ()
   rmSync(d, { recursive: true, force: true });
 });
 
-test("till: signed by a listed seller over this path and these bytes, exactly 160 bytes, on disk before the answer", async () => {
+test("till: signed by a listed till over this path and these bytes, exactly 160 bytes, on disk before the answer", async () => {
   const e = randomBytes(160);
   assert.equal((await post("/v1/till", e, null)).status, 401, "unsigned");
-  assert.equal((await post("/v1/till", e, { key: STRANGER })).status, 401, "a seller not listed");
+  assert.equal((await post("/v1/till", e, { key: STRANGER })).status, 401, "a till not listed");
   assert.equal((await post("/v1/till", e, { key: STRANGER, as: ME })).status, 401, "a listed address, another key");
   assert.equal((await post("/v1/till", e, { path: "/v1/booking" })).status, 401, "signed for another path");
   assert.equal((await post("/v1/till", e, { over: randomBytes(160) })).status, 401, "signed over other bytes");
@@ -94,16 +94,16 @@ test("till: signed by a listed seller over this path and these bytes, exactly 16
   assert.equal((await post("/v1/till", e)).status, 204);
   const reopened = Store.open(dir);
   const kept = reopened.entries.get(`0x${e.toString("hex")}`);
-  assert.equal(kept?.source, ME, "kept under the seller that signed it, read back from the journal");
+  assert.equal(kept?.source, ME, "kept under the till that signed it, read back from the journal");
   reopened.close();
   assert.equal((await post("/v1/till", e)).status, 204, "a repeat (a replay too) gets the same answer and changes nothing");
   const sameTag = Buffer.from(e);
   sameTag[100] = sameTag[100]! ^ 1;
-  assert.equal((await post("/v1/till", sameTag)).status, 409, "another entry of this seller's is waiting at the tag");
+  assert.equal((await post("/v1/till", sameTag)).status, 409, "another entry of this till's is waiting at the tag");
   assert.equal(store.entries.has(`0x${sameTag.toString("hex")}`), false);
 });
 
-test("booking: signed by a seller, an hour ahead, kept once, for that seller", async () => {
+test("booking: signed by a till, an hour ahead, kept once, for that till", async () => {
   const s = Math.floor(now.t / 1000);
   const body = JSON.stringify({ start: s + 3600, supply: 100 });
   assert.equal((await post("/v1/booking", body, null)).status, 401);
@@ -112,10 +112,10 @@ test("booking: signed by a seller, an hour ahead, kept once, for that seller", a
   assert.equal((await post("/v1/booking", JSON.stringify({ start: s + 60, supply: 100 }))).status, 400);
   const ok = await post("/v1/booking", body);
   assert.equal(ok.status, 200);
-  assert.deepEqual(await ok.json(), { id: `${s + 3600}-6-${ME}`, start: s + 3600, count: 6, seller: ME });
+  assert.deepEqual(await ok.json(), { id: `${s + 3600}-6-${ME}`, start: s + 3600, count: 6, till: ME });
   await post("/v1/booking", body);
   assert.equal(store.bookings.length, 1);
-  assert.equal(store.bookings[0]!.seller, ME);
+  assert.equal(store.bookings[0]!.till, ME);
   assert.equal((await post("/v1/nothing", "x")).status, 404);
 });
 
@@ -131,7 +131,7 @@ test("booking: a bad body is a 400, never a crash; the number waiting is capped"
 
   const d = mkdtempSync(join(tmpdir(), "rp-inbox-cap-"));
   const st = Store.open(d);
-  const capped = createServer(inbox(st, { sellers: SELLERS, openPerMinute: 1, maxActiveBookings: 2 }, () => now.t));
+  const capped = createServer(inbox(st, { tills: TILLS, openPerMinute: 1, maxActiveBookings: 2 }, () => now.t));
   await new Promise<void>((r) => capped.listen(0, "127.0.0.1", r));
   const u = `http://127.0.0.1:${(capped.address() as AddressInfo).port}`;
   const book = (start: number) => post("/v1/booking", JSON.stringify({ start, supply: 100 }), {}, u);
@@ -144,11 +144,11 @@ test("booking: a bad body is a 400, never a crash; the number waiting is capped"
   rmSync(d, { recursive: true, force: true });
 });
 
-test("a failed write is a 500 to the seller, and the inbox keeps serving", async () => {
+test("a failed write is a 500 to the till, and the inbox keeps serving", async () => {
   const d = mkdtempSync(join(tmpdir(), "rp-inbox-broken-"));
   const st = Store.open(d);
   st.close(); // every write now fails
-  const broken = createServer(inbox(st, { sellers: SELLERS, openPerMinute: 5 }, () => now.t));
+  const broken = createServer(inbox(st, { tills: TILLS, openPerMinute: 5 }, () => now.t));
   await new Promise<void>((r) => broken.listen(0, "127.0.0.1", r));
   const u = `http://127.0.0.1:${(broken.address() as AddressInfo).port}`;
   const s = Math.floor(now.t / 1000);
@@ -160,6 +160,6 @@ test("a failed write is a 500 to the seller, and the inbox keeps serving", async
   rmSync(d, { recursive: true, force: true });
 });
 
-test("the inbox refuses a seller list that is not lowercase addresses", () => {
-  assert.throws(() => inbox(store, { sellers: new Set([ME.toUpperCase()]), openPerMinute: 1 }));
+test("the inbox refuses a till list that is not lowercase addresses", () => {
+  assert.throws(() => inbox(store, { tills: new Set([ME.toUpperCase()]), openPerMinute: 1 }));
 });

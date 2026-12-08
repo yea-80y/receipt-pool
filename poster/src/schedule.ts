@@ -25,8 +25,8 @@ export interface Booking {
   /** Unix seconds: the on-sale's start. */
   start: number;
   count: number;
-  /** The seller that booked it: its batches carry that seller's entries (and open ones) only. */
-  seller: `0x${string}`;
+  /** The till that booked it: its batches carry that till's entries (and open ones) only. */
+  till: `0x${string}`;
 }
 
 export type Slot =
@@ -59,8 +59,8 @@ export function bookingCount(supply: number): number {
 }
 
 /** A booking is made at least an hour ahead and never changed after; anything else is refused with the reason. */
-export function makeBooking(nowSeconds: number, start: number, supply: number, seller: `0x${string}`): Booking | string {
-  if (!/^0x[0-9a-f]{40}$/.test(seller)) return "a booking's seller is a lowercase address";
+export function makeBooking(nowSeconds: number, start: number, supply: number, till: `0x${string}`): Booking | string {
+  if (!/^0x[0-9a-f]{40}$/.test(till)) return "a booking's till is a lowercase address";
   if (!Number.isSafeInteger(start)) return "start is unix seconds";
   if (start < nowSeconds + BOOKING_LEAD_SECONDS) return "a booking is made at least an hour before the on-sale";
   if (start > nowSeconds + MAX_BOOKING_AHEAD_SECONDS) return "a booking starts at most 90 days ahead";
@@ -70,7 +70,7 @@ export function makeBooking(nowSeconds: number, start: number, supply: number, s
   } catch (e) {
     return (e as Error).message;
   }
-  return { id: `${start}-${count}-${seller}`, start, count, seller };
+  return { id: `${start}-${count}-${till}`, start, count, till };
 }
 
 /** When booked item j of a booking is due: evenly through the first hour. */

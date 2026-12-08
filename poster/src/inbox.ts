@@ -1,17 +1,17 @@
-// The poster's inbox over HTTP. Sellers hand in entries and announce bookings, each request signed by the seller's
-// own key (seller.ts); the poster knows sellers by address only. A seller's answer comes after the entry is on disk. The open endpoint takes a holder's entry: exactly 160 bytes in, nothing kept but the
+// The poster's inbox over HTTP. Tills hand in entries and announce bookings, each request signed by the till's
+// own key (till.ts); the poster knows tills by address only. A till's answer comes after the entry is on disk. The open endpoint takes a holder's entry: exactly 160 bytes in, nothing kept but the
 // rate limit's counters, and the answer is sent BEFORE anything is checked or stored, so not even its timing says
 // whether the entry was new, a repeat, over the limit, or carried a tag already waiting. A holder learns the
 // outcome only from the stream, as anyone does.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { makeBooking } from "./schedule.ts";
-import { signedBy } from "./seller.ts";
+import { signedBy } from "./till.ts";
 import type { Store } from "./store.ts";
 
 export interface InboxConfig {
-  /** The sellers' addresses, lowercase. */
-  sellers: ReadonlySet<string>;
+  /** The tills' addresses, lowercase. */
+  tills: ReadonlySet<string>;
   /** Open submissions per client address per minute; the rest are not stored (same answer). */
   openPerMinute: number;
   /** Bookings with items still to post, at most; a new one past this is refused (default 200). */
@@ -41,11 +41,11 @@ const header = (req: IncomingMessage, name: string): string | undefined => {
 };
 
 export function inbox(store: Store, cfg: InboxConfig, clock: () => number = () => Date.now()) {
-  for (const s of cfg.sellers) if (!/^0x[0-9a-f]{40}$/.test(s)) throw new Error(`seller ${s}: a lowercase address`);
-  /** A known seller's address in the header: checked before the body is read, so strangers cost no signature check. */
-  const claimsSeller = (req: IncomingMessage) => cfg.sellers.has((header(req, "x-seller") ?? "").toLowerCase());
-  const seller = (req: IncomingMessage, path: string, body: Buffer) =>
-    signedBy(cfg.sellers, header(req, "x-seller"), header(req, "x-seller-signature"), path, new Uint8Array(body));
+  for (const s of cfg.tills) if (!/^0x[0-9a-f]{40}$/.test(s)) throw new Error(`till ${s}: a lowercase address`);
+  /** A known till's address in the header: checked before the body is read, so strangers cost no signature check. */
+  const claimsTill = (req: IncomingMessage) => cfg.tills.has((header(req, "x-till") ?? "").toLowerCase());
+  const till = (req: IncomingMessage, path: string, body: Buffer) =>
+    signedBy(cfg.tills, header(req, "x-till"), header(req, "x-till-signature"), path, new Uint8Array(body));
   const counts = new Map<string, { minute: number; n: number }>();
   const underLimit = (who: string) => {
     const minute = Math.floor(clock() / 60_000);
@@ -89,10 +89,10 @@ export function inbox(store: Store, cfg: InboxConfig, clock: () => number = () =
       return;
     }
     if (req.url === "/v1/till") {
-      if (!claimsSeller(req)) return end(401);
+      if (!claimsTill(req)) return end(401);
       const body = await readBody(req, ENTRY);
       if (!body || body.length !== ENTRY) return end(400, JSON.stringify({ error: "an entry is exactly 160 bytes" }));
-      const from = seller(req, "/v1/till", body);
+      const from = till(req, "/v1/till", body);
       if (!from) return end(401);
       let got;
       try {
@@ -101,15 +101,15 @@ export function inbox(store: Store, cfg: InboxConfig, clock: () => number = () =
         return end(500, JSON.stringify({ error: "not stored: send it again" }));
       }
       // Seen again, waiting or final, is success: requests are idempotent. Only a second, different entry at a tag
-      // this seller already has one waiting at is refused (spec: a seller never has two entries for one tag waiting).
+      // this till already has one waiting at is refused (spec: a till never has two entries for one tag waiting).
       if (got === "tag-waiting") return end(409, JSON.stringify({ error: "you have another entry waiting at this tag" }));
       return end(204);
     }
     if (req.url === "/v1/booking") {
-      if (!claimsSeller(req)) return end(401);
+      if (!claimsTill(req)) return end(401);
       const body = await readBody(req, 1024);
       if (!body) return end(400, JSON.stringify({ error: "a booking is at most 1,024 bytes" }));
-      const from = seller(req, "/v1/booking", body);
+      const from = till(req, "/v1/booking", body);
       if (!from) return end(401);
       let q: unknown;
       try {

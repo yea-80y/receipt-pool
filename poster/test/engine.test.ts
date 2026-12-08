@@ -8,10 +8,10 @@ import { buildBatch, entryAt, equal, type Bytes } from "../../src/index.ts";
 import { Engine, ROLE_DEFAULTS, type EngineConfig } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
-import { FakeChain, SELLER, SELLERS } from "./fake-chain.ts";
+import { FakeChain, TILL, TILLS } from "./fake-chain.ts";
 
-const CFG: EngineConfig = { schedule: DEFAULT_SCHEDULE, priorityFeeWei: 1_000_000n, gasLimit: 250_000n, landTimeoutSeconds: 120, resendSeconds: 30, ...ROLE_DEFAULTS, sellers: SELLERS };
-const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, SELLER);
+const CFG: EngineConfig = { schedule: DEFAULT_SCHEDULE, priorityFeeWei: 1_000_000n, gasLimit: 250_000n, landTimeoutSeconds: 120, resendSeconds: 30, ...ROLE_DEFAULTS, tills: TILLS };
+const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, TILL);
 const W = 600;
 const T0 = 1000 * W * 1000 + 1000; // 1 s into window 1000, in ms
 
@@ -39,7 +39,7 @@ const occurrences = (chain: FakeChain, e: Bytes) =>
 test("a batch a window from keys in rotation; entries land once and leave when final; an empty queue posts too", async () => {
   const { chain, store, engine, advance } = await setup();
   const es = Array.from({ length: 30 }, entry);
-  for (const e of es) assert.equal(store.add(e, SELLER, T0), "stored");
+  for (const e of es) assert.equal(store.add(e, TILL, T0), "stored");
   assert.deepEqual((await engine.tick()).posted, ["w:1000"]);
   chain.mine();
   assert.deepEqual((await engine.tick()).posted, []);
@@ -47,7 +47,7 @@ test("a batch a window from keys in rotation; entries land once and leave when f
   assert.deepEqual((await engine.tick()).cancelled, [], "a landed post waits for finality, however long");
   chain.finalise();
   assert.equal((await engine.tick()).finalised, 1);
-  assert.equal(store.entries.size, 6, "the seller's 18 places, then the 6 the holders left free");
+  assert.equal(store.entries.size, 6, "the till's 18 places, then the 6 the holders left free");
   advance(W);
   assert.deepEqual((await engine.tick()).posted, ["w:1001"]);
   chain.mine();
@@ -72,7 +72,7 @@ test("when, from which key and at what fee never depend on the queue", async () 
     store.addBooking(booking as Booking, T0);
     for (let w = 0; w < 14; w++) {
       chain.baseFeeWei = w % 5 === 3 ? 80_000_000n : 5_000_000n + BigInt(w) * 1000n;
-      if (busy) for (let k = 0; k < 7 + w; k++) store.add(entry(), w % 2 ? "open" : SELLER, T0);
+      if (busy) for (let k = 0; k < 7 + w; k++) store.add(entry(), w % 2 ? "open" : TILL, T0);
       for (let s = 0; s < W; s += 60) {
         await engine.tick();
         if (s % 120 === 0) chain.mine();
@@ -89,7 +89,7 @@ test("when, from which key and at what fee never depend on the queue", async () 
 test("a post that never lands is replaced at its nonce; only then do its entries go back, and they land once", async () => {
   const { chain, store, engine, advance } = await setup();
   const es = Array.from({ length: 5 }, entry);
-  for (const e of es) store.add(e, SELLER, T0);
+  for (const e of es) store.add(e, TILL, T0);
   chain.dropBroadcasts = true;
   await engine.tick();
   chain.mine();
@@ -122,7 +122,7 @@ test("a post that never lands is replaced at its nonce; only then do its entries
 test("a reorg that drops the cancel and brings the post back: the entries land once, never twice", async () => {
   const { chain, store, engine, advance } = await setup();
   const es = Array.from({ length: 5 }, entry);
-  for (const e of es) store.add(e, SELLER, T0);
+  for (const e of es) store.add(e, TILL, T0);
   chain.dropBroadcasts = true;
   await engine.tick();
   chain.dropBroadcasts = false;
@@ -185,8 +185,8 @@ const B = "0x00000000000000000000000000000000000000b2" as const;
 const hexOf = (e: Bytes) => `0x${Buffer.from(e).toString("hex")}`;
 
 for (const spare of [true, false]) {
-  test(`two sellers: a flood from one holds back neither the other nor the holders (spare places to sellers: ${spare})`, async () => {
-    const { chain, store, engine } = await setup(4, { ...CFG, sellers: new Map([[A, 12], [B, 6]]), spareToSellers: spare });
+  test(`two tills: a flood from one holds back neither the other nor the holders (spare places to tills: ${spare})`, async () => {
+    const { chain, store, engine } = await setup(4, { ...CFG, tills: new Map([[A, 12], [B, 6]]), spareToTills: spare });
     const flood = Array.from({ length: 100 }, entry);
     for (const e of flood) store.add(e, A, T0);
     const b = [entry(), entry()];
@@ -197,13 +197,13 @@ for (const spare of [true, false]) {
     chain.mine();
     assert.equal(chain.landed.length, 1);
     for (const e of [...b, open]) assert.equal(occurrences(chain, e), 1);
-    // Its share of 12; then, when spare places go to sellers, the 9 that B and the holders left free.
+    // Its share of 12; then, when spare places go to tills, the 9 that B and the holders left free.
     assert.equal(flood.filter((e) => occurrences(chain, e) === 1).length, spare ? 21 : 12);
   });
 }
 
-test("a booked batch carries the booking seller's entries only", async () => {
-  const { chain, store, engine, advance } = await setup(4, { ...CFG, sellers: new Map([[A, 9], [B, 9]]), spareToSellers: false });
+test("a booked batch carries the booking till's entries only", async () => {
+  const { chain, store, engine, advance } = await setup(4, { ...CFG, tills: new Map([[A, 9], [B, 9]]), spareToTills: false });
   const now = Math.floor(T0 / 1000);
   const bk = makeBooking(now, now + 3600, 18, B) as Booking;
   store.addBooking(bk, T0);
@@ -222,13 +222,13 @@ test("a booked batch carries the booking seller's entries only", async () => {
   const booked = of(`b:${bk.id}:0`);
   const base = of("w:1006");
   assert.equal(fromB.filter((e) => booked.has(hexOf(e) as `0x${string}`)).length, 18);
-  assert.equal(fromA.filter((e) => booked.has(hexOf(e) as `0x${string}`)).length, 0, "none of another seller's");
+  assert.equal(fromA.filter((e) => booked.has(hexOf(e) as `0x${string}`)).length, 0, "none of another till's");
   assert.equal(fromA.filter((e) => base.has(hexOf(e) as `0x${string}`)).length, 9);
   assert.equal(fromB.filter((e) => base.has(hexOf(e) as `0x${string}`)).length, 9);
 });
 
-test("a booked batch: spare places go to its seller too, never to another", async () => {
-  const { store, engine, advance, chain } = await setup(4, { ...CFG, sellers: new Map([[A, 9], [B, 9]]) });
+test("a booked batch: spare places go to its till too, never to another", async () => {
+  const { store, engine, advance, chain } = await setup(4, { ...CFG, tills: new Map([[A, 9], [B, 9]]) });
   const now = Math.floor(T0 / 1000);
   const bk = makeBooking(now, now + 3600, 18, B) as Booking;
   store.addBooking(bk, T0);
@@ -249,7 +249,7 @@ test("a booked batch: spare places go to its seller too, never to another", asyn
 
 test("a post stuck in the mempool is replaced: the cancel outbids it on both fees", async () => {
   const { chain, store, engine, advance } = await setup();
-  store.add(entry(), SELLER, T0);
+  store.add(entry(), TILL, T0);
   await engine.tick();
   assert.equal(chain.pending(), 1);
   advance(130);
@@ -264,7 +264,7 @@ test("a post stuck in the mempool is replaced: the cancel outbids it on both fee
 
 test("a lost broadcast is sent again, and lands without a cancel", async () => {
   const { chain, store, engine, advance } = await setup();
-  store.add(entry(), SELLER, T0);
+  store.add(entry(), TILL, T0);
   chain.dropBroadcasts = true;
   await engine.tick();
   chain.dropBroadcasts = false;
@@ -282,7 +282,7 @@ test("a lost broadcast is sent again, and lands without a cancel", async () => {
 test("a held entry: a shorter stream keeps it held; another batch at its index, final between ticks, sends it out", async () => {
   const { chain, store, engine, advance } = await setup();
   const e = entry();
-  store.add(e, SELLER, T0);
+  store.add(e, TILL, T0);
   const other = (x: Bytes | null) => buildBatch(Array.from({ length: 25 }, (_, k) => (k === 7 && x ? x : new Uint8Array(randomBytes(160)))));
   chain.external(other(e));
   await engine.tick(); // held for index 0; our window batch goes out without it
@@ -306,7 +306,7 @@ test("a held entry: a shorter stream keeps it held; another batch at its index, 
   assert.equal(store.entries.size, 0);
 });
 
-test("the store: matched by bytes; a seller one entry a tag, open entries two a tag; the 160-byte rule", () => {
+test("the store: matched by bytes; a till one entry a tag, open entries two a tag; the 160-byte rule", () => {
   const d = mkdtempSync(join(tmpdir(), "rp-store-"));
   dirs.push(d);
   const s = Store.open(d);
@@ -317,10 +317,10 @@ test("the store: matched by bytes; a seller one entry a tag, open entries two a 
     return x;
   };
   const OTHER = "0x00000000000000000000000000000000000000bb" as const;
-  assert.equal(s.add(e, SELLER, 0), "stored");
+  assert.equal(s.add(e, TILL, 0), "stored");
   assert.equal(s.add(e, "open", 0), "duplicate");
-  assert.equal(s.add(sameTag(1), SELLER, 0), "tag-waiting", "the same seller, other bytes, one tag");
-  assert.equal(s.add(sameTag(2), OTHER, 0), "stored", "another seller is not held to the first one's entry");
+  assert.equal(s.add(sameTag(1), TILL, 0), "tag-waiting", "the same till, other bytes, one tag");
+  assert.equal(s.add(sameTag(2), OTHER, 0), "stored", "another till is not held to the first one's entry");
   const fresh = entry();
   const freshTwin = new Uint8Array(fresh);
   freshTwin[159] = freshTwin[159]! ^ 1;
@@ -329,12 +329,12 @@ test("the store: matched by bytes; a seller one entry a tag, open entries two a 
   assert.equal(s.add(fresh, "open", 0), "stored");
   assert.equal(s.add(freshTwin, "open", 0), "stored", "a second, different open entry at a waiting tag is kept");
   assert.equal(s.add(freshThird, "open", 0), "tag-full", "a third is not");
-  assert.equal(s.add(sameTag(3), "open", 0), "tag-full", "two waiting from sellers fill the tag for open entries too");
-  assert.throws(() => s.add(new Uint8Array(161), SELLER, 0));
+  assert.equal(s.add(sameTag(3), "open", 0), "tag-full", "two waiting from tills fill the tag for open entries too");
+  assert.throws(() => s.add(new Uint8Array(161), TILL, 0));
   assert.throws(() => s.final({ index: 1, root: "0x00", ids: [], acc: "0x00", poster: "0x00", block: 0n, time: 0n }), /out of order/);
   s.close();
   const again = Store.open(d);
-  assert.equal(again.add(sameTag(1), SELLER, 0), "tag-waiting", "after a restart too");
+  assert.equal(again.add(sameTag(1), TILL, 0), "tag-waiting", "after a restart too");
   assert.equal(again.add(freshThird, "open", 0), "tag-full", "after a restart too");
   again.close();
 });
@@ -349,7 +349,7 @@ test("junk at a ticket's tag, final in another poster's batch, neither stands in
   chain.external(other(junk));
   chain.finalise();
   await engine.tick();
-  assert.equal(store.add(real, SELLER, T0), "stored", "a tag final under other bytes refuses nothing");
+  assert.equal(store.add(real, TILL, T0), "stored", "a tag final under other bytes refuses nothing");
   assert.equal(store.add(junk, "open", T0), "in-stream", "the junk's own bytes are final: never posted again");
   advance(W);
   await engine.tick();
@@ -362,7 +362,7 @@ test("junk at a ticket's tag, final in another poster's batch, neither stands in
   const real2 = entry();
   const junk2 = new Uint8Array(real2);
   junk2[50] = junk2[50]! ^ 1;
-  assert.equal(store.add(real2, SELLER, T0), "stored");
+  assert.equal(store.add(real2, TILL, T0), "stored");
   chain.external(other(junk2));
   chain.finalise();
   advance(1);
@@ -418,8 +418,8 @@ test("a key with a post in flight is passed over; with every key busy the slot w
 test("an entry another batch carries waits for it: gone when that batch is final, back if it is reorged away", async () => {
   const { chain, store, engine, advance } = await setup();
   const [e, f, g] = [entry(), entry(), entry()];
-  store.add(e, SELLER, T0);
-  store.add(f, SELLER, T0);
+  store.add(e, TILL, T0);
+  store.add(f, TILL, T0);
   const other = (x: Bytes) => buildBatch(Array.from({ length: 25 }, (_, k) => (k === 3 ? x : new Uint8Array(randomBytes(160)))));
   chain.external(other(e));
   chain.external(other(f));
@@ -446,13 +446,13 @@ test("an entry another batch carries waits for it: gone when that batch is final
   chain.external(other(g));
   chain.finalise();
   await engine.tick();
-  assert.equal(store.add(g, SELLER, T0), "in-stream");
+  assert.equal(store.add(g, TILL, T0), "in-stream");
 });
 
 test("a crash after signing: the journal holds the transaction, and a restart sends it", async () => {
   const a = await setup(1);
   const e = entry();
-  a.store.add(e, SELLER, T0);
+  a.store.add(e, TILL, T0);
   a.chain.dropBroadcasts = true;
   await a.engine.tick();
   a.store.close();

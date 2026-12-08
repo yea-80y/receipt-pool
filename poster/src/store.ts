@@ -54,10 +54,10 @@ type Rec =
   | { t: "shadow"; e: Hex; index: number; root: Hex }
   | { t: "unshadow"; e: Hex }
   | { t: "fin"; index: number; root: Hex; ids: Hex[]; acc: Hex; poster: Hex; block: string; time: string }
-  | { t: "booking"; id: string; start: number; count: number; seller: Hex; at: number };
+  | { t: "booking"; id: string; start: number; count: number; till: Hex; at: number };
 
 /**
- * duplicate: these bytes are waiting. in-stream: these bytes are final in the stream. tag-waiting: this seller has
+ * duplicate: these bytes are waiting. in-stream: these bytes are final in the stream. tag-waiting: this till has
  * another entry waiting at this tag. tag-full: an open entry at a tag MAX_OPEN_PER_TAG entries are waiting at.
  */
 export type AddResult = "stored" | "duplicate" | "in-stream" | "tag-waiting" | "tag-full";
@@ -243,7 +243,7 @@ export class Store {
         return;
       }
       case "booking":
-        this.bookings.push({ id: r.id, start: r.start, count: r.count, seller: r.seller });
+        this.bookings.push({ id: r.id, start: r.start, count: r.count, till: r.till });
         return;
     }
   }
@@ -261,7 +261,7 @@ export class Store {
   }
 
   /**
-   * Stores an entry (fsynced) unless these bytes are waiting or final, the seller already has another entry waiting
+   * Stores an entry (fsynced) unless these bytes are waiting or final, the till already has another entry waiting
    * at its tag, or it is an open entry at a full tag. Matching is by bytes, never by tag alone, so junk at a tag can
    * neither stand in for the real entry nor keep it out. The caller answers only after this.
    */
@@ -324,7 +324,7 @@ export class Store {
   }
 
   addBooking(b: Booking, at: number): void {
-    this.write({ t: "booking", id: b.id, start: b.start, count: b.count, seller: b.seller, at });
+    this.write({ t: "booking", id: b.id, start: b.start, count: b.count, till: b.till, at });
   }
 
   openBatches(): OurBatch[] {

@@ -3,18 +3,18 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { entryAt, equal } from "../../src/index.ts";
 import { OPEN_PLACES, TICKET_PLACES, assemble, checkShares, systemRandom, type Waiting } from "../src/assemble.ts";
-import { SELLER, SELLERS } from "./fake-chain.ts";
+import { TILL, TILLS } from "./fake-chain.ts";
 import { DEFAULT_SCHEDULE, MAX_BOOKING_AHEAD_SECONDS, MAX_BOOKING_SUPPLY, bookedDueAt, bookingCount, due, makeBooking, slotId, type Booking } from "../src/schedule.ts";
 
-const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, SELLER);
+const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, TILL);
 const entry = () => new Uint8Array(randomBytes(160));
 const places = (payload: Uint8Array, e: Uint8Array) => Array.from({ length: 25 }, (_, k) => k).filter((k) => equal(entryAt(payload, k), e));
 
 test("assemble: oldest first, never offset 0, at most 6 open, every entry once, the rest filler", () => {
   const q: Waiting[] = [];
   for (let k = 0; k < 10; k++) q.push({ entry: entry(), source: "open" });
-  for (let k = 0; k < 30; k++) q.push({ entry: entry(), source: SELLER });
-  const a = assemble(q, SELLERS);
+  for (let k = 0; k < 30; k++) q.push({ entry: entry(), source: TILL });
+  const a = assemble(q, TILLS);
   assert.equal(a.payload.length, 4000);
   assert.equal(a.placed.length, TICKET_PLACES);
   const open = a.placed.filter((e) => q.find((w) => w.entry === e)!.source === "open");
@@ -27,18 +27,18 @@ test("assemble: oldest first, never offset 0, at most 6 open, every entry once, 
   }
   for (const w of q.slice(28)) assert.equal(places(a.payload, w.entry).length, 0);
 
-  const few = assemble(q.slice(0, 8).concat(q.slice(10, 12)), SELLERS);
+  const few = assemble(q.slice(0, 8).concat(q.slice(10, 12)), TILLS);
   assert.equal(few.placed.length, 8);
-  const empty = assemble([], SELLERS);
+  const empty = assemble([], TILLS);
   assert.equal(empty.placed.length, 0);
-  assert.notDeepEqual(empty.payload, assemble([], SELLERS).payload, "filler is random");
-  assert.throws(() => assemble([{ entry: new Uint8Array(159), source: SELLER }], SELLERS));
+  assert.notDeepEqual(empty.payload, assemble([], TILLS).payload, "filler is random");
+  assert.throws(() => assemble([{ entry: new Uint8Array(159), source: TILL }], TILLS));
 });
 
-test("assemble: each seller first its share, a flood holds back no one else; spare places to sellers, or filler", () => {
+test("assemble: each till first its share, a flood holds back no one else; spare places to tills, or filler", () => {
   const A = "0x00000000000000000000000000000000000000a1";
   const B = "0x00000000000000000000000000000000000000b2";
-  const C = "0x00000000000000000000000000000000000000c3"; // not a seller here
+  const C = "0x00000000000000000000000000000000000000c3"; // not a till here
   const shares = new Map([
     [A, 12],
     [B, 6],
@@ -54,7 +54,7 @@ test("assemble: each seller first its share, a flood holds back no one else; spa
   // Default: the 8 places left free go to A's next entries, oldest first.
   const a = assemble(q, shares);
   assert.deepEqual(a.placed, [...shareOnly, ...q.slice(12, 20).map((w) => w.entry)]);
-  for (const x of [a, strict]) assert.equal(places(x.payload, c.entry).length, 0, "a seller with no share gets no place, spare or not");
+  for (const x of [a, strict]) assert.equal(places(x.payload, c.entry).length, 0, "a till with no share gets no place, spare or not");
   // Only A waiting: 12, the other 12 places filler; or all 24 A's (never an open place's worth beyond them).
   assert.equal(assemble(q.slice(0, 40), shares, systemRandom, false).placed.length, 12);
   assert.equal(assemble(q.slice(0, 40), shares).placed.length, 24);
@@ -72,7 +72,7 @@ test("assemble: a lone entry's place is uniform over 1-24", () => {
   const runs = 4800;
   for (let k = 0; k < runs; k++) {
     const e = entry();
-    counts[places(assemble([{ entry: e, source: SELLER }], SELLERS).payload, e)[0]!]++;
+    counts[places(assemble([{ entry: e, source: TILL }], TILLS).payload, e)[0]!]++;
   }
   assert.equal(counts[0], 0);
   // 200 expected per place; 5 standard deviations is about +-70.

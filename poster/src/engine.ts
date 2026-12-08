@@ -53,13 +53,13 @@ export interface EngineConfig {
   handoverQuietBlocks: bigint;
   /** A standby takes over after this many whole windows with no batch from the main: under / above the ceiling. */
   standbyWindows: { under: number; over: number };
-  /** Places of every base batch each seller is sure of (lowercase address -> places, at most 18 in all). */
-  sellers: Shares;
+  /** Places of every base batch each till is sure of (lowercase address -> places, at most 18 in all). */
+  tills: Shares;
   /**
-   * Places still free after the shares go to sellers' waiting entries (default, the spec's practice). Off: they stay
-   * filler, so the poster cannot see one seller's backlog in another's places (for sellers sending at a fixed rate).
+   * Places still free after the shares go to tills' waiting entries (default, the spec's practice). Off: they stay
+   * filler, so the poster cannot see one till's backlog in another's places (for tills sending at a fixed rate).
    */
-  spareToSellers?: boolean;
+  spareToTills?: boolean;
 }
 
 export const ROLE_DEFAULTS = {
@@ -101,7 +101,7 @@ export class Engine {
     private readonly clock: () => number = () => Date.now(),
     private readonly rnd: Random = systemRandom,
   ) {
-    checkShares(cfg.sellers);
+    checkShares(cfg.tills);
   }
 
   /** Nonces from the chain and the journal; every open post (or its cancel) is sent again, a refusal ignored. */
@@ -273,16 +273,16 @@ export class Engine {
     return { maxFeePerGas: maxB(bump(b.tx.maxFeePerGas), now.maxFeePerGas, prio), maxPriorityFeePerGas: prio, gas: 21_000n };
   }
 
-  /** A base batch: every seller its share. A booked batch: the booking's seller all the till places, no one else. */
+  /** A base batch: every till its share. A booked batch: every till place to the till that booked it. */
   private sharesFor(s: Slot): Shares {
-    if (s.kind === "base") return this.cfg.sellers;
+    if (s.kind === "base") return this.cfg.tills;
     const b = this.store.bookings.find((x) => x.id === s.booking);
-    return b ? new Map([[b.seller, TILL_PLACES]]) : new Map();
+    return b ? new Map([[b.till, TILL_PLACES]]) : new Map();
   }
 
   private async post(s: Slot, key: number, baseFee: bigint, fillerOnly: boolean): Promise<void> {
     const queue = fillerOnly ? [] : this.store.queued().map((x) => ({ entry: x.entry, source: x.source }));
-    const { payload, placed } = assemble(queue, this.sharesFor(s), this.rnd, this.cfg.spareToSellers ?? true);
+    const { payload, placed } = assemble(queue, this.sharesFor(s), this.rnd, this.cfg.spareToTills ?? true);
     const nonce = this.nonces[key]!;
     const tx = await this.chain.signPost(key, nonce, payload, this.fees(baseFee));
     const root = toHex(chunkAddress(payload)) as Hex;

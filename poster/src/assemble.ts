@@ -1,7 +1,7 @@
 // Builds one batch from the queue. Posting practice (spec §9), not a reader rule: offset 0 is the stamp place
-// (filler until stamps exist, never a ticket); at most OPEN_PLACES entries from the open endpoint; each seller first
+// (filler until stamps exist, never a ticket); at most OPEN_PLACES entries from the open endpoint; each till first
 // its share (the shares together at most TILL_PLACES, so every share holds whatever the others send), then, by
-// default, the places still free to the sellers' entries still waiting ("tills use any free place"); the entries go
+// default, the places still free to the tills' entries still waiting ("tills use any free place"); the entries go
 // to places 1-24 at random; every other place is filler (160 uniform random bytes).
 
 import { randomBytes } from "node:crypto";
@@ -12,18 +12,18 @@ export const TICKET_PLACES = BATCH_ENTRIES - 1; // 24
 export const OPEN_PLACES = 6;
 if (TICKET_PLACES - OPEN_PLACES !== TILL_PLACES) throw new Error("the till places are the ticket places less the open ones");
 
-/** "open" (a holder, through the open endpoint) or the seller that signed it in: its address, lowercase. */
+/** "open" (a holder, through the open endpoint) or the till that signed it in: its address, lowercase. */
 export type Source = "open" | `0x${string}`;
 
-/** Places of one batch each seller may fill; a seller not in it gets none. */
+/** Places of one batch each till may fill; a till not in it gets none. */
 export type Shares = ReadonlyMap<string, number>;
 
 /** Refuses shares that are not whole numbers or add up to more than TILL_PLACES. */
 export function checkShares(shares: Shares): void {
   let sum = 0;
-  for (const [seller, n] of shares) {
-    if (!/^0x[0-9a-f]{40}$/.test(seller)) throw new Error(`seller ${seller}: a lowercase address`);
-    if (!Number.isInteger(n) || n < 0) throw new Error(`seller ${seller}: a share is a whole number of places`);
+  for (const [till, n] of shares) {
+    if (!/^0x[0-9a-f]{40}$/.test(till)) throw new Error(`till ${till}: a lowercase address`);
+    if (!Number.isInteger(n) || n < 0) throw new Error(`till ${till}: a share is a whole number of places`);
     sum += n;
   }
   if (sum > TILL_PLACES) throw new Error(`the shares add up to ${sum} places; at most ${TILL_PLACES}`);
@@ -55,15 +55,15 @@ function below(n: number, rnd: Random): number {
 }
 
 /**
- * Takes entries in queue order (oldest first): open ones only while fewer than OPEN_PLACES are taken, each seller's
+ * Takes entries in queue order (oldest first): open ones only while fewer than OPEN_PLACES are taken, each till's
  * only while it has filled fewer places than its share. The queue order is the caller's; nothing here looks at an
  * entry's bytes.
  */
-export function assemble(queue: readonly Waiting[], shares: Shares, rnd: Random = systemRandom, spareToSellers = true): Assembled {
+export function assemble(queue: readonly Waiting[], shares: Shares, rnd: Random = systemRandom, spareToTills = true): Assembled {
   checkShares(shares);
   const placed: Bytes[] = [];
   const taken = new Map<string, number>();
-  /** Entries of sellers with a share in this batch, past that share: candidates for the places left free. */
+  /** Entries of tills with a share in this batch, past that share: candidates for the places left free. */
   const over: Bytes[] = [];
   let open = 0;
   for (const w of queue) {
@@ -84,8 +84,8 @@ export function assemble(queue: readonly Waiting[], shares: Shares, rnd: Random 
     }
     placed.push(w.entry);
   }
-  // Off: a free place stays filler, so what a batch carries from one seller never depends on another's backlog.
-  if (spareToSellers) for (const e of over) if (placed.length < TICKET_PLACES) placed.push(e);
+  // Off: a free place stays filler, so what a batch carries from one till never depends on another's backlog.
+  if (spareToTills) for (const e of over) if (placed.length < TICKET_PLACES) placed.push(e);
   // Places 1..24 in a uniformly random order (Fisher-Yates); the first placed.length of them get the entries.
   const places = Array.from({ length: TICKET_PLACES }, (_, k) => k + 1);
   for (let k = places.length - 1; k > 0; k--) {
