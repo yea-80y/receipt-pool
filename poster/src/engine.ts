@@ -1,14 +1,14 @@
-// The poster's loop, one tick at a time. Each tick: take in newly final batches (their tags, our batches settled,
-// held entries resolved); look at the latest stream (our batches landed or not, entries whose tag another batch
+// The poster's loop, one tick at a time. Each tick: take in newly final batches (the entries in them, our batches
+// settled, held entries resolved); look at the latest stream (our batches landed or not, entries another batch
 // carries held back); then post what the timetable says is due. When a batch goes out, from which key and at what
 // fee depends only on the clock, the chain and the timetable: never on the queue.
 
-import { chunkAddress, toHex, type Bytes } from "../../src/index.ts";
+import { BATCH_ENTRIES, chunkAddress, entryAt, toHex, type Bytes } from "../../src/index.ts";
 import { accNext } from "../../src/stream.ts";
 import type { StreamPoint, StreamSync } from "../../src/chain/index.ts";
 import { assemble, checkShares, systemRandom, type Random, type Shares } from "./assemble.ts";
 import { due, slotId, TILL_PLACES, type ScheduleConfig, type Slot } from "./schedule.ts";
-import { tagOf, type LastBatch, type OurBatch, type SignedTx, type Store } from "./store.ts";
+import { entryId, type LastBatch, type OurBatch, type SignedTx, type Store } from "./store.ts";
 
 type Hex = `0x${string}`;
 
@@ -84,11 +84,9 @@ export interface TickReport {
   standby: "idle" | "active" | null;
 }
 
-export const BATCH_TAGS = 25;
-
-/** The 25 tags of a payload: the first 32 bytes of each place. */
-export function payloadTags(payload: Bytes): Hex[] {
-  return Array.from({ length: BATCH_TAGS }, (_, k) => tagOf(payload.slice(k * 160, k * 160 + 160)));
+/** The ids of a payload's 25 places, read through the library so the batch layout lives in one place. */
+export function payloadIds(payload: Bytes): Hex[] {
+  return Array.from({ length: BATCH_ENTRIES }, (_, k) => entryId(entryAt(payload, k)));
 }
 
 export class Engine {
@@ -133,7 +131,7 @@ export class Engine {
       this.store.final({
         index: b.index,
         root: toHex(b.root) as Hex,
-        tags: payloadTags(b.payload),
+        ids: payloadIds(b.payload),
         acc: toHex(acc) as Hex,
         poster: lower(toHex(b.poster)),
         block: b.blockNumber,
@@ -156,11 +154,11 @@ export class Engine {
     }
     const lat = await this.chain.stream("latest", { count: this.store.point.count, acc: hexBytes(this.store.point.acc) });
     const latestRoots = new Map<Hex, number>();
-    const latestTags = new Map<Hex, { index: number; root: Hex }>();
+    const latestIds = new Map<Hex, { index: number; root: Hex }>();
     for (const b of lat.batches) {
       const root = toHex(b.root) as Hex;
       latestRoots.set(root, b.index);
-      if (b.payload) for (const t of payloadTags(b.payload)) if (!latestTags.has(t)) latestTags.set(t, { index: b.index, root });
+      if (b.payload) for (const id of payloadIds(b.payload)) if (!latestIds.has(id)) latestIds.set(id, { index: b.index, root });
     }
     const baseFee = await this.chain.baseFee();
     for (const b of this.store.openBatches()) {
@@ -177,10 +175,11 @@ export class Engine {
       }
     }
 
-    // (3) Entries whose tag another batch carries wait for it to be final; back in the queue if that batch is gone.
+    // (3) Entries another batch carries (the same bytes: a tag under other bytes may be junk) wait for it to be final;
+    // back in the queue if that batch is gone.
     for (const x of [...this.store.entries.values()]) {
       if (x.state === "queued") {
-        const seen = latestTags.get(x.tag);
+        const seen = latestIds.get(x.id);
         if (seen) {
           this.store.shadow(x.hex, seen.index, seen.root);
           report.shadowed++;

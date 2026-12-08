@@ -97,6 +97,10 @@ test("till: signed by a listed seller over this path and these bytes, exactly 16
   assert.equal(kept?.source, ME, "kept under the seller that signed it, read back from the journal");
   reopened.close();
   assert.equal((await post("/v1/till", e)).status, 204, "a repeat (a replay too) gets the same answer and changes nothing");
+  const sameTag = Buffer.from(e);
+  sameTag[100] = sameTag[100]! ^ 1;
+  assert.equal((await post("/v1/till", sameTag)).status, 409, "another entry of this seller's is waiting at the tag");
+  assert.equal(store.entries.has(`0x${sameTag.toString("hex")}`), false);
 });
 
 test("booking: signed by a seller, an hour ahead, kept once, for that seller", async () => {

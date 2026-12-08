@@ -306,22 +306,74 @@ test("a held entry: a shorter stream keeps it held; another batch at its index, 
   assert.equal(store.entries.size, 0);
 });
 
-test("the store: one entry per tag, exact repeats dropped, the 160-byte rule", () => {
+test("the store: matched by bytes; a seller one entry a tag, open entries two a tag; the 160-byte rule", () => {
   const d = mkdtempSync(join(tmpdir(), "rp-store-"));
   dirs.push(d);
   const s = Store.open(d);
   const e = entry();
-  const sameTag = new Uint8Array(e);
-  sameTag[100] = sameTag[100]! ^ 1;
+  const sameTag = (k: number) => {
+    const x = new Uint8Array(e);
+    x[100 + k] = x[100 + k]! ^ 1;
+    return x;
+  };
+  const OTHER = "0x00000000000000000000000000000000000000bb" as const;
   assert.equal(s.add(e, SELLER, 0), "stored");
   assert.equal(s.add(e, "open", 0), "duplicate");
-  assert.equal(s.add(sameTag, SELLER, 0), "tag-waiting");
+  assert.equal(s.add(sameTag(1), SELLER, 0), "tag-waiting", "the same seller, other bytes, one tag");
+  assert.equal(s.add(sameTag(2), OTHER, 0), "stored", "another seller is not held to the first one's entry");
+  const fresh = entry();
+  const freshTwin = new Uint8Array(fresh);
+  freshTwin[159] = freshTwin[159]! ^ 1;
+  const freshThird = new Uint8Array(fresh);
+  freshThird[158] = freshThird[158]! ^ 1;
+  assert.equal(s.add(fresh, "open", 0), "stored");
+  assert.equal(s.add(freshTwin, "open", 0), "stored", "a second, different open entry at a waiting tag is kept");
+  assert.equal(s.add(freshThird, "open", 0), "tag-full", "a third is not");
+  assert.equal(s.add(sameTag(3), "open", 0), "tag-full", "two waiting from sellers fill the tag for open entries too");
   assert.throws(() => s.add(new Uint8Array(161), SELLER, 0));
-  assert.throws(() => s.final({ index: 1, root: "0x00", tags: [], acc: "0x00", poster: "0x00", block: 0n, time: 0n }), /out of order/);
+  assert.throws(() => s.final({ index: 1, root: "0x00", ids: [], acc: "0x00", poster: "0x00", block: 0n, time: 0n }), /out of order/);
   s.close();
   const again = Store.open(d);
-  assert.equal(again.add(sameTag, SELLER, 0), "tag-waiting", "after a restart too");
+  assert.equal(again.add(sameTag(1), SELLER, 0), "tag-waiting", "after a restart too");
+  assert.equal(again.add(freshThird, "open", 0), "tag-full", "after a restart too");
   again.close();
+});
+
+test("junk at a ticket's tag, final in another poster's batch, neither stands in for the real entry nor keeps it out", async () => {
+  const { chain, store, engine, advance } = await setup();
+  const real = entry();
+  const junk = new Uint8Array(real);
+  for (let k = 32; k < 160; k++) junk[k] = junk[k]! ^ 0x5a; // same tag, other body
+  const other = (x: Bytes) => buildBatch(Array.from({ length: 25 }, (_, k) => (k === 3 ? x : new Uint8Array(randomBytes(160)))));
+  // The junk lands first, in someone else's batch, and goes final.
+  chain.external(other(junk));
+  chain.finalise();
+  await engine.tick();
+  assert.equal(store.add(real, SELLER, T0), "stored", "a tag final under other bytes refuses nothing");
+  assert.equal(store.add(junk, "open", T0), "in-stream", "the junk's own bytes are final: never posted again");
+  advance(W);
+  await engine.tick();
+  chain.mine();
+  chain.finalise();
+  await engine.tick();
+  assert.equal(occurrences(chain, real), 1, "the real entry went out once");
+  assert.equal(store.entries.size, 0);
+  // And the other order: the real entry waits while junk at its tag goes final elsewhere; the real one is kept.
+  const real2 = entry();
+  const junk2 = new Uint8Array(real2);
+  junk2[50] = junk2[50]! ^ 1;
+  assert.equal(store.add(real2, SELLER, T0), "stored");
+  chain.external(other(junk2));
+  chain.finalise();
+  advance(1);
+  await engine.tick();
+  assert.equal(store.entries.has(`0x${Buffer.from(real2).toString("hex")}`), true, "not forgotten for another entry's bytes");
+  advance(W);
+  await engine.tick();
+  chain.mine();
+  chain.finalise();
+  await engine.tick();
+  assert.equal(occurrences(chain, real2), 1);
 });
 
 test("a key with a post in flight is passed over; with every key busy the slot waits", async () => {
@@ -367,11 +419,11 @@ test("an entry another batch carries waits for it: gone when that batch is final
   await engine.tick();
   assert.equal(occurrences(chain, f), 1, "f went out once, after its other batch was gone");
   assert.equal(store.entries.size, 0);
-  // An entry whose tag is final in the stream is refused at the door.
+  // An entry whose bytes are final in the stream is refused at the door.
   chain.external(other(g));
   chain.finalise();
   await engine.tick();
-  assert.equal(store.add(g, SELLER, T0), "tag-in-stream");
+  assert.equal(store.add(g, SELLER, T0), "in-stream");
 });
 
 test("a crash after signing: the journal holds the transaction, and a restart sends it", async () => {

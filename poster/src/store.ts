@@ -4,7 +4,7 @@
 
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { fromHex, toHex, type Bytes } from "../../src/index.ts";
+import { fromHex, keccak256, toHex, type Bytes } from "../../src/index.ts";
 import type { Source } from "./assemble.ts";
 import type { Booking } from "./schedule.ts";
 
@@ -15,6 +15,8 @@ export type EntryState = "queued" | "placed" | "shadowed";
 export interface LiveEntry {
   hex: Hex;
   entry: Bytes;
+  /** keccak256 of the 160 bytes: what "this entry is in the stream" is decided by. */
+  id: Hex;
   tag: Hex;
   source: Source;
   at: number;
@@ -51,10 +53,21 @@ type Rec =
   | { t: "requeue"; root: Hex }
   | { t: "shadow"; e: Hex; index: number; root: Hex }
   | { t: "unshadow"; e: Hex }
-  | { t: "fin"; index: number; root: Hex; tags: Hex[]; acc: Hex; poster: Hex; block: string; time: string }
+  | { t: "fin"; index: number; root: Hex; ids: Hex[]; acc: Hex; poster: Hex; block: string; time: string }
   | { t: "booking"; id: string; start: number; count: number; seller: Hex; at: number };
 
-export type AddResult = "stored" | "duplicate" | "tag-waiting" | "tag-in-stream";
+/**
+ * duplicate: these bytes are waiting. in-stream: these bytes are final in the stream. tag-waiting: this seller has
+ * another entry waiting at this tag. tag-full: an open entry at a tag MAX_OPEN_PER_TAG entries are waiting at.
+ */
+export type AddResult = "stored" | "duplicate" | "in-stream" | "tag-waiting" | "tag-full";
+
+/**
+ * A tag can be waiting under other bytes than the real entry's: anyone who knows the slot secret can send junk at it
+ * through the open endpoint. So a second, different open entry at a waiting tag is kept, and a third is not: two
+ * entries at one tag tell a watcher that place is real, and the only party who can cause that already knows the ticket.
+ */
+export const MAX_OPEN_PER_TAG = 2;
 
 /** Where a poster's last final batch sits. */
 export interface LastBatch {
@@ -67,7 +80,8 @@ export interface LastBatch {
 export interface FinalBatch {
   index: number;
   root: Hex;
-  tags: Hex[];
+  /** The ids (entryId) of its 25 places. */
+  ids: Hex[];
   acc: Hex;
   poster: Hex;
   block: bigint;
@@ -75,13 +89,19 @@ export interface FinalBatch {
 }
 
 const tagOf = (e: Bytes): Hex => toHex(e.slice(0, 32)) as Hex;
+const entryId = (e: Bytes): Hex => toHex(keccak256(e)) as Hex;
 
 export class Store {
   /** Live entries in arrival order (a requeued entry keeps its place). */
   readonly entries = new Map<Hex, LiveEntry>();
-  private readonly byTag = new Map<Hex, Hex>();
-  /** Tags of every final batch: an entry whose tag is here never goes out. */
-  readonly finalTags = new Set<Hex>();
+  /** Tag -> the live entries at it (a few at most). */
+  private readonly byTag = new Map<Hex, Set<Hex>>();
+  private readonly byId = new Map<Hex, Hex>();
+  /**
+   * Ids of every place of every final batch: those exact bytes never go out again. A tag final under other bytes
+   * blocks nothing: the reader keeps a tag awaited past an entry that fails, so the real one still counts.
+   */
+  readonly finalIds = new Set<Hex>();
   readonly batches = new Map<Hex, OurBatch>();
   readonly placedSlots = new Set<string>();
   /** Per booking id, how many of its items are placed (a requeue gives one back). */
@@ -134,8 +154,12 @@ export class Store {
       case "add": {
         const entry = fromHex(r.e);
         const tag = tagOf(entry);
-        this.entries.set(r.e, { hex: r.e, entry, tag, source: r.src, at: r.at, state: "queued" });
-        this.byTag.set(tag, r.e);
+        const id = entryId(entry);
+        this.entries.set(r.e, { hex: r.e, entry, id, tag, source: r.src, at: r.at, state: "queued" });
+        const at = this.byTag.get(tag);
+        if (at) at.add(r.e);
+        else this.byTag.set(tag, new Set([r.e]));
+        this.byId.set(id, r.e);
         return;
       }
       case "place": {
@@ -199,11 +223,11 @@ export class Store {
         return;
       }
       case "fin": {
-        for (const t of r.tags) this.finalTags.add(t);
+        for (const id of r.ids) this.finalIds.add(id);
         const ours = this.batches.get(r.root);
         if (ours) ours.outcome = "final";
-        for (const t of r.tags) {
-          const e = this.byTag.get(t);
+        for (const id of r.ids) {
+          const e = this.byId.get(id);
           if (e) this.forget(e);
         }
         // An entry held back for a batch at this index that turned out to be another: it goes back.
@@ -228,17 +252,32 @@ export class Store {
     const x = this.entries.get(e);
     if (!x) return;
     this.entries.delete(e);
-    if (this.byTag.get(x.tag) === e) this.byTag.delete(x.tag);
+    this.byId.delete(x.id);
+    const at = this.byTag.get(x.tag);
+    if (at) {
+      at.delete(e);
+      if (at.size === 0) this.byTag.delete(x.tag);
+    }
   }
 
-  /** Stores an entry (fsynced) unless it is a duplicate or its tag is taken; the caller answers only after this. */
+  /**
+   * Stores an entry (fsynced) unless these bytes are waiting or final, the seller already has another entry waiting
+   * at its tag, or it is an open entry at a full tag. Matching is by bytes, never by tag alone, so junk at a tag can
+   * neither stand in for the real entry nor keep it out. The caller answers only after this.
+   */
   add(entry: Bytes, source: Source, at: number): AddResult {
     if (entry.length !== 160) throw new Error("an entry is 160 bytes");
     const hex = toHex(entry) as Hex;
-    const tag = tagOf(entry);
     if (this.entries.has(hex)) return "duplicate";
-    if (this.finalTags.has(tag)) return "tag-in-stream";
-    if (this.byTag.has(tag)) return "tag-waiting";
+    if (this.finalIds.has(entryId(entry))) return "in-stream";
+    const waiting = this.byTag.get(tagOf(entry));
+    if (waiting) {
+      if (source === "open") {
+        if (waiting.size >= MAX_OPEN_PER_TAG) return "tag-full";
+      } else if ([...waiting].some((h) => this.entries.get(h)?.source === source)) {
+        return "tag-waiting";
+      }
+    }
     this.write({ t: "add", e: hex, src: source, at });
     return "stored";
   }
@@ -281,7 +320,7 @@ export class Store {
 
   final(f: FinalBatch): void {
     if (f.index !== this.point.count) throw new Error(`final batch ${f.index} out of order (at ${this.point.count})`);
-    this.write({ t: "fin", index: f.index, root: f.root, tags: f.tags, acc: f.acc, poster: f.poster, block: f.block.toString(), time: f.time.toString() });
+    this.write({ t: "fin", index: f.index, root: f.root, ids: f.ids, acc: f.acc, poster: f.poster, block: f.block.toString(), time: f.time.toString() });
   }
 
   addBooking(b: Booking, at: number): void {
@@ -304,4 +343,4 @@ function bookingOf(slot: string): string | null {
   return slot.slice(2, slot.lastIndexOf(":"));
 }
 
-export { tagOf };
+export { entryId, tagOf };

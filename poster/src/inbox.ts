@@ -94,11 +94,15 @@ export function inbox(store: Store, cfg: InboxConfig, clock: () => number = () =
       if (!body || body.length !== ENTRY) return end(400, JSON.stringify({ error: "an entry is exactly 160 bytes" }));
       const from = seller(req, "/v1/till", body);
       if (!from) return end(401);
+      let got;
       try {
-        store.add(new Uint8Array(body), from, clock());
+        got = store.add(new Uint8Array(body), from, clock());
       } catch {
         return end(500, JSON.stringify({ error: "not stored: send it again" }));
       }
+      // Seen again, waiting or final, is success: requests are idempotent. Only a second, different entry at a tag
+      // this seller already has one waiting at is refused (spec: a seller never has two entries for one tag waiting).
+      if (got === "tag-waiting") return end(409, JSON.stringify({ error: "you have another entry waiting at this tag" }));
       return end(204);
     }
     if (req.url === "/v1/booking") {
