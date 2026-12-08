@@ -440,8 +440,10 @@ and works offline.
 - **Places in a batch:** offset 0 is the stamp place (a stamp list or filler, never a ticket); at most 6 places for
   open submissions; tills use any free place; places 1-24 shuffled. This is posting practice, not a reader rule: a
   reader evaluates offset 0 like any other place.
-- **Never** two entries with the same tag in the stream; exact duplicates dropped; queue length and landing position
-  never reported. A sender never has two entries for one slot waiting.
+- **Never** the same bytes twice in the stream: exact duplicates dropped, and an entry is settled only when its own
+  bytes are final. A tag final under other bytes settles nothing (the reader keeps it awaited past an entry that
+  fails), so a poster still posts the entry once. A till never has two entries for one tag waiting; the open
+  endpoint keeps at most two different entries a tag. Queue length and landing position never reported.
 - **Booking.** An announced on-sale books ceil(S / 18) extra batches (S = the supply announced for it, N if none),
   posted evenly through its first hour. Booked at least an hour ahead; never extended, cut or reshaped once the
   on-sale has started; never by the count left. Posted from several published poster keys, so one stuck transaction
