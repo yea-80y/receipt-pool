@@ -563,8 +563,10 @@ function seated(over: Partial<TermsV2> = {}): TermsV2 {
 }
 const SEATED = () => eventOf([{ terms: seated(), fromBatch: 0 }]);
 
+/** A sale before the book has numbered it: `sold` gives each its place in the list unless the test names one. */
+type Sale = Omit<SeatSale, "index"> & { index?: number };
 interface Bought {
-  sale: SeatSale;
+  sale: Sale;
   /** The ticket's secret as the buyer's device derives it: from its own one-time secret and the event's claim key. */
   secret: Bytes;
 }
@@ -576,8 +578,14 @@ function buy(block: bigint, slots: number[], owner: Bytes, over: Partial<SeatSal
     secret: seatSecret(ctx, EK, BOOK, slot, oneTime.public, oneTime.secret, CLAIM.public)!,
   }));
 }
-const sold = (sales: SeatSale[], over: Partial<SeatSalesInput> = {}): SeatSalesInput => ({ book: BOOK, atBlock: 10_000n, versionBlocks: [null], sales, ...over });
-const readSeats = (batches: PosterBatch[], sales: SeatSale[], over: Partial<ReadInputV2> = {}) => read(batches, { event: SEATED(), seats: sold(sales), ...over });
+const sold = (sales: Sale[], over: Partial<SeatSalesInput> = {}): SeatSalesInput => ({
+  book: BOOK,
+  atBlock: 10_000n,
+  versionBlocks: [null],
+  sales: sales.map((s, k) => ({ index: k, ...s })),
+  ...over,
+});
+const readSeats = (batches: PosterBatch[], sales: Sale[], over: Partial<ReadInputV2> = {}) => read(batches, { event: SEATED(), seats: sold(sales), ...over });
 const verdicts = (r: ReturnType<typeof read>) => r.sales.map((s) => s.verdict);
 const moveSeat = (b: Bought, at: { n: number; v: number }, to: Bytes, by: Bytes) => buildMove(ctx, EK, b.secret, at, { newOwner: to, ref: REF }, by);
 
@@ -663,7 +671,7 @@ test("sales that are no claim: each reason alone, and the earlier reason when tw
   const orderFour = new Uint8Array(32);
   orderFour[0] = 1;
   const one = (slot: number, over: Partial<SeatSale> = {}) => buy(105n, [slot], A.a, over)[0]!.sale;
-  const cases: [string, SeatSale, string][] = [
+  const cases: [string, Sale, string][] = [
     ["a slot in no class", one(80), "no-class"],
     ["a slot at N", one(N), "no-class"],
     ["a slot of a class sold by hidden claims", one(55), "not-seated"],
@@ -864,12 +872,18 @@ test("seat sales that are not what a seat book gives are refused", () => {
   const [s] = buy(105n, [7], A.a);
   const [t] = buy(105n, [8], A.a);
   const [u] = buy(106n, [3], A.a);
-  const ok = (sales: SeatSale[], over: Partial<SeatSalesInput> = {}, batches: PosterBatch[] = [b0, b1]) => readSeats(batches, sales, { seats: sold(sales, over) });
+  const ok = (sales: Sale[], over: Partial<SeatSalesInput> = {}, batches: PosterBatch[] = [b0, b1]) => readSeats(batches, sales, { seats: sold(sales, over) });
   assert.deepEqual(verdicts(ok([s!.sale, t!.sale, u!.sale])), ["ticket", "ticket", "ticket"]);
-  // Order: by block, then by slot; a seat is sold once.
-  assert.throws(() => ok([u!.sale, s!.sale]), /order/);
-  assert.throws(() => ok([t!.sale, s!.sale]), /order/);
-  assert.throws(() => ok([s!.sale, s!.sale]), /order/);
+  // The book's order: every sale from index 0, none left out or repeated; blocks never go back; a seat is sold once.
+  assert.throws(() => ok([{ ...s!.sale, index: 1 }]), /from index 0/);
+  assert.throws(() => ok([s!.sale, { ...t!.sale, index: 2 }]), /from index 0/);
+  assert.throws(() => ok([s!.sale, { ...t!.sale, index: 0 }]), /from index 0/);
+  assert.throws(() => ok([{ ...s!.sale, index: 1 }, { ...t!.sale, index: 0 }]), /from index 0/);
+  assert.throws(() => ok([{ ...s!.sale, index: 0.5 }]), /from index 0/);
+  assert.throws(() => ok([u!.sale, s!.sale]), /earlier block/);
+  // Within a block the book's order need not be the seats' order: two purchases landed in it.
+  assert.deepEqual(verdicts(ok([t!.sale, s!.sale])), ["ticket", "ticket"]);
+  assert.throws(() => ok([s!.sale, s!.sale]), /sold twice/);
   assert.throws(() => ok([s!.sale, { ...u!.sale, slot: 7 }]), /sold twice/);
   // Nothing after the block the sales were read at.
   assert.throws(() => ok([s!.sale], { atBlock: 104n }, [b0]), /after atBlock/);

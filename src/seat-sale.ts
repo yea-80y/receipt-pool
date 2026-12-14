@@ -13,17 +13,7 @@ import { DOM } from "./domains.ts";
 import { sharedSecret } from "./elligator.ts";
 import type { StreamContext } from "./tags.ts";
 
-/** One sold seat, as the seat book recorded it. */
-export interface SeatSale {
-  /** The seat number, which is the slot number. */
-  slot: number;
-  /** The block the book recorded the sale in. */
-  block: bigint;
-  owner: Bytes;
-  ref: Bytes;
-  /** The buyer's one-time X25519 public key. One purchase of several seats carries one key part. */
-  keyPart: Bytes;
-}
+// The sale record itself (SeatSale) is the seat book's: src/seatbook.ts.
 
 /**
  * The ticket's secret for a sold seat, for whoever holds one half: the buyer (its one-time secret and the event's

@@ -2,6 +2,8 @@ node_modules
 dist/
 contracts/out/
 contracts/cache/
+contracts/out-osaka/
+contracts/cache-osaka/
 contracts/broadcast/
 *.log
 .env

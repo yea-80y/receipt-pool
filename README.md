@@ -37,7 +37,9 @@ root and evaluates the batches it is given: which of them are final is the calle
 - `contracts/` - the stream, the registry and the key store (Solidity, Foundry; immutable, no admin). Terms and
   notes are kept as contract code. A pinned build (`foundry.toml`, no metadata hash) and a CREATE2 deploy script,
   so the addresses follow from the build alone; `test/Build.t.sol` fails if the bytecode moves. The tests read
-  `vectors/` and a fixture made by this library (`scripts/gen-contract-fixtures.ts`).
+  `vectors/` and a fixture made by this library (`scripts/gen-contract-fixtures.ts`). Also the seat book
+  (`SeatBook.sol`, DRAFT: not in the deploy script yet; `src/seatbook.ts` is its mirror), whose tests need the
+  P-256 check at 0x100 and run under the `osaka` profile; `test/SeatBookBuild.t.sol` pins its build under both.
 - `vectors/` - frozen test vectors (JSON). Every key in them is a TEST key derived from a public label.
 - `scripts/gen-vectors.ts` - regenerates the vectors; refuses to write a reader or door case whose
   result differs from its hand-written expectation (`scripts/lib/*-cases.ts`).
@@ -57,7 +59,8 @@ npm run vectors:check      # the vector files match the generator
 npm run test:python        # the Python reader against the vectors
 npm run differential -- --streams 300 --seed 1
 npm run bee-check -- --bee http://127.0.0.1:11633 --batch <batch id>   # local test cluster only
-npm run contracts:test     # the contracts (Foundry)
+npm run contracts:test     # the contracts (Foundry); the seat book's tests are skipped here, and say so
+npm run contracts:test:osaka  # the same under the osaka EVM, which has the P-256 check: includes the seat book
 npm run test:chain         # the chain reader against local anvil chains (needs anvil and forge)
 cd poster && npm install && npm test && npm run test:chain   # the poster, alone and against anvil
 ```

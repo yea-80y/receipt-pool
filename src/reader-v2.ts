@@ -23,7 +23,8 @@ import { holderTag, orgTag, type StreamContext } from "./tags.ts";
 import { MOVE_MODE, SCOPE, delegateLimit } from "./terms.ts";
 import { CLAIM_KEY_X25519, PAY_MODE, checkTermsV2, type TermsV2, type TermsV2Class, type TermsV2Verdict } from "./terms-v2.ts";
 import type { AccountKey, EventSnapshot, RegistryVersion, RuleName, SlotState } from "./reader.ts";
-import { seatSecret, type SeatSale } from "./seat-sale.ts";
+import { seatSecret } from "./seat-sale.ts";
+import type { SeatSale } from "./seatbook.ts";
 
 /**
  * How many batches of a ticket's owner are read for one state of that ticket without finding an entry that applies
@@ -56,7 +57,10 @@ export interface SeatSalesInput {
    * in the sale's block or an earlier one.
    */
   versionBlocks: (bigint | null)[];
-  /** In (block, slot) order, at most one a slot: a book sells a seat once. */
+  /**
+   * Every sale of the event in this book up to `atBlock`, in the book's own order: indexes 0, 1, 2... with none left
+   * out. At most one a slot: a book sells a seat once. Whoever fetched them checks their fold against the book's head.
+   */
   sales: SeatSale[];
 }
 
@@ -364,18 +368,18 @@ function validateInput(input: ReadInputV2): void {
         }
       }
     }
+    // The book's own order: every sale from the first, none left out. Its blocks then never go back.
     let prev: SeatSale | null = null;
     const sold = new Set<number>();
-    for (const s of seats.sales) {
+    for (const [k, s] of seats.sales.entries()) {
+      if (s.index !== k) throw new Error(`sale ${k} of the list has index ${s.index}: sales are every sale from index 0, in order`);
       if (!Number.isInteger(s.slot) || s.slot < 0 || s.slot > UINT32_MAX) throw new Error("a sale's slot is not a uint32");
       blockNumber(s.block, `the block of the sale of seat ${s.slot}`);
       if (s.block > seats.atBlock) throw new Error(`the sale of seat ${s.slot} is after atBlock`);
       assertLength(s.owner, 20, "sale owner");
       assertLength(s.ref, 32, "sale ref");
       assertLength(s.keyPart, 32, "sale key part");
-      if (prev !== null && (s.block < prev.block || (s.block === prev.block && s.slot <= prev.slot))) {
-        throw new Error("sales are not in (block, slot) order");
-      }
+      if (prev !== null && s.block < prev.block) throw new Error(`sale ${k} is in an earlier block than the sale before it`);
       if (sold.has(s.slot)) throw new Error(`seat ${s.slot} is sold twice`);
       sold.add(s.slot);
       prev = s;
