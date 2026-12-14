@@ -3,19 +3,39 @@ pragma solidity 0.8.33;
 
 /// @title Receipt Pool stream
 /// @notice An append-only list of 4,000-byte batches. No admin, no fee, no cap, no branching on content: the
-/// payload stays in the posting transaction's input, and the stream keeps each batch's record and a running
-/// fingerprint `acc` over every record in order.
+/// payload stays in the posting transaction's input, and the stream keeps each batch's record, a running
+/// fingerprint `acc` over every record in order, and for each poster the list of its own batches with a running
+/// fingerprint of its own, so a reader can ask for the batches of the posters it reads and nothing else.
+///
+/// A batch names the last second it may land (`deadline`). Its poster is the key that sent it (`post`) or the key
+/// that signed it (`postFor`, sent and paid for by anyone); a signed batch lands once, in the order its poster
+/// signed, because it names the number of batches that poster has so far.
 contract Stream {
-    /// @dev 4 (selector) + 32 (offset) + 32 (length) + 4,000 (payload).
-    uint256 private constant CALLDATA_SIZE = 4068;
     uint256 private constant PAYLOAD_SIZE = 4000;
+    /// @dev post: 4 (selector) + 32 (offset) + 32 (deadline) + 32 (length) + 4,000 (payload).
+    uint256 private constant POST_HEAD_WORDS = 2;
+    /// @dev postFor: 4 (selector) + 32 (offset) + 32 (deadline) + 32 (seq) + 32 (r) + 32 (vs) + 32 (length) + 4,000.
+    uint256 private constant POST_FOR_HEAD_WORDS = 5;
     /// @dev The Swarm span of a 4,000-byte chunk: uint64 4,000, little-endian, in the top 8 bytes of a word.
     uint256 private constant SPAN_WORD = 0xa00f000000000000 << 192;
 
-    event Posted(uint256 indexed index, bytes32 root, bytes32 acc);
+    /// @dev The entries' EIP-712 domain: {name "Receipt Pool", version "1", chainId, verifyingContract = this stream}.
+    bytes32 private constant DOMAIN_TYPEHASH = keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    bytes32 private constant NAME_HASH = keccak256("Receipt Pool");
+    bytes32 private constant VERSION_HASH = keccak256("1");
+    bytes32 private constant POST_TYPEHASH = keccak256("Post(bytes32 root,uint48 deadline,uint48 seq)");
+    /// @dev Half the secp256k1 group order: a signature's s must not be above it.
+    uint256 private constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+    /// @dev The low 48 bits of a poster's word are its count; the high 208 bits its fingerprint.
+    uint256 private constant COUNT_MASK = (1 << 48) - 1;
+
+    event Posted(uint256 indexed index, address indexed poster, bytes32 root, bytes32 acc);
 
     error NotPlainKey();
     error BadPayload();
+    error Expired();
+    error BadSignature();
+    error BadSeq();
     error OutOfRange();
 
     uint256 private _count;
@@ -23,20 +43,63 @@ contract Stream {
     /// @dev Batch k: _records[2k] = root, _records[2k + 1] = poster (20) || time (uint48) || blockNumber (uint48),
     /// so the two words are the batch's 64-byte record as they stand.
     mapping(uint256 => bytes32) private _records;
+    /// @dev A poster's word: its fingerprint (26 bytes) || the number of its batches (uint48).
+    mapping(address => uint256) private _posters;
+    /// @dev _own[poster][k] = the stream index of that poster's k-th batch.
+    mapping(address => mapping(uint256 => uint256)) private _own;
 
-    /// @notice Posts one batch. Only a top-level call by a plain key: not a contract, not a delegated key.
-    function post(bytes calldata) external {
+    /// @notice Posts one batch as the sender. Only a top-level call by a plain key: not a contract, not a delegated
+    /// key. Refused after `deadline` (a block timestamp).
+    function post(bytes calldata, uint48 deadline) external {
+        _plainKeyOnly();
+        _shaped(POST_HEAD_WORDS);
+        if (block.timestamp > deadline) revert Expired();
+        _append(msg.sender, _posters[msg.sender], _root(POST_HEAD_WORDS));
+    }
+
+    /// @notice Posts one batch for the key that signed `Post(root, deadline, seq)`: anyone sends it and pays. The
+    /// same rule for the sender as `post`. `seq` is the number of batches the signer has in the stream so far, so
+    /// the signature works once and a batch the signer posts itself in the meantime cancels it. `r`, `vs`: the
+    /// compact signature (EIP-2098), s in the lower half.
+    function postFor(bytes calldata, uint48 deadline, uint48 seq, bytes32 r, bytes32 vs) external {
+        _plainKeyOnly();
+        _shaped(POST_FOR_HEAD_WORDS);
+        if (block.timestamp > deadline) revert Expired();
+        bytes32 root = _root(POST_FOR_HEAD_WORDS);
+        bytes32 domain = keccak256(abi.encode(DOMAIN_TYPEHASH, NAME_HASH, VERSION_HASH, block.chainid, address(this)));
+        bytes32 digest = keccak256(abi.encodePacked(hex"1901", domain, keccak256(abi.encode(POST_TYPEHASH, root, deadline, seq))));
+        uint256 s = uint256(vs) & (type(uint256).max >> 1);
+        if (s > HALF_N) revert BadSignature();
+        address signer = ecrecover(digest, uint8(27 + (uint256(vs) >> 255)), r, bytes32(s));
+        if (signer == address(0)) revert BadSignature();
+        uint256 own = _posters[signer];
+        if (seq != own & COUNT_MASK) revert BadSeq();
+        _append(signer, own, root);
+    }
+
+    function _plainKeyOnly() private view {
         if (msg.sender != tx.origin || msg.sender.code.length != 0) revert NotPlainKey();
+    }
+
+    /// @dev The input is exactly the canonical encoding of a 4,000-byte payload after `headWords` head words.
+    function _shaped(uint256 headWords) private pure {
         bool shaped;
         assembly ("memory-safe") {
-            shaped := and(eq(calldatasize(), CALLDATA_SIZE), and(eq(calldataload(4), 0x20), eq(calldataload(36), PAYLOAD_SIZE)))
+            let head := shl(5, headWords)
+            shaped := and(
+                eq(calldatasize(), add(add(36, head), PAYLOAD_SIZE)),
+                and(eq(calldataload(4), head), eq(calldataload(add(4, head)), PAYLOAD_SIZE))
+            )
         }
         if (!shaped) revert BadPayload();
-        bytes32 root;
+    }
+
+    /// @dev The Swarm chunk address of the payload: keccak256(span || BMT root of the payload zero-padded to 4,096).
+    function _root(uint256 headWords) private pure returns (bytes32 root) {
         assembly ("memory-safe") {
             // The payload zero-padded to 4,096 bytes, then the binary Merkle tree over its 128 segments, in place.
             let m := mload(0x40)
-            calldatacopy(m, 68, PAYLOAD_SIZE)
+            calldatacopy(m, add(36, shl(5, headWords)), PAYLOAD_SIZE)
             mstore(add(m, 4000), 0)
             mstore(add(m, 4032), 0)
             mstore(add(m, 4064), 0)
@@ -51,16 +114,24 @@ contract Stream {
             mstore(add(m, 8), bmt)
             root := keccak256(m, 40)
         }
+    }
+
+    /// @dev `own` is `who`'s word as read by the caller. A count cannot reach 2^48 (a block holds a few thousand
+    /// batches at most), so `k + 1` never carries into the fingerprint and an index always fits a uint48.
+    function _append(address who, uint256 own, bytes32 root) private {
         uint256 index = _count;
         uint48 time = uint48(block.timestamp);
         uint48 blockNumber = uint48(block.number);
-        bytes32 meta = bytes32((uint256(uint160(msg.sender)) << 96) | (uint256(time) << 48) | uint256(blockNumber));
         _records[2 * index] = root;
-        _records[2 * index + 1] = meta;
-        bytes32 acc = keccak256(abi.encode(_acc, root, msg.sender, time, blockNumber));
+        _records[2 * index + 1] = bytes32((uint256(uint160(who)) << 96) | (uint256(time) << 48) | uint256(blockNumber));
+        bytes32 acc = keccak256(abi.encode(_acc, root, who, time, blockNumber));
         _acc = acc;
         _count = index + 1;
-        emit Posted(index, root, acc);
+        uint256 k = own & COUNT_MASK;
+        _own[who][k] = index;
+        uint256 mine = uint256(keccak256(abi.encode(own & ~COUNT_MASK, index, root, time, blockNumber)));
+        _posters[who] = (mine & ~COUNT_MASK) | (k + 1);
+        emit Posted(index, who, root, acc);
     }
 
     function count() external view returns (uint256) {
@@ -71,11 +142,11 @@ contract Stream {
         return (_count, _acc);
     }
 
-    function batch(uint256 index) external view returns (bytes32 root, address poster, uint48 time, uint48 blockNumber) {
+    function batch(uint256 index) external view returns (bytes32 root, address poster_, uint48 time, uint48 blockNumber) {
         if (index >= _count) revert OutOfRange();
         root = _records[2 * index];
         uint256 meta = uint256(_records[2 * index + 1]);
-        poster = address(uint160(meta >> 96));
+        poster_ = address(uint160(meta >> 96));
         time = uint48(meta >> 48);
         blockNumber = uint48(meta);
     }
@@ -86,13 +157,67 @@ contract Stream {
         if (from > total || n > total - from) revert OutOfRange();
         out = new bytes(64 * n);
         for (uint256 k = 0; k < n; k++) {
-            bytes32 root = _records[2 * (from + k)];
-            bytes32 meta = _records[2 * (from + k) + 1];
-            assembly ("memory-safe") {
-                let p := add(add(out, 0x20), shl(6, k))
-                mstore(p, root)
-                mstore(add(p, 32), meta)
-            }
+            _copyRecord(out, k, from + k);
+        }
+    }
+
+    /// @notice The 64-byte records of the batches at `indexes`, in the order asked.
+    function batches(uint256[] calldata indexes) external view returns (bytes memory out) {
+        uint256 total = _count;
+        out = new bytes(64 * indexes.length);
+        for (uint256 k = 0; k < indexes.length; k++) {
+            if (indexes[k] >= total) revert OutOfRange();
+            _copyRecord(out, k, indexes[k]);
+        }
+    }
+
+    /// @notice How many batches `who` has in the stream, and the fingerprint of them: zero for none, then for each
+    /// in order the first 26 bytes of keccak256(abi.encode(fingerprint, index, root, time, blockNumber)).
+    function poster(address who) external view returns (uint48 count_, bytes26 acc) {
+        uint256 own = _posters[who];
+        return (uint48(own), bytes26(bytes32(own)));
+    }
+
+    function countsOf(address[] calldata who) external view returns (uint48[] memory out) {
+        out = new uint48[](who.length);
+        for (uint256 k = 0; k < who.length; k++) {
+            out[k] = uint48(_posters[who[k]]);
+        }
+    }
+
+    /// @notice The stream indexes of `who`'s batches from .. from + n - 1, in order.
+    function indexesOf(address who, uint48 from, uint48 n) external view returns (uint48[] memory out) {
+        _inOwnRange(who, from, n);
+        out = new uint48[](n);
+        for (uint256 k = 0; k < n; k++) {
+            out[k] = uint48(_own[who][uint256(from) + k]);
+        }
+    }
+
+    /// @notice `indexesOf` and the 64-byte records of those batches, in one answer.
+    function ownRecords(address who, uint48 from, uint48 n) external view returns (uint48[] memory indexes, bytes memory out) {
+        _inOwnRange(who, from, n);
+        indexes = new uint48[](n);
+        out = new bytes(64 * uint256(n));
+        for (uint256 k = 0; k < n; k++) {
+            uint256 index = _own[who][uint256(from) + k];
+            indexes[k] = uint48(index);
+            _copyRecord(out, k, index);
+        }
+    }
+
+    function _inOwnRange(address who, uint48 from, uint48 n) private view {
+        uint256 total = _posters[who] & COUNT_MASK;
+        if (from > total || n > total - from) revert OutOfRange();
+    }
+
+    function _copyRecord(bytes memory out, uint256 at, uint256 index) private view {
+        bytes32 root = _records[2 * index];
+        bytes32 meta = _records[2 * index + 1];
+        assembly ("memory-safe") {
+            let p := add(add(out, 0x20), shl(6, at))
+            mstore(p, root)
+            mstore(add(p, 32), meta)
         }
     }
 }

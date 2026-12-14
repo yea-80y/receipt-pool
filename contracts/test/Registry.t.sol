@@ -65,7 +65,7 @@ contract RegistryTest is Test {
 
     function postOne() internal {
         vm.prank(poster, poster);
-        stream.post(new bytes(4000));
+        stream.post(new bytes(4000), type(uint48).max);
     }
 
     function register(bytes32 salt, bytes memory terms) internal returns (bytes32) {
