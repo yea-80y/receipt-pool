@@ -330,7 +330,11 @@ def main():
     for case in v2["resumed"]:
         state = case["state"]
         before = json.dumps(state, sort_keys=True)
-        got = read_v2(case["input"], state)
+        try:
+            got = read_v2(case["input"], state)
+        except Exception as e:  # a refusal where a read is wanted: a mismatch of this case, the others still run
+            tally.check("reader-v2.json", case["name"], False, f"refused ({type(e).__name__}: {e}), want a read")
+            continue
         diff = first_difference("output", got, case["output"])
         if diff is None and json.dumps(state, sort_keys=True) != before:
             diff = "the state given was changed"
