@@ -68,6 +68,12 @@ test("a state's bytes: anything but what the encoder writes is refused", () => {
   const flagged = b.slice();
   flagged[end] = 2;
   assert.equal(decodeReaderStateV2(flagged), null);
+  // Also where a flag of 2 read as "absent" would leave the bytes in step: the last field's flag, value absent.
+  const untouched = encodeReaderStateV2({ ...s, tickets: [...s.tickets.slice(0, -1), { ...t, lastTouch: null }] });
+  assert.equal(decodeReaderStateV2(untouched)!.tickets.at(-1)!.lastTouch, null);
+  const flagged2 = untouched.slice();
+  flagged2[untouched.length - 2] = 2;
+  assert.equal(decodeReaderStateV2(flagged2), null);
   const cancelledAt = 1 + 32 + 20 + 32 + 4 + 32 + 32 + 8 + 8 + 4 + s.versions.reduce((n, v) => n + 32 + 8 + 1 + (v.block === null ? 1 : 9), 0) + 4 + s.keys.length * 28;
   assert.equal(b[cancelledAt], s.cancelled ? 1 : 0);
   const cancelled = b.slice();
@@ -203,6 +209,12 @@ test("the seal: opens only with the device secret, the claim secret and the even
   await fails(concat(sealed, new Uint8Array([0])));
   await fails(sealed.slice(0, 49 + 16));
   assert.equal(sealedCheckpointPoint(sealed.slice(0, 49 + 15)), null);
+  // A stated count no reader can hold (2^53): no point, never a rounded one.
+  const far = sealed.slice();
+  far.set([0, 0x20, 0, 0, 0, 0, 0, 0], 33);
+  assert.equal(sealedCheckpointPoint(far), null);
+  await fails(far);
+  assert.equal(sealedCheckpointPoint(concat(new Uint8Array([0x22]), sealed.slice(1))), null);
 
   // Sealing refuses a binding of another event, and a short device secret or claim secret.
   await assert.rejects(sealCheckpointV2(c, { ...bind, N: bind.N + 1 }, DEVICE, CLAIM), /another event/);
