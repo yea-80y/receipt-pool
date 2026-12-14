@@ -52,8 +52,9 @@ test("every named resume case gives what the full read of its whole input gives 
     if (whole === null) {
       partial++;
       assert.ok(c.expect, c.name);
-      assert.equal(c.expect(asJson(resumed), state), null, c.name);
     } else assert.equal(resumeDiffers(asJson(read(whole)), asJson(resumed), state.count), null, c.name);
+    // A case's premise, also where it equals a full read: what it was made to show.
+    if (c.expect) assert.equal(c.expect(asJson(resumed), state), null, c.name);
   }
   assert.ok(partial > 0);
 });

@@ -65,9 +65,9 @@ cancelledFromBatch, unsupportedClasses, book, sales, tickets }`; each version `{
 (`verdict` and `block` null from `count` on), each ticket as in the output without `unsupportedFrom`. `resumed` cases
 are `{ state, input, output }`: `input` holds only the batches from the state's `count` and the sales after its
 sales, and `output` is the resumed read's result. It equals the full read of the whole input but in `applied` (the
-batches from `count` on), `tried` and `from`; except `resume/listed-key-uncovered`, whose input leaves a key's
-batches out on purpose: a resumed read needs a key only from the state's `count` on (`uncoveredFrom` is that count),
-which a read from the start cannot match. `resumeRefused` entries are `{ outcome, state, input }` with
+batches from `count` on), `tried` and `from`; except the three whose input leaves a key's batches out on purpose
+(`resume/listed-key-uncovered`, `resume/covered-held-owner-only`, `resume/covered-sale-first`): a resumed read needs
+a key only from the state's `count` on (`uncoveredFrom` is that count), which a read from the start cannot match. `resumeRefused` entries are `{ outcome, state, input }` with
 `outcome` one of `contradiction` (a state no reader writes, or one the input contradicts), `not-resumable` (read
 from the start instead) or `refused` (the input itself breaks the rule). Only the outcome is pinned. Every refusal
 is decided before any batch is read, so their batches carry no bytes.

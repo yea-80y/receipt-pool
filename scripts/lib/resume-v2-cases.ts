@@ -260,6 +260,65 @@ export const resumeCases: ResumeCase[] = [
     about: "the same class, registered after the state: this reader's unsupported classes from its count on do not stop the resume",
     build: () => at(classLater(), 3n, true),
   },
+  {
+    name: "resume/class-unsupported-at-end",
+    about: "read to the block where a class this reader cannot read starts at the count: the checkpoint it leaves lists it not (from < count only)",
+    build: () => at(cutAt(classLater(), 3n)!, 2n),
+    expect: (r) =>
+      r.resume !== null && r.resume.count === 2 && r.resume.versions.length === 2 && r.resume.versions[1].fromBatch === 2 && r.resume.unsupportedClasses.length === 0
+        ? null
+        : `resume ${JSON.stringify(r.resume && { count: r.resume.count, versions: r.resume.versions.length, classes: r.resume.unsupportedClasses })}`,
+  },
+  {
+    name: "resume/covered-held-void",
+    about: "a covered list naming every key, and a void ticket held: only owned tickets' owners are needed, so nothing is",
+    build: () => {
+      const { j } = seatedLife();
+      const covered = [W.issuer, W.issuer2, P1, A, B, C].map((k) => hex(k.addr)).sort();
+      const { state, input } = at(j, 8n);
+      if (ticket(state, SEAT.hidden4).state.status !== "void") throw new Error("the premise: slot 12 is void at block 8");
+      return { state, input: { ...input, covered }, whole: { ...copy(j), covered } };
+    },
+    expect: (r) => (r.needPosters.length === 0 && r.uncoveredFrom === null && r.resume !== null ? null : `needPosters ${r.needPosters}`),
+  },
+  {
+    name: "resume/covered-held-owner-only",
+    about: "the owners' chain cut at block 2, every key covered but B, the held owner: B is needed from the state's count",
+    build: () => {
+      const { j } = ownersChain();
+      const state = checkpointAt(j, 2n);
+      const input = restAfter(j, state);
+      const given = [W.issuer, P1, A, C].map((k) => hex(k.addr)).sort();
+      input.covered = given;
+      input.batches = input.batches.filter((b: any) => given.includes(b.poster));
+      return { state, input, whole: null };
+    },
+    expect: (r, state) =>
+      r.uncoveredFrom === state.count && r.needPosters.length === 1 && r.needPosters[0] === hex(B.addr) && r.resume === null
+        ? null
+        : `uncoveredFrom ${r.uncoveredFrom} (state count ${state.count}), needPosters ${r.needPosters}`,
+  },
+  {
+    name: "resume/covered-sale-first",
+    about: "a sale after the checkpoint and before any new batch, its buyer the only key not covered: needed from the state's count",
+    build: () => {
+      const w = new WorldV2("resume/sale-first", { classes: SEAT_CLASSES, seatBook: W.book.addr });
+      w.setKey(W.issuer);
+      w.terms(w.termsV2());
+      w.post(P1, [], undefined, 1n);
+      w.purchase([SEAT.seat], C.addr, 2n);
+      w.post(P1, [], undefined, 3n);
+      const j = readInputV2ToJson(w.input());
+      const state = checkpointAt(j, 1n);
+      const input = restAfter(j, state);
+      input.covered = [W.issuer, P1].map((k) => hex(k.addr)).sort();
+      return { state, input, whole: null };
+    },
+    expect: (r, state) =>
+      r.uncoveredFrom === state.count && r.needPosters.length === 1 && r.needPosters[0] === hex(C.addr) && r.sales.length === 1
+        ? null
+        : `uncoveredFrom ${r.uncoveredFrom} (state count ${state.count}), needPosters ${r.needPosters}`,
+  },
 ];
 
 // ------------------------------------------------------------------ refused
@@ -322,6 +381,13 @@ const never = (name: string, about: string, reason: string, edit: (s: any) => vo
   outcome: "contradiction",
   message: new RegExp(`${NEVER.source}: ${escaped(reason)}$`),
   build: seated(X, false, (s) => edit(s)),
+});
+const mirrored = (name: string, about: string, reason: string, X: bigint, edit: (s: any, x: any) => void): ResumeRefusal => ({
+  name: `resume-refuse/state-${name}-alone`,
+  about: `a state no reader writes: ${about}`,
+  outcome: "contradiction",
+  message: new RegExp(`${NEVER.source}: ${escaped(reason)}$`),
+  build: seated(X, false, edit),
 });
 
 export const resumeRefusals: ResumeRefusal[] = [
@@ -386,6 +452,12 @@ export const resumeRefusals: ResumeRefusal[] = [
   contradiction("key-new-before-count", "a key the state does not hold, from below its count", /account key 1 is not in it/, seated(7n, true, (s, x) => (x.event.keys[1].fromBatch = 4))),
   contradiction("cancel-before-count", "cancelled from below the state's count, the state not cancelled", /cancel/, seated(7n, false, (s, x) => ((x.event.cancelled = true), (x.event.cancelledFromBatch = 4)))),
   contradiction("cancel-undone", "the state cancelled, the input not", /cancel/, seated(7n, false, (s) => ((s.cancelled = true), (s.cancelledFromBatch = 5)))),
+  contradiction(
+    "cancel-undone-same-batch",
+    "the state cancelled, the input not, with the same cancelledFromBatch",
+    /cancel/,
+    seated(7n, false, (s, x) => ((s.cancelled = true), (s.cancelledFromBatch = 5), (x.event.cancelledFromBatch = 5))),
+  ),
   contradiction("cancel-moved", "the state cancelled from another batch", /cancel/, seated(7n, false, (s, x) => {
     s.cancelled = true;
     s.cancelledFromBatch = 5;
@@ -553,6 +625,56 @@ export const resumeRefusals: ResumeRefusal[] = [
   never("misses-over", "misses above the allowance", "ticket 1's allowance", (s) => (ticket(s, SEAT.seat2).misses = OWNER_ALLOWANCE + 1)),
   never("misses-negative", "misses -1", "ticket 1's allowance", (s) => (ticket(s, SEAT.seat2).misses = -1)),
   never("misses-not-owned", "misses on a void ticket", "ticket 12's allowance", (s) => (ticket(s, SEAT.hidden4).misses = 1), 9n),
+  // One clause alone, the input mirroring the state where it must: without that clause the state would be read, or the
+  // input refused, so a reader that lacks it gives another outcome (a reader checked by outcome only, too).
+  mirrored("versions-out-of-order", "versions from batch 5 then 3, the input the same", "version 2", 9n, (s, x) => {
+    s.versions.push({ ...copy(s.versions[1]), fromBatch: 3 });
+    x.event.versions.push({ ...copy(x.event.versions[1]), fromBatch: 3 });
+    x.seats.versionBlocks.push(x.seats.versionBlocks[1]);
+  }),
+  mirrored("first-version-after-count", "the first version from batch 4 at count 3, no hidden claim, the input the same", "a count below the event's first batch", 4n, (s, x) => {
+    x.event.versions[0].fromBatch = 4;
+    x.seats.versionBlocks[0] = x.batches.find((b: any) => b.index === 4).blockNumber;
+    Object.assign(s.versions[0], { fromBatch: 4, verdict: null, block: null, pin: hex(versionPin(readInputV2FromJson(x).event.versions[0]!)) });
+    s.tickets = s.tickets.filter((t: any) => t.saleBlock !== null);
+  }),
+  mirrored("keys-out-of-order", "keys from batch 1 then 0, the input the same", "account key 1", 4n, (s, x) => {
+    s.keys = [{ ...s.keys[0], fromBatch: 1 }, { ...s.keys[0], fromBatch: 0 }];
+    x.event.keys = [{ ...x.event.keys[0], fromBatch: 1 }, { ...x.event.keys[0], fromBatch: 0 }, ...x.event.keys.slice(1)];
+  }),
+  mirrored("cancelled-not-boolean", "cancelled not true or false, the input cancelled from the same batch", "the cancel", 4n, (s, x) => {
+    s.cancelled = "yes";
+    x.event.cancelled = true;
+    x.event.cancelledFromBatch = s.cancelledFromBatch;
+  }),
+  mirrored("block-after", "a version's block after its atBlock, the input's the same", "version 0's block", 4n, (s, x) => {
+    s.versions[0].block = "5";
+    x.seats.versionBlocks[0] = "5";
+  }),
+  mirrored("block-below-earlier", "a version's block below the version's before it, the input's the same", "version 1's block", 9n, (s, x) => {
+    s.versions[1].block = String(BigInt(s.versions[0].block) - 1n);
+    x.seats.versionBlocks[1] = s.versions[1].block;
+  }),
+  mirrored("n-wide", "N 2^32, the input's the same", "N, count or atBlock", 4n, (s, x) => {
+    s.N = 2 ** 32;
+    x.event.N = 2 ** 32;
+  }),
+  mirrored("void-owned", "a void ticket (v 0, flags 0, no misses) with an owner", "ticket 12's state", 9n, (s) => (ticket(s, SEAT.hidden4).state.owner = hex(A.addr))),
+  // Each on a sale with no ticket, added after the state's: no other clause is broken.
+  ...(
+    [
+      ["sale-seat-twice", "two sales of one seat that made no ticket", "a sale", [{ block: "3" }, { block: "3" }]],
+      ["sale-after", "a sale that made no ticket after its atBlock", "a sale", [{ block: "5" }]],
+      ["sales-out-of-order", "a sale that made no ticket in an earlier block than the sale before it", "a sale", [{ block: "1" }]],
+      ["sale-not-read", "a sale with verdict not-read, of a seat with no ticket", `the verdict of the sale of seat ${SEAT.noClass}`, [{ block: "3", verdict: "not-read" }]],
+      ["sale-verdict-unknown", "a sale with a verdict that is no verdict, of a seat with no ticket", `the verdict of the sale of seat ${SEAT.noClass}`, [{ block: "3", verdict: "maybe" }]],
+    ] as const
+  ).map(([name, about, reason, added]) =>
+    mirrored(name, about, reason, 4n, (s, x) => {
+      for (const a of added) s.sales.push({ slot: SEAT.noClass, verdict: "no-class", ...a });
+      x.seats.sales.forEach((sale: any, k: number) => (sale.index = s.sales.length + k));
+    }),
+  ),
 ];
 
 // ------------------------------------------------------------------ the vector file's part

@@ -693,6 +693,36 @@ export const seatCases: Case[] = [
     },
   },
   {
+    name: "seat/start-after-count-no-sales",
+    about: "the first version starts after the count and no seat is sold: settled, every batch it judges judged, and still no checkpoint (start > count)",
+    run: () => {
+      const w = swBare("seat/start-after-count-no-sales");
+      w.post(P1, [], undefined, 1n);
+      w.post(P1, [], undefined, 2n);
+      w.post(P1, [], undefined, 3n);
+      w.setKey(W.issuer);
+      w.terms(w.termsV2());
+      return {
+        input: w.input({ count: 2, batches: (b) => b.index < 2 }),
+        check: (r) => expect(r.start === 3 && r.settled && r.sales.length === 0 && r.resume === null, `start ${r.start} settled ${r.settled} evaluatedTo ${r.evaluatedTo}`),
+      };
+    },
+  },
+  {
+    name: "seat/unread-sale-at-start",
+    about: "the stream at the event's first batch, its one version unread (a claim key of another type), a seat sold: settled, the sale not-read, no checkpoint",
+    run: () => {
+      const w = swBare("seat/unread-sale-at-start");
+      w.setKey(W.issuer);
+      w.terms(w.termsV2({ claimKey: unsupportedKey }));
+      w.purchase([0], A.addr, 1n);
+      return {
+        input: w.input({ atBlock: 1n }),
+        check: (r) => (expectVerdicts(r, "not-read"), expect(r.start === r.evaluatedTo && r.settled && r.resume === null, `settled ${r.settled} resume ${r.resume !== null}`)),
+      };
+    },
+  },
+  {
     name: "seat/start-at-count",
     about: "the first version starts at the count: nothing to read, sales are judged at the end",
     run: () => {
