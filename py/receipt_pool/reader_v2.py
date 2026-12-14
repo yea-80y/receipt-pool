@@ -242,6 +242,14 @@ def _u32(x, what: str) -> int:
     return x
 
 
+def _decimal(x, what: str) -> int:
+    """A chain or block number in a state: a decimal string, the only way a reader writes one (never a JSON number,
+    which a state's reader does not write and another JSON reader may not read exactly)."""
+    if isinstance(x, str) and x.isascii() and x.isdigit():
+        return int(x)
+    _bad(f"{what} is not a decimal string")
+
+
 def _listed(x, what: str) -> list:
     if not isinstance(x, list):
         _bad(f"{what} is not a list")
@@ -251,14 +259,14 @@ def _listed(x, what: str) -> list:
 def _load_checkpoint(st) -> Checkpoint:
     if not isinstance(st, dict):
         _bad("not an object")
-    chain_id = _uint(st["chainId"], "chainId")
+    chain_id = _decimal(st["chainId"], "chainId")
     pool = _sized(st["pool"], 20, "pool")
     event_key = _sized(st["eventKey"], 32, "eventKey")
     root = _sized(st["root"], 32, "root")
     claim_key = _sized(st["claimKey"], 32, "claimKey")
     n_slots = _u32(st["N"], "N")
     count = _whole(st["count"], "count")
-    at_block = _uint(st["atBlock"], "atBlock")
+    at_block = _decimal(st["atBlock"], "atBlock")
     book = None if st["book"] is None else _sized(st["book"], 20, "book")
 
     versions = []
@@ -274,8 +282,12 @@ def _load_checkpoint(st) -> Checkpoint:
             _bad("a version below the count with no verdict valid or invalid")
         if f >= count and verdict is not None:
             _bad("a verdict for a version from the count on")
+        # Read wherever it is given, so a block where none belongs is the block number it says, not an unread value.
+        if block is not None:
+            block = _decimal(block, "a version's block")
         if book is not None and f < count:
-            block = _uint(block, "a version's block")
+            if block is None:
+                _bad("no block for a version below the count")
             if top is not None and block < top:
                 _bad("a version's block is below an earlier version's")
             if block > at_block:
@@ -320,7 +332,7 @@ def _load_checkpoint(st) -> Checkpoint:
         slot = _u32(x["slot"], "a sale's slot")
         if slot in sold:
             _bad("two sales of one slot")
-        block = _uint(x["block"], "a sale's block")
+        block = _decimal(x["block"], "a sale's block")
         if sales and block < sales[-1][1]:
             _bad("a sale in an earlier block than the sale before it")
         if block > at_block:
@@ -356,7 +368,7 @@ def _load_checkpoint(st) -> Checkpoint:
         else:
             if claim_batch is not None or claim_place is not None:
                 _bad("a sold ticket with a claim batch or place")
-            sale_block = _uint(sale_block, "a ticket's saleBlock")
+            sale_block = _decimal(sale_block, "a ticket's saleBlock")
             if sold.get(slot) != sale_block:
                 _bad("a sold ticket with no ticket sale of its slot in its block")
         s = x["state"]
@@ -430,7 +442,6 @@ class _Read:
                 raise InputError(f"{what} not in non-decreasing fromBatch order")
         self.start = self.versions[0].from_batch
         self.from_batch = self.start if cp is None else cp.count  # the first batch this read judges
-        self.k0 = 0 if cp is None else len(cp.sales)  # the book index of the first sale given
 
         self.batches = []
         for b in inp["batches"]:
@@ -468,7 +479,7 @@ class _Read:
         self.version_blocks = [None] * len(self.versions)
         self.sales = []
         if inp.get("seats") is not None:
-            self.read_seats(inp["seats"])
+            self.read_seats(inp["seats"], cp)
 
         # The event is unsupported from the first version this reader cannot judge, in list order.
         self.event_unsupported_from = next((v.from_batch for v in self.versions if v.verdict == "unsupported"), None)
@@ -503,7 +514,7 @@ class _Read:
         self.stats = None
         self.missing_from = None
         self.needed = []  # (key, from)
-        self.verdicts = [None] * len(self.sales)  # by place in self.sales (book index - k0)
+        self.verdicts = [None] * len(self.sales)  # by place in self.sales
         self.next_sale = 0
         self.prev_batches = []  # the batches given that have been passed, in list order
         self.before_first = None  # the batch before the first one judged, when it is not among the batches given
@@ -512,11 +523,14 @@ class _Read:
 
     # ------------------------------------------------------------ seat sales: input
 
-    def read_seats(self, seats: dict):
+    def read_seats(self, seats: dict, cp: Checkpoint = None):
         """Reads and checks the seat book's side of the input (the "Refused" paragraph); sets book, version_blocks and
         sales."""
         self.book = _sized(seats["book"], 20, "seat book")
         at = self.at_block
+        # A resume is given the sales after the state's, so the state's book goes on from its k0th sale. Another
+        # book's sales are that book's own, from its first, as a full read takes them (check 4 then refuses the book).
+        k0 = len(cp.sales) if cp is not None and cp.book == self.book else 0
 
         given = seats["versionBlocks"]
         if not isinstance(given, list) or len(given) != len(self.versions):
@@ -562,9 +576,8 @@ class _Read:
                 key_part = _sized(s["keyPart"], 32, "sale keyPart")
             except InputError as e:
                 raise SeatInputError(str(e)) from None
-            # A resumed read is given the sales after the state's: the book's indexes go on from k0.
             index = s["index"]
-            if isinstance(index, bool) or not isinstance(index, int) or index != self.k0 + k:
+            if isinstance(index, bool) or not isinstance(index, int) or index != k0 + k:
                 raise SeatInputError("a sale's index is not its place in the book")
             if previous is not None and block < previous:
                 raise SeatInputError("a sale is in an earlier block than the sale before it")
@@ -614,8 +627,19 @@ class _Read:
 
         if any(b.block <= cp.at_block for b in self.batches):
             self.contradict("batchBlock", "a batch after the state's count in a block at or before its atBlock")
-        if self.book is None:  # no seats given
-            return
+        if self.book is not None:  # seats given
+            self.check_seats_contradiction(cp)
+
+        # Only the terms show this one: the state's pins match, but a read under that claim key would have stopped at
+        # the version (claims sealed to another key cannot be found), so no reader writes this state.
+        own = bytes([CLAIM_KEY_X25519]) + cp.claim_key
+        for held, ver in zip(cp.versions, self.versions):
+            if (held.from_batch < cp.count and held.verdict == "valid" and ver.verdict == "valid"
+                    and ver.terms.claim_key and ver.terms.claim_key != own):
+                self.contradict("versionClaimKey", "a held version names a claim key other than the state's")
+
+    def check_seats_contradiction(self, cp: Checkpoint):
+        """Check 3's clauses about the seat book's side, when seats are given."""
         for held, block in zip(cp.versions, self.version_blocks):
             if held.block is not None and block != held.block:
                 self.contradict("versionBlock", "a version's block the state holds, given otherwise")
@@ -623,7 +647,7 @@ class _Read:
             block = self.version_blocks[ver.position]
             if ver.from_batch >= cp.count and block is not None and block <= cp.at_block:
                 self.contradict("versionBlock", "a version's first batch after the state's count, in a block at "
-                                                   "or before its atBlock")
+                                                "or before its atBlock")
         # Another book's sales say nothing of what the state read: that is check 4's (not resumable), not this one.
         if cp.book == self.book:
             if any(s.block <= cp.at_block for s in self.sales):
