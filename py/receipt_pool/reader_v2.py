@@ -169,6 +169,11 @@ def _h(b: bytes) -> str:
     return "0x" + b.hex()
 
 
+def _dec(n) -> object:
+    """A block number as the JSON writes it (a decimal string), or None."""
+    return None if n is None else str(n)
+
+
 def _b(s: str) -> bytes:
     if not isinstance(s, str):
         raise InputError("bytes are 0x-prefixed hex strings")
@@ -571,7 +576,7 @@ class _Read:
 
     # ------------------------------------------------------------ resume: checks 3 and 4, then the state loaded
 
-    def contradiction(self, name: str, why: str):
+    def contradict(self, name: str, why: str):
         self.note("resume.contradiction." + name)
         raise Contradiction(why)
 
@@ -581,51 +586,51 @@ class _Read:
         the state's point that the state does not hold means another chain or a lying source: shown, never merged."""
         if (self.chain_id, self.pool, self.event_key, self.n_slots, self.root) != (
                 cp.chain_id, cp.pool, cp.event_key, cp.n_slots, cp.root):
-            self.contradiction("event", "the state is of another event")
+            self.contradict("event", "the state is of another event")
         if public_key(self.claim_secret) != cp.claim_key:
-            self.contradiction("claimKey", "the claim secret's public key is not the state's")
+            self.contradict("claimKey", "the claim secret's public key is not the state's")
         if self.count < cp.count:
-            self.contradiction("count", "count is below the state's")
+            self.contradict("count", "count is below the state's")
         if self.at_block < cp.at_block:
-            self.contradiction("atBlock", "atBlock is below the state's")
+            self.contradict("atBlock", "atBlock is below the state's")
 
         if len(self.versions) < len(cp.versions):
-            self.contradiction("versions", "a version the state holds is not in the input")
+            self.contradict("versions", "a version the state holds is not in the input")
         for held, ver in zip(cp.versions, self.versions):
             if held.from_batch != ver.from_batch or held.pin != ver.pin():
-                self.contradiction("versions", "a version the state holds differs from the input's")
+                self.contradict("versions", "a version the state holds differs from the input's")
         if any(v.from_batch < cp.count for v in self.versions[len(cp.versions):]):
-            self.contradiction("versions", "a version the state does not hold, from below its count")
+            self.contradict("versions", "a version the state does not hold, from below its count")
         if len(self.keys) < len(cp.keys) or any(held != key for held, key in zip(cp.keys, self.keys)):
-            self.contradiction("keys", "a key the state holds is not the input's")
+            self.contradict("keys", "a key the state holds is not the input's")
         if any(f < cp.count for f, _ in self.keys[len(cp.keys):]):
-            self.contradiction("keys", "a key the state does not hold, from below its count")
+            self.contradict("keys", "a key the state does not hold, from below its count")
 
         if cp.cancelled:
             if not self.cancelled or self.cancelled_from_batch != cp.cancelled_from_batch:
-                self.contradiction("cancel", "the state's cancel is not the input's")
+                self.contradict("cancel", "the state's cancel is not the input's")
         elif self.cancelled and self.cancelled_from_batch < cp.count:
-            self.contradiction("cancel", "a cancel from below the state's count that the state does not hold")
+            self.contradict("cancel", "a cancel from below the state's count that the state does not hold")
 
         if any(b.block <= cp.at_block for b in self.batches):
-            self.contradiction("batchBlock", "a batch after the state's count in a block at or before its atBlock")
+            self.contradict("batchBlock", "a batch after the state's count in a block at or before its atBlock")
         if self.book is None:  # no seats given
             return
         for held, block in zip(cp.versions, self.version_blocks):
             if held.block is not None and block != held.block:
-                self.contradiction("versionBlock", "a version's block the state holds, given otherwise")
+                self.contradict("versionBlock", "a version's block the state holds, given otherwise")
         for ver in self.versions:
             block = self.version_blocks[ver.position]
             if ver.from_batch >= cp.count and block is not None and block <= cp.at_block:
-                self.contradiction("versionBlock", "a version's first batch after the state's count, in a block at "
+                self.contradict("versionBlock", "a version's first batch after the state's count, in a block at "
                                                    "or before its atBlock")
         # Another book's sales say nothing of what the state read: that is check 4's (not resumable), not this one.
         if cp.book == self.book:
             if any(s.block <= cp.at_block for s in self.sales):
-                self.contradiction("saleBlock", "a sale after the state's in a block at or before its atBlock")
+                self.contradict("saleBlock", "a sale after the state's in a block at or before its atBlock")
             held_slots = {slot for slot, _, _ in cp.sales}
             if any(s.slot in held_slots for s in self.sales):
-                self.contradiction("saleSlot", "a seat the state has a sale of, sold again")
+                self.contradict("saleSlot", "a seat the state has a sale of, sold again")
 
     def check_resumable(self, cp: Checkpoint):
         """Check 4: the state must have been read under the readings this reader makes. What a reader can read (a
@@ -1034,7 +1039,7 @@ class _Read:
     def ticket_json(t: Ticket, with_unsupported: bool) -> dict:
         out = {"slot": t.slot, "classId": t.class_id, "secret": _h(t.secret), "claimTag": _h(t.claim_tag),
                "claimBatch": t.claim_batch, "claimPlace": t.claim_place, "ref": _h(t.ref),
-               "saleBlock": None if t.sale_block is None else str(t.sale_block), "state": t.state.to_json()}
+               "saleBlock": _dec(t.sale_block), "state": t.state.to_json()}
         if with_unsupported:
             out["unsupportedFrom"] = t.unsupported_from
         out["lastTouch"] = t.last_touch
@@ -1048,20 +1053,23 @@ class _Read:
                        for s, verdict in zip(self.sales, self.verdicts)]
 
     def checkpoint(self) -> dict:
-        """The state this read leaves (the rule's "State." paragraph), built afresh: it shares nothing with the result."""
+        """The state this read leaves (the rule's "State." paragraph), built afresh: it shares nothing with the
+        result."""
         c = self.count
         return {
             "chainId": str(self.chain_id), "pool": _h(self.pool), "eventKey": _h(self.event_key), "N": self.n_slots,
             "root": _h(self.root), "claimKey": _h(public_key(self.claim_secret)),
             "count": c, "atBlock": str(self.at_block),
+            # A version's block is given exactly when seats are and its first batch is below the count (the input
+            # refuses anything else), so the list as given is the state's.
             "versions": [{"pin": _h(v.pin()), "fromBatch": v.from_batch,
                           "verdict": v.verdict if v.from_batch < c else None,
-                          "block": (str(self.version_blocks[v.position])
-                                    if v.from_batch < c and self.version_blocks[v.position] is not None else None)}
+                          "block": _dec(self.version_blocks[v.position])}
                          for v in self.versions],
             "keys": [{"key": _h(k), "fromBatch": f} for f, k in self.keys],
             "cancelled": self.cancelled, "cancelledFromBatch": self.cancelled_from_batch,
-            "unsupportedClasses": [{"id": i, "from": f} for i, f in sorted(self.class_unsupported_from.items()) if f < c],
+            "unsupportedClasses": [{"id": i, "from": f}
+                                   for i, f in sorted(self.class_unsupported_from.items()) if f < c],
             "book": None if self.book is None else _h(self.book),
             "sales": self.sales_json(),
             "tickets": [self.ticket_json(self.tickets[slot], False) for slot in sorted(self.tickets)],
@@ -1076,7 +1084,7 @@ class _Read:
         settled = (self.hints is None and self.missing_from is None and self.claim_key_unknown_from is None
                    and not need_posters and need_book is None)
         # Only a read with nothing left open below the count can be read on from: settled, every batch up to the
-        # count judged, and every sale judged (a sale not read would never be judged by a resume, which starts after it).
+        # count judged, and every sale judged (a resume starts after the state's sales, so it never judges one again).
         writes = (settled and evaluated_to == self.count and self.start <= self.count
                   and all(s["verdict"] != "not-read" for s in sales))
         return {
