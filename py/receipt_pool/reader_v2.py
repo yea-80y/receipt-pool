@@ -267,7 +267,7 @@ class _Read:
             raise SeatInputError("versionBlocks is not one per version")
         top = None  # the highest value of an earlier version
         for ver, x in zip(self.versions, given):
-            belongs = 1 <= ver.from_batch <= self.count
+            belongs = ver.from_batch < self.count
             if x is None:
                 if belongs:
                     raise SeatInputError("a version that has a batch before it has no versionBlock")
@@ -280,9 +280,9 @@ class _Read:
             if v > at:
                 raise SeatInputError("a versionBlock is above atBlock")
             for b in self.batches:
-                if b.index == ver.from_batch - 1:
+                if b.index == ver.from_batch:
                     ok = b.block == v
-                elif b.index < ver.from_batch - 1:
+                elif b.index < ver.from_batch:
                     ok = b.block <= v
                 else:
                     ok = b.block >= v
@@ -320,8 +320,8 @@ class _Read:
 
     def in_force(self, ver: Version, block: int) -> bool:
         """Is the version in force for a sale of that block?"""
-        if ver.from_batch <= self.start:
-            return True
+        if ver.position == 0:
+            return True  # the first version is in force for every sale
         x = self.version_blocks[ver.position]
         return x is not None and x <= block
 
