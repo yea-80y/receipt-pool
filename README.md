@@ -4,12 +4,16 @@ A privacy pool for tickets: a shared public stream of sealed, fixed-size entries
 ticket's sale, gift, return, void and reissue are recorded without revealing which event an entry
 is for, whether it is real, or how many tickets were sold. Supply is fixed in public when an event
 is created. The holder keeps the ticket; the chain keeps fingerprints. No proof system, no trusted
-setup, no pairing curve: keccak-256, secp256k1 signatures and domain-separated hashing only.
+setup, no pairing curve: keccak-256, secp256k1 signatures, X25519 key agreement (schema 2's claim key),
+P-256 signatures (a seat buyer's key, checked by the chain's P-256 precompile) and domain-separated hashing.
 
-This repository is the reference library and the frozen test vectors for v1. Status: pre-release.
-Formats are firm in shape and freeze with these vectors. The specification is [SPEC.md](SPEC.md).
-Not audited; there are no contracts yet. The reader takes slot openings already checked against the event's
-root and evaluates the batches it is given: which of them are final is the caller's business.
+This repository is the reference library and the test vectors. Status: pre-release, not audited, nothing frozen.
+Two schemas: schema 1 (an event's slots opened from a root the organiser publishes; [SPEC.md](SPEC.md)) and
+schema 2 (classes, a hidden first claim found only with the event's claim key, and seats sold through a seat
+book; its specification is being written and lands in SPEC.md before anything freezes). The contracts are in
+`contracts/` and run on local and test chains only. The readers evaluate the batches they are given: which of
+them are final is the caller's business; the chain readers (`src/chain/`) read at a finalised block (schema 1
+can be asked for the latest one instead).
 
 ## Layout
 
@@ -22,9 +26,15 @@ root and evaluates the batches it is given: which of them are final is the calle
   - `qr.ts` the ticket QR payload, `base45.ts` its text form · `records.ts` batch records and record pages
   - `reader.ts` the reader rule, resumable · `checkpoint.ts` a reader's state as bytes · `door.ts` scanner checks
     for one lead device
+  - schema 2: `terms-v2.ts` TermsV2 and its validity · `classes.ts` the class table and its root ·
+    `claim.ts` the hidden first claim, with `elligator.ts` and `x25519.ts` · `seatbook.ts` the seat book's bytes ·
+    `seat-sale.ts` a seat sale as a reader sees it · `reader-v2.ts` the reader rule (hidden claims, seat sales,
+    fetch by poster) · `door-v2.ts` scanner checks for one lead device. No checkpoint on schema 2 yet.
   - `chain/` (entry point `receipt-pool/chain`) reads one event at one finalised block from two RPC operators,
     which must agree byte for byte; records and payloads from either, or any other source, checked against the
-    head and the roots; resumes from a checkpoint
+    head and the roots; resumes from a checkpoint (schema 1). On schema 2 (`seat-sync.ts`) it reads the batches of
+    the keys the reader asks for, each key's records proven against its own head, and a seat book's sales, proven
+    against the book's head of the event's sales: only that head must agree between the operators
 - `poster/` - a poster (its own package; dependency `viem`). Takes entries from tills and, through an open
   endpoint, from holders; a till signs each request with its own key (the poster holds no till secret) and
   is sure of its share of each batch, so one till's flood holds no other back; posts a batch each timetable window and each booked slot, from keys in rotation, at
@@ -40,12 +50,15 @@ root and evaluates the batches it is given: which of them are final is the calle
   `vectors/` and a fixture made by this library (`scripts/gen-contract-fixtures.ts`). Also the seat book
   (`SeatBook.sol`, DRAFT: not in the deploy script yet; `src/seatbook.ts` is its mirror), whose tests need the
   P-256 check at 0x100 and run under the `osaka` profile; `test/SeatBookBuild.t.sol` pins its build under both.
+  `test/SeatBookGas.t.sol` measures its costs.
 - `vectors/` - frozen test vectors (JSON). Every key in them is a TEST key derived from a public label.
 - `scripts/gen-vectors.ts` - regenerates the vectors; refuses to write a reader or door case whose
   result differs from its hand-written expectation (`scripts/lib/*-cases.ts`).
 - `py/` - a second reader in Python, standard library only, written from the format text and the vectors
-  without this library's code.
+  without this library's code: schema 1 (`read.py`) and schema 2 with seat sales (`read_v2.py`).
 - `scripts/differential.ts` - random streams read by both readers; every output must agree.
+  `scripts/differential-v2.ts` does the same on schema 2, holds each kind of verdict to a minimum count, and
+  checks that a read never changes its mind: a stream cut at an earlier block judges every sale as the whole does.
 - `scripts/bee-check.ts` - stores the vectors' chunks on a local test Bee and compares addresses (run against a
   Bee with API 7.3.0 on an fdp-play cluster: all four addresses match and read back; `npm test` checks the same
   addresses against Swarm's own JavaScript library).
@@ -58,6 +71,8 @@ npm test                   # cross-checks (viem, Swarm BMT), properties, vector 
 npm run vectors:check      # the vector files match the generator
 npm run test:python        # the Python reader against the vectors
 npm run differential -- --streams 300 --seed 1
+npm run differential:v2    # schema 2: 300 streams, both readers, with seat sales
+npm run fixtures:contracts:check   # the contracts' fixtures match the generator
 npm run bee-check -- --bee http://127.0.0.1:11633 --batch <batch id>   # local test cluster only
 npm run contracts:test     # the contracts (Foundry); the seat book's tests are skipped here, and say so
 npm run contracts:test:osaka  # the same under the osaka EVM, which has the P-256 check: includes the seat book
