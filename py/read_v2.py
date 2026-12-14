@@ -8,7 +8,7 @@ which tests of the rule ran and how they ended, over every input (for a coverage
 import json
 import sys
 
-from receipt_pool.reader_v2 import InputError, read_v2
+from receipt_pool.reader_v2 import InputError, SeatInputError, read_v2
 
 
 def read_one(x, stats):
@@ -16,6 +16,8 @@ def read_one(x, stats):
         return read_v2(x, stats)
     except (InputError, ValueError) as e:
         stats["input.refused"] = stats.get("input.refused", 0) + 1
+        if isinstance(e, SeatInputError):
+            stats["input.refused.seat"] = stats.get("input.refused.seat", 0) + 1
         return {"error": str(e)}
 
 

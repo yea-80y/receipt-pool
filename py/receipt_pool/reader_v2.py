@@ -11,14 +11,17 @@ from dataclasses import dataclass, field
 from .batch import PAYLOAD, PLACES, entry_at, tag_at
 from .claim import try_open_claim
 from .reader import (DELEGATE_MAX_SECONDS, FLAG_LOCKED, KIND_MOVE, KIND_REISSUE, KIND_VOID, MOVE_EXCHANGE_ONLY,
-                     MOVE_LOCKED, OWNED, RETURN, RETURNED, SCOPE_REISSUE, SCOPE_VOID, VOID, ZERO20, ZERO32,
-                     chunk_address, domain_separator, entry_digest, open_entry, org_tag, parse_body, tag)
+                     MOVE_LOCKED, OWNED, RETURN, RETURNED, SCOPE_REISSUE, SCOPE_VOID, VOID, ZERO20, ZERO32, H,
+                     addr_word, chunk_address, dom, domain_separator, entry_digest, open_entry, org_tag, parse_body, tag,
+                     u256)
 from .secp256k1 import recover_compact
 from .terms_v2 import check_terms_v2, decode_terms_v2_canonical
-from .x25519 import public_key
+from .x25519 import public_key, x25519
 
 U32_MAX = 2**32 - 1
 PAY_HIDDEN_CLAIM = 1
+PAY_SEAT_BOOK = 2
+DOM_SB_SECRET = dom("sb-secret")
 CLAIM_KEY_X25519 = 0x01
 MISS_ALLOWANCE = 2
 HOLDER, ORGANISER = "holder", "organiser"
@@ -26,6 +29,19 @@ HOLDER, ORGANISER = "holder", "organiser"
 
 class InputError(ValueError):
     """The input is not one the rule reads: a caller's mistake, never a verdict on the stream."""
+
+
+class SeatInputError(InputError):
+    """An input refused for a reason about batch block numbers or the seat sales (counted apart in the stats)."""
+
+
+def sale_secret(chain_id: int, pool: bytes, event_key: bytes, book: bytes, claim_secret: bytes, key_part: bytes,
+                slot: int):
+    """The ticket secret of a sold seat, or None when the key part gives no shared secret (all zero)."""
+    s = x25519(claim_secret, key_part)
+    if s == bytes(32):
+        return None
+    return H(DOM_SB_SECRET, u256(chain_id), addr_word(pool), event_key, addr_word(book), s, key_part, u256(slot))
 
 
 @dataclass(frozen=True)
@@ -46,6 +62,7 @@ class Version:
     time: int
     verdict: str  # "valid", "unsupported" or "invalid"
     terms: object = None  # the decoded TermsV2 when valid
+    position: int = 0  # place in the list
 
 
 @dataclass
@@ -60,8 +77,19 @@ class Ticket:
     state: State
     unsupported_from: object
     last_touch: object = None
+    sale_block: object = None  # the block of the sale that made the ticket, none for a hidden claim
     misses: int = 0
     awaited: dict = field(default_factory=dict)  # tag -> family
+
+
+@dataclass(frozen=True)
+class Sale:
+    index: int
+    slot: int
+    block: int
+    owner: bytes
+    ref: bytes
+    key_part: bytes
 
 
 @dataclass
@@ -71,6 +99,7 @@ class Batch:
     poster: bytes
     time: int
     payload: object  # bytes or None
+    block: int = 0  # blockNumber
 
 
 def _h(b: bytes) -> str:
@@ -94,6 +123,13 @@ def _uint(x, what: str) -> int:
     if isinstance(x, str) and x.isdigit():
         return int(x)
     return _whole(x, what)
+
+
+def _seat_uint(x, what: str) -> int:
+    try:
+        return _uint(x, what)
+    except InputError as e:
+        raise SeatInputError(str(e)) from None
 
 
 def _sized(s, size: int, what: str) -> bytes:
@@ -136,7 +172,7 @@ class _Read:
             verdict = check_terms_v2(raw, self.n_slots, self.event_key, self.root)["verdict"]
             terms = decode_terms_v2_canonical(raw) if verdict == "valid" else None
             self.versions.append(Version(_whole(v["fromBatch"], "fromBatch"), _uint(v["time"], "version time"), verdict,
-                                         terms))
+                                         terms, len(self.versions)))
         self.keys = [(_whole(k["fromBatch"], "fromBatch"), _sized(k["key"], 20, "account key")) for k in ev["keys"]]
         for seq, what in ((self.versions, "versions"), (self.keys, "account keys")):
             froms = [x.from_batch if isinstance(x, Version) else x[0] for x in seq]
@@ -148,14 +184,20 @@ class _Read:
         for b in inp["batches"]:
             payload = b.get("payload")
             # A batch index is a batch number, like count and fromBatch: a whole number >= 0.
+            if "blockNumber" not in b:
+                raise SeatInputError("a batch carries its blockNumber")
             self.batches.append(Batch(_whole(b["index"], "batch index"), _sized(b["root"], 32, "batch root"),
                                       _sized(b["poster"], 20, "batch poster"), _uint(b["time"], "batch time"),
-                                      None if payload is None else _b(payload)))
+                                      None if payload is None else _b(payload),
+                                      _seat_uint(b["blockNumber"], "batch blockNumber")))
         indexes = [b.index for b in self.batches]
         if any(a >= b for a, b in zip(indexes, indexes[1:])):
             raise InputError("batches not strictly ascending by index")
         if any(i >= self.count for i in indexes):
             raise InputError("a batch index is not below count")
+        blocks = [b.block for b in self.batches]
+        if any(a > b for a, b in zip(blocks, blocks[1:])):
+            raise SeatInputError("a batch has a lower blockNumber than the batch before it")
 
         covered = inp.get("covered")
         self.covered = None if covered is None else {_sized(k, 20, "covered key") for k in covered}
@@ -166,6 +208,12 @@ class _Read:
         hints = inp.get("hints")
         self.hints = None if hints is None else {_sized(t, 32, "hint") for t in hints}
         self.claim_secret = _sized(inp["claimSecret"], 32, "the claim secret")
+        self.book = None
+        self.at_block = None
+        self.version_blocks = [None] * len(self.versions)
+        self.sales = []
+        if inp.get("seats") is not None:
+            self.read_seats(inp["seats"])
 
         # The event is unsupported from the first version this reader cannot judge, in list order.
         self.event_unsupported_from = next((v.from_batch for v in self.versions if v.verdict == "unsupported"), None)
@@ -174,14 +222,22 @@ class _Read:
         self.claim_key_unknown_from = next(
             (v.from_batch for v in self.versions
              if v.verdict == "valid" and v.terms.claim_key and v.terms.claim_key != own), None)
-        # A class leaves this build for good at the first valid version that gives it a payMode other than 1.
+        # The version the read stops at: the first in list order that is unsupported or names a claim key not ours.
+        own_key = own
+        self.stop_version = next((v for v in self.versions
+                                  if v.verdict == "unsupported"
+                                  or (v.verdict == "valid" and v.terms.claim_key and v.terms.claim_key != own_key)),
+                                 None)
+        # A class leaves this build for good at the first valid version that gives it a payMode other than 1 or 2.
         self.class_unsupported_from = {}
+        self.class_unsupported_version = {}
         for v in self.versions:
             if v.verdict != "valid":
                 continue
             for c in v.terms.classes:
-                if c[3] != PAY_HIDDEN_CLAIM and c[0] not in self.class_unsupported_from:
+                if c[3] not in (PAY_HIDDEN_CLAIM, PAY_SEAT_BOOK) and c[0] not in self.class_unsupported_from:
                     self.class_unsupported_from[c[0]] = v.from_batch
+                    self.class_unsupported_version[c[0]] = v
 
         self.stop = min(x for x in (self.count, self.event_unsupported_from, self.claim_key_unknown_from)
                         if x is not None)
@@ -192,6 +248,142 @@ class _Read:
         self.stats = None
         self.missing_from = None
         self.needed = []  # (key, from)
+        self.verdicts = [None] * len(self.sales)
+        self.next_sale = 0
+        self.prev_batches = []  # the batches given that have been passed, in list order
+
+    # ------------------------------------------------------------ seat sales: input
+
+    def read_seats(self, seats: dict):
+        """Reads and checks the seat book's side of the input (the "Refused" paragraph); sets book, at_block,
+        version_blocks and sales."""
+        self.book = _sized(seats["book"], 20, "seat book")
+        at = self.at_block = _seat_uint(seats["atBlock"], "atBlock")
+        if any(b.block > at for b in self.batches):
+            raise SeatInputError("a batch has a blockNumber above atBlock")
+
+        given = seats["versionBlocks"]
+        if not isinstance(given, list) or len(given) != len(self.versions):
+            raise SeatInputError("versionBlocks is not one per version")
+        top = None  # the highest value of an earlier version
+        for ver, x in zip(self.versions, given):
+            belongs = 1 <= ver.from_batch <= self.count
+            if x is None:
+                if belongs:
+                    raise SeatInputError("a version that has a batch before it has no versionBlock")
+                continue
+            if not belongs:
+                raise SeatInputError("a version with no batch before it has a versionBlock")
+            v = _seat_uint(x, "versionBlock")
+            if top is not None and v < top:
+                raise SeatInputError("a versionBlock is below that of an earlier version")
+            if v > at:
+                raise SeatInputError("a versionBlock is above atBlock")
+            for b in self.batches:
+                if b.index == ver.from_batch - 1:
+                    ok = b.block == v
+                elif b.index < ver.from_batch - 1:
+                    ok = b.block <= v
+                else:
+                    ok = b.block >= v
+                if not ok:
+                    raise SeatInputError("a versionBlock does not fit a batch given")
+            top = v
+            self.version_blocks[ver.position] = v
+
+        previous = None
+        slots = set()
+        for k, s in enumerate(seats["sales"]):
+            slot = s["slot"]
+            if isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= U32_MAX:
+                raise SeatInputError("a sale's slot is not a whole number 0 .. 2^32 - 1")
+            block = _seat_uint(s["block"], "sale block")
+            if block > at:
+                raise SeatInputError("a sale's block is above atBlock")
+            try:
+                owner = _sized(s["owner"], 20, "sale owner")
+                ref = _sized(s["ref"], 32, "sale ref")
+                key_part = _sized(s["keyPart"], 32, "sale keyPart")
+            except InputError as e:
+                raise SeatInputError(str(e)) from None
+            if s["index"] != k or isinstance(s["index"], bool):
+                raise SeatInputError("a sale's index is not its place in the list")
+            if previous is not None and block < previous:
+                raise SeatInputError("a sale is in an earlier block than the sale before it")
+            if slot in slots:
+                raise SeatInputError("a slot is in two sales")
+            previous = block
+            slots.add(slot)
+            self.sales.append(Sale(k, slot, block, owner, ref, key_part))
+
+    # ------------------------------------------------------------ seat sales: judging
+
+    def in_force(self, ver: Version, block: int) -> bool:
+        """Is the version in force for a sale of that block?"""
+        if ver.from_batch <= self.start:
+            return True
+        x = self.version_blocks[ver.position]
+        return x is not None and x <= block
+
+    def judge_sale(self, s: "Sale") -> str:
+        """The verdict of one sale judged in its place; a ticket is made as a side effect."""
+        if self.stop_version is not None and self.in_force(self.stop_version, s.block):
+            return "not-read"
+        forced = [v for v in self.versions if self.in_force(v, s.block)]
+        t_ver = forced[-1]  # the first version is always in force
+        if t_ver.verdict != "valid":
+            return "version-invalid"
+        if t_ver.terms.seat_book != self.book:
+            return "other-book"
+        cls = self.class_of(t_ver, s.slot)
+        if cls is None:
+            return "no-class"
+        gone = self.class_unsupported_version.get(cls[0])
+        if gone is not None and self.in_force(gone, s.block):
+            return "class-unsupported"
+        if cls[3] != PAY_SEAT_BOOK:
+            return "not-seated"
+        if s.slot in self.tickets:
+            return "slot-claimed"
+        if s.owner == ZERO20 or s.owner == RETURN:
+            return "bad-owner"
+        if s.ref == ZERO32:
+            return "bad-ref"
+        secret = sale_secret(self.chain_id, self.pool, self.event_key, self.book, self.claim_secret, s.key_part, s.slot)
+        if secret is None:
+            return "no-secret"
+        state = State(0, 0, OWNED, s.owner, 0)
+        t = Ticket(s.slot, cls[0], secret, s.key_part, None, None, s.ref, state,
+                   self.class_unsupported_from.get(cls[0]), sale_block=s.block)
+        self.tickets[s.slot] = t
+        self.refresh(t)
+        return "ticket"
+
+    def judge_sales_before(self, block):
+        """Judges, in the book's order, every sale not yet judged whose block is below `block` (all when none)."""
+        while self.next_sale < len(self.sales) and (block is None or self.sales[self.next_sale].block < block):
+            s = self.sales[self.next_sale]
+            self.next_sale += 1
+            verdict = self.judge_sale(s)
+            self.verdicts[s.index] = verdict
+            self.note("sale." + verdict)
+            self.note_placement(s)
+            if verdict == "ticket":
+                last = self.prev_batches[-1].index if self.prev_batches else None
+                self.needed.append((s.owner, max(self.start, 0 if last is None else last + 1)))
+
+    def note_placement(self, s: "Sale"):
+        passed = self.prev_batches
+        nxt = self.batches[len(passed)] if len(passed) < len(self.batches) else None
+        if not passed:
+            self.note("place.noBatches" if nxt is None else "place.beforeFirst")
+        elif nxt is None:
+            self.note("place.afterLast")
+        elif passed[-1].block == s.block:
+            self.note("place.afterTwoBatchesOneBlock" if len(passed) > 1 and passed[-2].block == s.block
+                      else "place.sameBlockAsBatch")
+        else:
+            self.note("place.between")
 
     # ------------------------------------------------------------ lookups
 
@@ -417,8 +609,24 @@ class _Read:
         self.applied.extend(a for _, a in sorted(here, key=lambda x: x[0]))
 
     def run(self):
+        self.read_batches()
+        if self.start > self.count:
+            self.note("sale.noneJudged")  # nothing is read, so no sale is judged
+        elif self.missing_from is None:
+            self.judge_sales_before(None)  # the sales after the last batch (or all, when the read stopped at a version)
+        for s in self.sales:
+            if self.verdicts[s.index] is None:
+                self.verdicts[s.index] = "not-read"
+                self.note("sale.not-read")
+                self.note("place.notJudged")
+
+    def read_batches(self):
+        judging = self.start <= self.count
         for b in self.batches:
             g = b.index
+            if judging:
+                self.judge_sales_before(b.block)  # a sale goes before anything is decided about the batch after it
+            self.prev_batches.append(b)
             if g < self.start:
                 self.note("batch.beforeStart")
                 continue
@@ -466,6 +674,16 @@ class _Read:
             return [], None
         return sorted({k for k, _ in missing}), min(max(f, self.start) for _, f in missing)
 
+    def need_seat_book(self):
+        """The seat book of the first version before the stop, valid, with a seat-book class, that is not the book given."""
+        for v in self.versions:
+            if v is self.stop_version:
+                break
+            if (v.verdict == "valid" and any(c[3] == PAY_SEAT_BOOK for c in v.terms.classes)
+                    and v.terms.seat_book != self.book):
+                return v.terms.seat_book
+        return None
+
     def result(self) -> dict:
         need_posters, uncovered_from = self.coverage()
         evaluated_to = self.missing_from if self.missing_from is not None else self.stop
@@ -474,8 +692,10 @@ class _Read:
             t = self.tickets[slot]
             tickets.append({"slot": t.slot, "classId": t.class_id, "secret": _h(t.secret), "claimTag": _h(t.claim_tag),
                             "claimBatch": t.claim_batch, "claimPlace": t.claim_place, "ref": _h(t.ref),
+                            "saleBlock": None if t.sale_block is None else str(t.sale_block),
                             "state": t.state.to_json(), "unsupportedFrom": t.unsupported_from,
                             "lastTouch": t.last_touch})
+        need_book = self.need_seat_book()
         return {
             "start": self.start,
             "evaluatedTo": evaluated_to,
@@ -490,8 +710,10 @@ class _Read:
             "tickets": tickets,
             "applied": self.applied,
             "tried": self.tried,
+            "sales": [{"slot": s.slot, "block": str(s.block), "verdict": self.verdicts[s.index]} for s in self.sales],
+            "needSeatBook": None if need_book is None else _h(need_book),
             "settled": (self.hints is None and self.missing_from is None and self.claim_key_unknown_from is None
-                        and not need_posters),
+                        and not need_posters and need_book is None),
         }
 
 
