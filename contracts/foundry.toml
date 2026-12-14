@@ -19,3 +19,12 @@ fs_permissions = [
 
 [fuzz]
 runs = 512
+
+# FOR TESTS ONLY, never for a deployment: the seat book's tests need the P-256 check the chain has built in (address
+# 0x100), which forge's EVM has from osaka on. Run them with FOUNDRY_PROFILE=osaka; under the default profile they are
+# skipped, and say so. Everything else is the default profile's. SeatBookBuild.t.sol pins the seat book's init code
+# hash, so it passes under both profiles only while the two builds are byte for byte the same.
+[profile.osaka]
+evm_version = "osaka"
+out = "out-osaka"
+cache_path = "cache-osaka"
