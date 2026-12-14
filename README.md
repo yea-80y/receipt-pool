@@ -29,12 +29,16 @@ can be asked for the latest one instead).
   - schema 2: `terms-v2.ts` TermsV2 and its validity · `classes.ts` the class table and its root ·
     `claim.ts` the hidden first claim, with `elligator.ts` and `x25519.ts` · `seatbook.ts` the seat book's bytes ·
     `seat-sale.ts` a seat sale as a reader sees it · `reader-v2.ts` the reader rule (hidden claims, seat sales,
-    fetch by poster) · `door-v2.ts` scanner checks for one lead device. No checkpoint on schema 2 yet.
+    fetch by poster; resumable from a checkpoint) · `checkpoint-v2.ts` a door's checkpoint as bytes, sealed
+    (AES-256-GCM under a key from a device-only secret and the claim secret) · `door-v2.ts` scanner checks for one
+    lead device
   - `chain/` (entry point `receipt-pool/chain`) reads one event at one finalised block from two RPC operators,
     which must agree byte for byte; records and payloads from either, or any other source, checked against the
     head and the roots; resumes from a checkpoint (schema 1). On schema 2 (`seat-sync.ts`) it reads the batches of
     the keys the reader asks for, each key's records proven against its own head, and a seat book's sales, proven
-    against the book's head of the event's sales: only that head must agree between the operators
+    against the book's head of the event's sales: only that head must agree between the operators. It resumes
+    from a checkpoint: each key's records from its own head there, the sales from the head of sales there; one it
+    cannot carry on from is read from the start (and says why), one the chain contradicts fails
 - `poster/` - a poster (its own package; dependency `viem`). Takes entries from tills and, through an open
   endpoint, from holders; a till signs each request with its own key (the poster holds no till secret) and
   is sure of its share of each batch, so one till's flood holds no other back; posts a batch each timetable window and each booked slot, from keys in rotation, at

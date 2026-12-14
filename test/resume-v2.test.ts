@@ -44,12 +44,18 @@ function resumesEverywhere(j: any): number {
 
 // ------------------------------------------------------------------ the named cases of the vectors
 
-test("every named resume case gives what the full read of its whole input gives", () => {
+test("every named resume case gives what the full read of its whole input gives (or, given part of it, what it names)", () => {
+  let partial = 0;
   for (const c of resumeCases) {
     const { state, input, whole } = c.build();
     const resumed = read(input, state);
-    assert.equal(resumeDiffers(asJson(read(whole)), asJson(resumed), state.count), null, c.name);
+    if (whole === null) {
+      partial++;
+      assert.ok(c.expect, c.name);
+      assert.equal(c.expect(asJson(resumed), state), null, c.name);
+    } else assert.equal(resumeDiffers(asJson(read(whole)), asJson(resumed), state.count), null, c.name);
   }
+  assert.ok(partial > 0);
 });
 
 test("every named refusal has the outcome it names, for the reason it names", () => {

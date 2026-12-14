@@ -38,7 +38,13 @@ import {
   type ReadResultV2,
   type SalesHead,
   type SeatSale,
+  openCheckpointV2,
+  sealCheckpointV2,
+  type CheckpointBinding,
+  type CheckpointV2,
 } from "../../src/index.ts";
+import { readResultV2ToJson, readerStateV2ToJson } from "../../scripts/lib/json-v2.ts";
+import { resumeDiffers } from "../../scripts/lib/cut-v2.ts";
 import {
   SOLD_TOPIC,
   SyncError,
@@ -1101,4 +1107,254 @@ test("failures before or instead of logs: too many sales, operators that give no
   assert.equal(callsTo(otherHalf.b(), "soldBlocks(bytes32,uint32,uint32)") + logRequests(otherHalf.b()).length, 0);
   // The door passes the limits on: too many sales fails the door's sync too.
   await fails(syncDoorV2(ops(), await pinsOf(ev), ev.claim.secret, 0n, { seatSales: { maxSales: 5 } }), "too-many-sales");
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// A door's sync resumed from its checkpoint.
+
+const DEVICE = testBytes32("seat-sync/device-secret");
+const bindingOf = (pins: DoorPins): CheckpointBinding => ({
+  chainId: pins.chainId,
+  pool: pins.pool,
+  registry: pins.registry,
+  eventKey: pins.eventKey,
+  N: pins.N,
+  root: pins.root,
+});
+/** The checkpoint as a device keeps it: sealed, then opened. */
+async function kept(c: CheckpointV2, pins: DoorPins, claimSecret: Bytes): Promise<CheckpointV2> {
+  const opened = await openCheckpointV2(await sealCheckpointV2(c, bindingOf(pins), DEVICE, claimSecret), bindingOf(pins), DEVICE, claimSecret);
+  assert.ok(opened);
+  return opened;
+}
+const stateJson = (c: CheckpointV2 | null) =>
+  c === null ? null : { pinned: readerStateV2ToJson(c.pinned), shown: c.shown === null ? null : readerStateV2ToJson(c.shown) };
+/** Each ownRecords request: the key and the first of its own batches asked for. */
+const ownAsks = (reqs: Req[]) =>
+  reqs
+    .filter((r) => isCall(r, "ownRecords(address,uint48,uint48)"))
+    .map((r) => {
+      const d = String(r.params[0].data);
+      return [("0x" + d.slice(10 + 24, 10 + 64)).toLowerCase(), Number(BigInt("0x" + d.slice(10 + 64, 10 + 128)))] as [string, number];
+    });
+
+/** The resumed sync gives what a sync from the start gives: both reads, the checkpoint to keep, and every verdict. */
+function sameAsFull(resumed: Awaited<ReturnType<typeof syncDoorV2>>, full: Awaited<ReturnType<typeof syncDoorV2>>, count: number, codes: Bytes[], now: bigint) {
+  assert.equal(resumeDiffers(readResultV2ToJson(full.view.read), readResultV2ToJson(resumed.view.read), count), null);
+  assert.equal(resumeDiffers(readResultV2ToJson(full.view.snapshot.read), readResultV2ToJson(resumed.view.snapshot.read), count), null);
+  assert.deepEqual(stateJson(resumed.checkpoint), stateJson(full.checkpoint));
+  assert.deepEqual(resumed.checkpoint!.sales, full.checkpoint!.sales);
+  for (const code of codes) assert.equal(says(resumed.view, code, now), says(full.view, code, now));
+}
+
+test("resume: a door's sync carries on from its checkpoint, reads only what came after it, and gives what a sync from the start gives", async () => {
+  const ev = await eventOn("door-resume");
+  const claim = claimOf(ev, 3, K.holderA.addr);
+  await postBatch(POSTER, [claim.entry]); // batch 0
+  const p1 = bought(ev, [12], [K.holderB]);
+  await buy(ev, p1);
+  await postBatch(POSTER); // batch 1
+  await a.finalise();
+  const pins = await pinsOf(ev);
+  const t1 = (await a.time()) + 5n;
+  const d1 = await syncDoorV2(ops(), pins, ev.claim.secret, t1);
+  assert.equal(d1.restarted, null);
+  const c1 = d1.checkpoint!;
+  assert.equal(c1.pinned.count, 2);
+  assert.equal(c1.pinned.atBlock, d1.block.number);
+  assert.equal(c1.shown, null);
+  assert.deepEqual(c1.sales, d1.salesHead);
+  // Every key the sync read, at its own head: the account's key, the poster, and the owners of 3 and 12.
+  assert.deepEqual(
+    c1.posters.map((p) => [toHex(p.key), p.count]),
+    [
+      [ORG.addr, 0],
+      [POSTER.addr, 2],
+      [K.holderA.addr, 0],
+      [K.holderB.addr, 0],
+    ]
+      .map(([k, n]) => [toHex(k as Bytes), n])
+      .sort((x, y) => (x[0]! < y[0]! ? -1 : 1)),
+  );
+  const cp = await kept(c1, pins, ev.claim.secret);
+
+  // After it: A gives slot 3 to C in a batch of A's own, C buys seat 14, B gives seat 12 to A, and a poster's batch.
+  const giftA = buildMove(CTX, ev.eventKey, claim.secret, { n: 0, v: 0 }, { newOwner: K.holderC.addr, ref: testBytes32("resume/gift/3") }, K.holderA.priv);
+  await postBatch(K.holderA, [giftA]); // batch 2
+  const p2 = bought(ev, [14], [K.holderC]);
+  await buy(ev, p2);
+  const seat = seatSecret(CTX, ev.eventKey, TEST_BOOK, 12, p1.oneTime.public, p1.oneTime.secret, ev.claim.public)!;
+  const giftB = buildMove(CTX, ev.eventKey, seat, { n: 0, v: 0 }, { newOwner: K.holderA.addr, ref: testBytes32("resume/gift/12") }, K.holderB.priv);
+  await postBatch(K.holderB, [giftB]); // batch 3
+  await postBatch(POSTER); // batch 4
+  await a.finalise();
+  const t2 = (await a.time()) + 5n;
+  const w = watched();
+  const d2 = await syncDoorV2(w.ops, pins, ev.claim.secret, t2, { checkpoint: cp });
+  const full = await syncDoorV2(ops(), pins, ev.claim.secret, t2);
+  assert.equal(d2.restarted, null);
+  const codes = [qr(ev, 3, K.holderC), qr(ev, 3, K.holderA), qr(ev, 12, K.holderA), qr(ev, 12, K.holderB), qr(ev, 14, K.holderC)];
+  sameAsFull(d2, full, 2, codes, t2);
+  assert.equal(says(d2.view, qr(ev, 3, K.holderC), t2), "admit/on-chain");
+  assert.equal(says(d2.view, qr(ev, 12, K.holderA), t2), "admit/on-chain");
+  assert.equal(says(d2.view, qr(ev, 14, K.holderC), t2), "admit/on-chain");
+
+  // What it read: no batch before the checkpoint's count, only the sales after its head, and each key's records from
+  // its own head there (C, new, from its start).
+  assert.deepEqual(
+    d2.sync.batches.map((b) => b.index),
+    [2, 3, 4],
+  );
+  assert.deepEqual(
+    d2.sync.seats!.sales.map((s) => s.index),
+    [1],
+  );
+  const held = new Map(c1.posters.map((p) => [toHex(p.key), p.count]));
+  const asks = ownAsks(w.a());
+  assert.ok(asks.length > 0);
+  for (const [key, from] of asks) assert.equal(from, held.get(key as any) ?? 0, key);
+  assert.deepEqual(asks.map(([key]) => key).sort(), [toHex(POSTER.addr), toHex(K.holderA.addr), toHex(K.holderB.addr)].sort());
+  // C, new, has posted nothing: its head is read (and kept), no record asked for.
+  assert.deepEqual(
+    d2.checkpoint!.posters.filter((x) => toHex(x.key) === toHex(K.holderC.addr)).map((x) => x.count),
+    [0],
+  );
+  // The checkpoint it leaves carries on too: nothing new, nothing read but the heads.
+  const c2 = await kept(d2.checkpoint!, pins, ev.claim.secret);
+  const t3 = (await a.time()) + 5n;
+  const quiet = watched();
+  const d3 = await syncDoorV2(quiet.ops, pins, ev.claim.secret, t3, { checkpoint: c2 });
+  assert.equal(d3.restarted, null);
+  sameAsFull(d3, await syncDoorV2(ops(), pins, ev.claim.secret, t3), 5, codes, t3);
+  assert.deepEqual(d3.sync.batches, []);
+  assert.deepEqual(d3.sync.seats!.sales, []);
+  assert.equal(logRequests([...quiet.a(), ...quiet.b()]).length, 0);
+});
+
+test("resume: what the sync cannot carry on from is read from the start and says why; what the chain contradicts fails", async () => {
+  // Version 0 sells no class through the book: the first sync reads no sales, though seat 12 is sold before it.
+  const ev = await eventOn("door-restart", { firstPay: PAY_MODE.HIDDEN_CLAIM });
+  const p = bought(ev, [12], [K.holderB]);
+  await buy(ev, p);
+  await postBatch(POSTER); // batch 0
+  await a.finalise();
+  const pins = await pinsOf(ev);
+  const t1 = (await a.time()) + 5n;
+  const d1 = await syncDoorV2(ops(), pins, ev.claim.secret, t1);
+  const c1 = d1.checkpoint!;
+  assert.equal(c1.pinned.book, null);
+  assert.equal(c1.sales, null);
+  // Resumed as it is: nothing new.
+  assert.equal((await syncDoorV2(ops(), pins, ev.claim.secret, t1, { checkpoint: c1 })).restarted, null);
+
+  // The chain contradicting it: shown, never replaced by a read from the start.
+  const at = (f: (c: CheckpointV2) => CheckpointV2) => syncDoorV2(ops(), pins, ev.claim.secret, t1, { checkpoint: f(structuredClone(c1)) });
+  const flip = (b: Bytes) => b.map((x, k) => (k === 0 ? x ^ 1 : x));
+  await fails(
+    at((c) => ({ ...c, pinned: { ...c.pinned, claimKey: flip(c.pinned.claimKey) } })),
+    "checkpoint-contradicted",
+    "another claim key",
+  );
+  await fails(
+    at((c) => ({ ...c, pinned: { ...c.pinned, versions: [{ ...c.pinned.versions[0]!, pin: flip(c.pinned.versions[0]!.pin) }] } })),
+    "checkpoint-contradicted",
+    "version 0 differs",
+  );
+  await fails(
+    at((c) => ({ ...c, pinned: { ...c.pinned, count: 2 } })),
+    "checkpoint-contradicted",
+    "fewer batches",
+  );
+  await fails(
+    at((c) => ({ ...c, pinned: { ...c.pinned, atBlock: c.pinned.atBlock + 1n } })),
+    "checkpoint-contradicted",
+    "earlier block",
+  );
+  // A key's records that do not continue from its head there: the posters' read's own failures.
+  const posterAt = c1.posters.findIndex((x) => toHex(x.key) === toHex(POSTER.addr));
+  await fails(
+    at((c) => ({ ...c, posters: c.posters.map((x, k) => (k === posterAt ? { ...x, count: x.count + 1 } : x)) })),
+    "head-below-checkpoint",
+  );
+  await postBatch(POSTER); // batch 1
+  await a.finalise();
+  const t2 = (await a.time()) + 5n;
+  await fails(
+    syncDoorV2(ops(), pins, ev.claim.secret, t2, {
+      checkpoint: { ...c1, posters: c1.posters.map((x, k) => (k === posterAt ? { ...x, fingerprint: flip(x.fingerprint) } : x)) },
+    }),
+    "own-records-do-not-reach-head",
+  );
+  // A checkpoint of another event than the pass pins: the caller's mistake, not the chain's.
+  await assert.rejects(syncDoorV2(ops(), pins, ev.claim.secret, t2, { checkpoint: { ...c1, pinned: { ...c1.pinned, N: N + 1 } } }), /another event than the pass pins/);
+
+  // Version 1 sells class 2 through the book: now the sales are read, the one before the checkpoint too (judged
+  // under version 0: never a ticket), so they come from a book where its read had none. Read from the start, and it
+  // says why.
+  await registryCall(a, ACCOUNT.addr, "update", [toHex(ev.eventKey), toHex(termsOf(ev))]); // version 1, from batch 2
+  await postBatch(POSTER); // batch 2
+  const p2 = bought(ev, [14], [K.holderC]);
+  await buy(ev, p2); // under version 1
+  await a.finalise();
+  const pins2 = await pinsOf(ev);
+  const t3 = (await a.time()) + 5n;
+  const d3 = await syncDoorV2(ops(), pins2, ev.claim.secret, t3, { checkpoint: c1 });
+  assert.match(d3.restarted!, /another seat book/);
+  const full = await syncDoorV2(ops(), pins2, ev.claim.secret, t3);
+  assert.deepEqual(stateJson(d3.checkpoint), stateJson(full.checkpoint));
+  assert.deepEqual(d3.sync.batches, full.sync.batches);
+  assert.deepEqual(
+    d3.view.read.sales.map((s) => [s.slot, s.verdict]),
+    [
+      [12, "not-seated"],
+      [14, "ticket"],
+    ],
+  );
+  assert.equal(says(d3.view, qr(ev, 12, K.holderB), t3), "refuse/no-ticket");
+  assert.equal(says(d3.view, qr(ev, 14, K.holderC), t3), "admit/on-chain");
+  // The checkpoint it leaves names the book and its head of sales, and carries on.
+  assert.deepEqual(d3.checkpoint!.sales, { count: 2, fingerprint: d3.salesHead!.fingerprint });
+  const d4 = await syncDoorV2(ops(), pins2, ev.claim.secret, t3, { checkpoint: d3.checkpoint });
+  assert.equal(d4.restarted, null);
+  assert.deepEqual(d4.sync.seats!.sales, []);
+});
+
+test("resume: the pins carry on from the read they continue; a pass that accepts part of what it showed reads from the start", async () => {
+  const ev = await eventOn("door-pins", { seated: false });
+  const claim = claimOf(ev, 3, K.holderA.addr);
+  await postBatch(POSTER, [claim.entry]); // batch 0
+  await registryCall(a, ACCOUNT.addr, "update", [toHex(ev.eventKey), toHex(termsOf(ev, { claimsLocked: true }))]); // version 1, from batch 1
+  const gift = buildMove(CTX, ev.eventKey, claim.secret, { n: 0, v: 0 }, { newOwner: K.holderC.addr, ref: testBytes32("pins/gift") }, K.holderA.priv);
+  await postBatch(K.holderA, [gift]); // batch 1
+  await registryCall(a, ACCOUNT.addr, "update", [toHex(ev.eventKey), toHex(termsOf(ev))]); // version 2, from batch 2
+  await postBatch(POSTER); // batch 2
+  await a.finalise();
+  const t = (await a.time()) + 5n;
+  const pins1 = await pinsOf(ev, 1);
+  const d1 = await syncDoorV2(ops(), pins1, ev.claim.secret, t);
+  const c1 = d1.checkpoint!;
+  assert.equal(c1.pinned.versions.length, 1);
+  assert.equal(c1.shown!.versions.length, 3);
+  const codes = [qr(ev, 3, K.holderA), qr(ev, 3, K.holderC)];
+  // The same pass: both reads carry on.
+  assert.equal((await syncDoorV2(ops(), pins1, ev.claim.secret, t, { checkpoint: c1 })).restarted, null);
+  // A pass that accepts everything shown: the pinned read carries on from the shown one.
+  await postBatch(POSTER); // batch 3
+  await a.finalise();
+  const t2 = (await a.time()) + 5n;
+  const all = await pinsOf(ev);
+  const dAll = await syncDoorV2(ops(), all, ev.claim.secret, t2, { checkpoint: c1 });
+  assert.equal(dAll.restarted, null);
+  sameAsFull(dAll, await syncDoorV2(ops(), all, ev.claim.secret, t2), 3, codes, t2);
+  // A pass that accepts version 1 and not 2: neither read is the one the pins continue.
+  const part = await pinsOf(ev, 2);
+  const dPart = await syncDoorV2(ops(), part, ev.claim.secret, t2, { checkpoint: c1 });
+  assert.match(dPart.restarted!, /accepts part of what it showed/);
+  const fullPart = await syncDoorV2(ops(), part, ev.claim.secret, t2);
+  assert.deepEqual(stateJson(dPart.checkpoint), stateJson(fullPart.checkpoint));
+  // The chain contradicting the read of everything shown surfaces first, also when the pins then send the pinned
+  // read back to the start.
+  const tampered = structuredClone(c1);
+  tampered.shown!.versions[2]!.pin = tampered.shown!.versions[2]!.pin.map((x, k) => (k === 0 ? x ^ 1 : x));
+  await fails(syncDoorV2(ops(), part, ev.claim.secret, t2, { checkpoint: tampered }), "checkpoint-contradicted", "version 2 differs");
 });

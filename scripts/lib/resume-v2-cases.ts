@@ -134,8 +134,13 @@ function pendingStop(): any {
 export interface ResumeCase {
   name: string;
   about: string;
-  /** The state, the resumed read's input, and the whole input whose full read it must equal. */
-  build: () => { state: any; input: any; whole: any };
+  /**
+   * The state, the resumed read's input, and the whole input whose full read it must equal; whole is null when the
+   * input leaves keys' batches out (a resumed read needs less than a full read, and later), and then `expect` says
+   * what must hold of the result (JSON): null when it does, else what does not.
+   */
+  build: () => { state: any; input: any; whole: any | null };
+  expect?: (result: any, state: any) => string | null;
 }
 
 const at = (whole: any, X: bigint, late = false) => {
@@ -216,6 +221,24 @@ export const resumeCases: ResumeCase[] = [
     build: () => at(pendingStop(), 3n),
   },
   {
+    name: "resume/listed-key-uncovered",
+    about:
+      "the owners' chain cut at block 3, given the account key's batches only: the listed poster is needed from the state's count on, never from where its version lists it, and the read leaves no checkpoint",
+    build: () => {
+      const { j } = ownersChain();
+      const state = checkpointAt(j, 3n);
+      const input = restAfter(j, state);
+      const given = [hex(W.issuer.addr)];
+      input.covered = given;
+      input.batches = input.batches.filter((b: any) => given.includes(b.poster));
+      return { state, input, whole: null };
+    },
+    expect: (r, state) =>
+      r.uncoveredFrom === state.count && r.needPosters.includes(hex(W.poster1.addr)) && r.resume === null
+        ? null
+        : `uncoveredFrom ${r.uncoveredFrom} (state count ${state.count}), needPosters ${r.needPosters}, resume ${r.resume === null ? "null" : "set"}`,
+  },
+  {
     name: "resume/class-unsupported-at-count",
     about: "a class this reader cannot read from the state's count: held in the version list, not among its unsupported classes (from < count only)",
     build: () => at(classLater(), 3n),
@@ -279,11 +302,13 @@ const contradiction = (name: string, about: string, message: RegExp, build: () =
   message,
   build,
 });
-const never = (name: string, about: string, edit: (s: any) => void, X = 4n): ResumeRefusal => ({
+const escaped = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** `reason`: the whole of what the TypeScript reader names after "never writes: ". */
+const never = (name: string, about: string, reason: string, edit: (s: any) => void, X = 4n): ResumeRefusal => ({
   name: `resume-refuse/state-${name}`,
   about: `a state no reader writes: ${about}`,
   outcome: "contradiction",
-  message: NEVER,
+  message: new RegExp(`${NEVER.source}: ${escaped(reason)}$`),
   build: seated(X, false, (s) => edit(s)),
 });
 
@@ -337,6 +362,7 @@ export const resumeRefusals: ResumeRefusal[] = [
   })),
   contradiction("key-gone", "a key the state holds is not in the input", /account key it holds is gone/, seated(7n, false, (s, x) => (x.event.keys = [x.event.keys[0]]))),
   contradiction("key-differs", "a held key that is another key", /account key 1 differs/, seated(7n, false, (s, x) => (x.event.keys[1].key = hex(W.stranger.addr)))),
+  contradiction("key-moved", "a held key, the same key from another batch", /account key 0 differs/, seated(7n, false, (s, x) => (x.event.keys[0].fromBatch = 1))),
   contradiction("key-inserted", "a key from below the state's count inserted among the held ones", /account key 1 differs/, seated(7n, false, (s, x) => x.event.keys.splice(1, 0, { key: hex(W.stranger.addr), fromBatch: 4 }))),
   contradiction("key-new-before-count", "a key the state does not hold, from below its count", /account key 1 is not in it/, seated(7n, true, (s, x) => (x.event.keys[1].fromBatch = 4))),
   contradiction("cancel-before-count", "cancelled from below the state's count, the state not cancelled", /cancel/, seated(7n, false, (s, x) => ((x.event.cancelled = true), (x.event.cancelledFromBatch = 4)))),
@@ -396,55 +422,87 @@ export const resumeRefusals: ResumeRefusal[] = [
       return { state, input: restAfter(without, state) };
     },
   },
-  // A state no reader writes.
-  never("pool-length", "pool of 19 bytes", (s) => (s.pool = s.pool.slice(0, -2))),
-  never("claim-key-length", "claimKey of 31 bytes", (s) => (s.claimKey = s.claimKey.slice(0, -2))),
-  never("n-negative", "N -1", (s) => (s.N = -1)),
-  never("n-fraction", "N 1.5", (s) => (s.N = 1.5)),
-  never("count-negative", "count -1", (s) => (s.count = -1)),
-  never("at-block-negative", "atBlock -1", (s) => (s.atBlock = "-1")),
-  never("book-length", "book of 19 bytes", (s) => (s.book = s.book.slice(0, -2))),
-  never("no-version", "no version", (s) => (s.versions = [])),
-  never("verdict-missing", "no verdict for a version below its count", (s) => (s.versions[0].verdict = null)),
-  never("verdict-unsupported", "verdict unsupported below its count (that read would have stopped)", (s) => (s.versions[0].verdict = "unsupported")),
-  never("verdict-at-count", "a verdict for a version at its count", (s) => (s.versions[1].verdict = "valid"), 7n),
-  never("block-at-count", "a block for a version at its count", (s) => (s.versions[1].block = "8"), 7n),
-  never("block-missing", "no block for a version below its count, with a book", (s) => (s.versions[0].block = null)),
-  never("block-after", "a version's block after its atBlock", (s) => (s.versions[0].block = "5")),
-  never("first-version-after-count", "the first version starts after its count", (s) => (s.versions[0].fromBatch = 4)),
-  never("versions-out-of-order", "versions from batch 2 then 0", (s) => (s.versions = [{ ...s.versions[0], fromBatch: 2 }, s.versions[0]])),
-  never("keys-out-of-order", "keys from batch 1 then 0", (s) => (s.keys = [{ ...s.keys[0], fromBatch: 1 }, { ...s.keys[0], fromBatch: 0 }])),
-  never("cancelled-not-boolean", "cancelled not true or false", (s) => (s.cancelled = "yes")),
-  never("cancelled-from-negative", "cancelledFromBatch -1", (s) => (s.cancelledFromBatch = -1)),
-  never("unsupported-class-at-count", "an unsupported class from its count", (s) => (s.unsupportedClasses = [{ id: 2, from: 3 }])),
-  never("unsupported-class-twice", "an unsupported class listed twice", (s) => (s.unsupportedClasses = [{ id: 2, from: 0 }, { id: 2, from: 0 }])),
-  never("sale-not-read", "a sale with verdict not-read", (s) => (s.sales[1].verdict = "not-read")),
-  never("sale-verdict-unknown", "a sale with a verdict that is no verdict", (s) => (s.sales[1].verdict = "maybe")),
-  never("sale-seat-twice", "two sales of one seat", (s) => (s.sales[1].slot = s.sales[0].slot)),
-  never("sale-after", "a sale after its atBlock", (s) => (s.sales[1].block = "5")),
-  never("sales-out-of-order", "sales in a descending block order", (s) => (s.sales[0].block = "3")),
-  never("sales-no-book", "sales with no book", (s) => ((s.book = null), s.versions.forEach((v: any) => (v.block = null)))),
-  never("tickets-out-of-order", "tickets not in slot order", (s) => s.tickets.reverse()),
-  never("ticket-outside", "a ticket slot >= N", (s) => (s.tickets[s.tickets.length - 1].slot = s.N)),
-  never("ticket-ref-zero", "a ticket with a zero ref", (s) => (ticket(s, SEAT.hidden4).ref = hex(new Uint8Array(32)))),
-  never("hidden-claim-batch", "a hidden claim from a batch at its count", (s) => (ticket(s, SEAT.hidden4).claimBatch = 3)),
-  never("hidden-claim-place", "a hidden claim at place 25", (s) => (ticket(s, SEAT.hidden4).claimPlace = 25)),
-  never("hidden-claim-sold", "a hidden claim with a sale block and no sale", (s) => (ticket(s, SEAT.hidden4).saleBlock = "2")),
-  never("sold-claim-batch", "a sale's ticket with a claim batch", (s) => (ticket(s, SEAT.seat).claimBatch = 0)),
-  never("sold-other-block", "a sale's ticket with another block than its sale's", (s) => (ticket(s, SEAT.seat).saleBlock = "1")),
-  never("sale-ticket-missing", "a ticket verdict with no ticket", (s) => (s.tickets = s.tickets.filter((t: any) => t.slot !== SEAT.seat))),
-  never("owned-zero", "an owned ticket with owner zero", (s) => (ticket(s, SEAT.seat).state.owner = hex(new Uint8Array(20)))),
-  never("void-owned", "a void ticket with an owner", (s) => (ticket(s, SEAT.seat).state.status = "void")),
-  never("void-moved", "a void ticket with v 1", (s) => (ticket(s, SEAT.hidden4).state.v = 1), 9n),
-  never("void-flags", "a void ticket with flags 1", (s) => (ticket(s, SEAT.hidden4).state.flags = 1), 9n),
-  never("returned-owner", "a returned ticket whose owner is not RETURN", (s) => (ticket(s, SEAT.seat).state.status = "returned")),
-  never("status-unknown", "a ticket status that is no status", (s) => (ticket(s, SEAT.seat).state.status = "lost")),
-  never("flags-wide", "flags 256", (s) => (ticket(s, SEAT.seat).state.flags = 256)),
-  never("flags-reserved", "an owned ticket with a reserved flag", (s) => (ticket(s, SEAT.seat).state.flags = 2)),
-  never("last-touch-at-count", "a last touch at its count", (s) => (ticket(s, SEAT.seat).lastTouch = 3)),
-  never("misses-over", "misses above the allowance", (s) => (ticket(s, SEAT.seat2).misses = OWNER_ALLOWANCE + 1)),
-  never("misses-negative", "misses -1", (s) => (ticket(s, SEAT.seat2).misses = -1)),
-  never("misses-not-owned", "misses on a void ticket", (s) => (ticket(s, SEAT.hidden4).misses = 1), 9n),
+  // A state no reader writes. Each names the TypeScript reader's reason: another check catching the same state would
+  // hide a check that is gone.
+  never("chain-id-negative", "chainId -1", "chainId", (s) => (s.chainId = "-1")),
+  never("pool-length", "pool of 19 bytes", "a binding field of the wrong size", (s) => (s.pool = s.pool.slice(0, -2))),
+  never("claim-key-length", "claimKey of 31 bytes", "a binding field of the wrong size", (s) => (s.claimKey = s.claimKey.slice(0, -2))),
+  never("n-negative", "N -1", "N, count or atBlock", (s) => (s.N = -1)),
+  never("n-fraction", "N 1.5", "N, count or atBlock", (s) => (s.N = 1.5)),
+  never("count-negative", "count -1", "N, count or atBlock", (s) => (s.count = -1)),
+  never("at-block-negative", "atBlock -1", "N, count or atBlock", (s) => (s.atBlock = "-1")),
+  never("book-length", "book of 19 bytes", "the seat book", (s) => (s.book = s.book.slice(0, -2))),
+  never("no-version", "no version", "no version", (s) => (s.versions = [])),
+  never("verdict-missing", "no verdict for a version below its count", "version 0's verdict", (s) => (s.versions[0].verdict = null)),
+  never(
+    "verdict-unsupported",
+    "verdict unsupported below its count (that read would have stopped)",
+    "version 0's verdict",
+    (s) => (s.versions[0].verdict = "unsupported"),
+  ),
+  never("verdict-at-count", "a verdict for a version at its count", "version 1's verdict", (s) => (s.versions[1].verdict = "valid"), 7n),
+  never("block-at-count", "a block for a version at its count", "version 1's block", (s) => (s.versions[1].block = "8"), 7n),
+  never("block-missing", "no block for a version below its count, with a book", "version 0's block", (s) => (s.versions[0].block = null)),
+  never("block-after", "a version's block after its atBlock", "version 0's block", (s) => (s.versions[0].block = "5")),
+  never(
+    "first-version-after-count",
+    "the first version starts after its count (not judged, no block: as one at its count would be)",
+    "a count below the event's first batch",
+    (s) => Object.assign(s.versions[0], { fromBatch: 4, verdict: null, block: null }),
+  ),
+  never("versions-out-of-order", "versions from batch 2 then 0", "version 1", (s) => (s.versions = [{ ...s.versions[0], fromBatch: 2 }, s.versions[0]])),
+  never("keys-out-of-order", "keys from batch 1 then 0", "account key 1", (s) => (s.keys = [{ ...s.keys[0], fromBatch: 1 }, { ...s.keys[0], fromBatch: 0 }])),
+  never("cancelled-not-boolean", "cancelled not true or false", "the cancel", (s) => (s.cancelled = "yes")),
+  never("cancelled-from-negative", "cancelledFromBatch -1", "the cancel", (s) => (s.cancelledFromBatch = -1)),
+  never("unsupported-class-at-count", "an unsupported class from its count", "an unsupported class", (s) => (s.unsupportedClasses = [{ id: 2, from: 3 }])),
+  never(
+    "unsupported-class-twice",
+    "an unsupported class listed twice",
+    "an unsupported class",
+    (s) => (s.unsupportedClasses = [
+      { id: 2, from: 0 },
+      { id: 2, from: 0 },
+    ]),
+  ),
+  never("sale-not-read", "a sale with verdict not-read", "the verdict of the sale of seat 1", (s) => (s.sales[1].verdict = "not-read")),
+  never("sale-verdict-unknown", "a sale with a verdict that is no verdict", "the verdict of the sale of seat 1", (s) => (s.sales[1].verdict = "maybe")),
+  never("sale-seat-twice", "two sales of one seat", "a sale", (s) => (s.sales[1].slot = s.sales[0].slot)),
+  never("sale-after", "a sale after its atBlock", "a sale", (s) => (s.sales[1].block = "5")),
+  never("sales-out-of-order", "sales in a descending block order", "a sale", (s) => (s.sales[0].block = "3")),
+  never("sales-no-book", "sales with no book", "sales with no seat book", (s) => ((s.book = null), s.versions.forEach((v: any) => (v.block = null)))),
+  never("tickets-out-of-order", "tickets not in slot order", "ticket slots: not ascending, or outside the event", (s) => s.tickets.reverse()),
+  never("ticket-outside", "a ticket slot >= N", "ticket slots: not ascending, or outside the event", (s) => (s.tickets[s.tickets.length - 1].slot = s.N)),
+  never("ticket-ref-zero", "a ticket with a zero ref", "ticket 12", (s) => (ticket(s, SEAT.hidden4).ref = hex(new Uint8Array(32)))),
+  never("hidden-claim-batch", "a hidden claim from a batch at its count", "ticket 12's claim batch", (s) => (ticket(s, SEAT.hidden4).claimBatch = 3)),
+  never("hidden-claim-place", "a hidden claim at place 25", "ticket 12's claim place", (s) => (ticket(s, SEAT.hidden4).claimPlace = 25)),
+  never(
+    "hidden-claim-of-sold-seat",
+    "a hidden claim of a seat whose sale made a ticket",
+    "ticket 0: a sale made it, yet it is a hidden claim",
+    (s) => Object.assign(ticket(s, SEAT.seat), { saleBlock: null, claimBatch: 0, claimPlace: 1 }),
+  ),
+  never("hidden-claim-sold", "a hidden claim with a sale block and no sale", "ticket 12: not the ticket of its sale", (s) => (ticket(s, SEAT.hidden4).saleBlock = "2")),
+  never("sold-claim-batch", "a sale's ticket with a claim batch", "ticket 0: not the ticket of its sale", (s) => (ticket(s, SEAT.seat).claimBatch = 0)),
+  never("sold-other-block", "a sale's ticket with another block than its sale's", "ticket 0: not the ticket of its sale", (s) => (ticket(s, SEAT.seat).saleBlock = "1")),
+  never(
+    "sale-ticket-missing",
+    "a ticket verdict with no ticket",
+    "the ticket of the sale of seat 0",
+    (s) => (s.tickets = s.tickets.filter((t: any) => t.slot !== SEAT.seat)),
+  ),
+  never("owned-zero", "an owned ticket with owner zero", "ticket 0's state", (s) => (ticket(s, SEAT.seat).state.owner = hex(new Uint8Array(20)))),
+  never("void-owned", "a void ticket with an owner", "ticket 0's state", (s) => (ticket(s, SEAT.seat).state.status = "void")),
+  never("void-moved", "a void ticket with v 1", "ticket 12's state", (s) => (ticket(s, SEAT.hidden4).state.v = 1), 9n),
+  never("void-flags", "a void ticket with flags 1", "ticket 12's state", (s) => (ticket(s, SEAT.hidden4).state.flags = 1), 9n),
+  never("unclaimed", "a held ticket that is unclaimed (owner zero, v 0, flags 0)", "ticket 12's state", (s) => (ticket(s, SEAT.hidden4).state.status = "unclaimed"), 9n),
+  never("returned-owner", "a returned ticket whose owner is not RETURN", "ticket 0's state", (s) => (ticket(s, SEAT.seat).state.status = "returned")),
+  never("status-unknown", "a ticket status that is no status", "ticket 0's state", (s) => (ticket(s, SEAT.seat).state.status = "lost")),
+  never("flags-wide", "flags 256", "ticket 0's state", (s) => (ticket(s, SEAT.seat).state.flags = 256)),
+  never("flags-reserved", "an owned ticket with a reserved flag", "ticket 0's state", (s) => (ticket(s, SEAT.seat).state.flags = 2)),
+  never("last-touch-at-count", "a last touch at its count", "ticket 0's last touch", (s) => (ticket(s, SEAT.seat).lastTouch = 3)),
+  never("misses-over", "misses above the allowance", "ticket 1's allowance", (s) => (ticket(s, SEAT.seat2).misses = OWNER_ALLOWANCE + 1)),
+  never("misses-negative", "misses -1", "ticket 1's allowance", (s) => (ticket(s, SEAT.seat2).misses = -1)),
+  never("misses-not-owned", "misses on a void ticket", "ticket 12's allowance", (s) => (ticket(s, SEAT.hidden4).misses = 1), 9n),
 ];
 
 // ------------------------------------------------------------------ the vector file's part
