@@ -33,6 +33,7 @@ import { sign } from "viem/accounts";
 import { p256 } from "@noble/curves/nist.js";
 import {
   H,
+  RETURN_ADDRESS,
   SALES_START,
   SEAT_BOOK_SMALL_ORDER_KEYS,
   X25519_SMALL_ORDER_U,
@@ -312,6 +313,7 @@ const seatSalesText =
       account: toHex(SB_ACCOUNT),
       salt: toHex(SB_SALT),
       eventKey: toHex(SB_EVENT),
+      returnAddress: toHex(RETURN_ADDRESS),
       seats: SB_SEATS,
       maxGroup: SB_MAX_GROUP,
       purchases: sbPurchases,

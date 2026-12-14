@@ -6,6 +6,7 @@
   "account": "0xda6a260c449c5c34da83e3efeb0b09ea8a1bbfbd",
   "salt": "0x5ba570fde34bec7002e94f1603e92a3433258f8acf2e70e8ee6ac054f824e195",
   "eventKey": "0xf920bc671e87e9cc541f7722254259266ccdd6cb1ad0078169ca8353399d06f5",
+  "returnAddress": "0x97737585ff200596a8d1118c78388eee918db445",
   "seats": 40,
   "maxGroup": 4,
   "purchases": [
