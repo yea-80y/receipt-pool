@@ -884,7 +884,9 @@ test("seat sales that are not what a seat book gives are refused", () => {
   assert.throws(() => ok([{ ...s!.sale, block: -1n }]), /block number/);
   assert.throws(() => ok([{ ...s!.sale, owner: A.a.slice(1) }]), /sale owner/);
   assert.throws(() => ok([{ ...s!.sale, ref: REF.slice(1) }]), /sale ref/);
-  assert.throws(() => ok([{ ...s!.sale, keyPart: REF.slice(1) }]), /key part/);
+  assert.throws(() => ok([{ ...s!.sale, keyPart: REF.slice(1) }]), /sale key part/);
+  // Also for a sale that is dead before its key part would be opened.
+  assert.throws(() => ok([{ ...s!.sale, slot: 2 ** 32 - 1, keyPart: REF.slice(1) }]), /sale key part/);
   assert.throws(() => ok([s!.sale], { book: BOOK.slice(1) }), /seat book/);
   assert.throws(() => ok([s!.sale], { atBlock: -1n }), /block number/);
   // Batches: a later batch is never in an earlier block; two may share one.
