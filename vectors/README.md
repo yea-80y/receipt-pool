@@ -13,9 +13,12 @@ durations in seconds, schema numbers, secp256k1 scalars) are decimal strings; sm
 | `derivations.json` | event key, slot secrets, slotHash, leaves, pad leaves, root, every slot path, holder and organiser tags, the leaf list, tree depth at the edges (N = 1, 2, 3, 4, 5, 8, 9, 1024, 1025, 65536, 2^32 - 1); one slot's class id uses all four bytes and its attrs bytes 4-31 are not zero |
 | `entries.json` | one entry of each kind: struct hash, digest, signature, plaintext, body key, iv, keystream, the 160 bytes |
 | `signatures.json` | the strict signature rule: valid, both parities, s at n/2 and n/2 + 1, r = 0 / n / n + 1 / off the curve, and so on (`recovered: null` = refused) |
-| `typed-data.json` | `Entry`, `Promise`, `DoorPass`, `DoorPassLive`, `Refuse`: struct hash, digest, signature |
+| `typed-data.json` | `Entry`, `Promise`, `DoorPass`, `DoorPassLive`, `Refuse`, `Paid`, `Post`: struct hash, digest, signature |
+| `classes.json` | class tables (ticket classes as slot ranges): the table's bytes, the class root, the check's verdict with its reason, decoding, and the class of a slot |
+| `terms-v2.json` | TermsV2 encodings and raw byte strings: schema, verdict (valid, unsupported or invalid with its reason) for N = `N` and the class root, and the classes this reader does not support |
+| `claims.json` | hidden claims: for each, the buyer's and the reader's values step by step (hidden tag, shared secret, key, keystream, `Paid` digest and signature, plaintext, the 160 bytes), and entries that must not open or must not count, with what the reader returns |
 | `terms.json` | TermsV1 encodings and raw byte strings: schema read from raw bytes, and validity for N = `N` |
-| `batch.json` | a 4,000-byte batch: BMT root, chunk address (the batch root), tag-segment proofs of depth 7, and one whole entry proved by its five segments |
+| `batch.json` | a 4,000-byte batch, bodies first and the 25 tags last: BMT root, chunk address (the batch root), tag-segment proofs of depth 7, whole entries proved by their five segments, and all 25 tags proved together by three hashes |
 | `acc.json` | the stream fingerprint over four batches |
 | `stamps.json` | a timestamp entry and the proof that an item existed by a batch |
 | `qr.json` | ticket QR payloads (94, 202, 102 and 210 bytes: static, with a promise, live, live with a promise) with the base45 text a QR carries, payloads a scanner must refuse, and RFC 9285's own base45 examples |
