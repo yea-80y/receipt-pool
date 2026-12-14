@@ -39,6 +39,8 @@ interface FileConfig {
   schedule?: Partial<Omit<ScheduleConfig, "feeCeilingWei">> & { feeCeilingWei?: string };
   priorityFeeWei?: string;
   gasLimit?: string;
+  /** A post's deadline, in seconds after it is signed (default 600). */
+  deadlineSeconds?: number;
   landTimeoutSeconds?: number;
   resendSeconds?: number;
   tickSeconds?: number;
@@ -79,7 +81,16 @@ async function main() {
     spareToTills: c.spareToTills ?? true,
   };
   const store = Store.open(c.dataDir);
-  const chain = new RpcChain({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, ...(c.sendUrl ? { sendUrl: c.sendUrl } : {}) }, keys);
+  const chain = new RpcChain(
+    {
+      chainId: BigInt(c.chainId),
+      stream: c.stream,
+      operators: c.operators,
+      ...(c.sendUrl ? { sendUrl: c.sendUrl } : {}),
+      ...(c.deadlineSeconds !== undefined ? { deadlineSeconds: c.deadlineSeconds } : {}),
+    },
+    keys,
+  );
   const engine = new Engine(store, chain, cfg);
   await engine.init();
   const server = createServer(

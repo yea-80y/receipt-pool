@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { Door, buildDoorView, keccakString, toHex, type DoorPins, type ReadResult } from "../../src/index.ts";
+import { Door, buildDoorView, toHex, type DoorPins, type ReadResult } from "../../src/index.ts";
 import { SyncError, httpTransport, syncDoor, syncEvent, syncStream, type Operator, type Transport } from "../../src/chain/index.ts";
 import { accChain } from "../../src/stream.ts";
 import { DAY, K, Scenario, TEST_CHAIN_ID, TEST_POOL, TEST_REGISTRY, testAddress, testBytes32 } from "../../scripts/lib/fixtures.ts";
@@ -12,6 +12,7 @@ import { GIFT, baseTerms, claim, move, standard } from "../../scripts/lib/build.
 import { pinsOf, ticket } from "../../scripts/lib/door-cases.ts";
 import { readResultToJson } from "../../scripts/lib/json.ts";
 import { installContracts, replay, startAnvil, type Anvil } from "../../scripts/lib/anvil.ts";
+import { flipLast, isCall, lying, operators, type Req, type Res } from "./operators.ts";
 
 // A fresh chain per test: every scenario starts at the same fixture time.
 let a: Anvil;
@@ -21,29 +22,7 @@ beforeEach(async () => {
 });
 afterEach(() => a?.stop());
 
-const sel = (sig: string) => toHex(keccakString(sig).slice(0, 4));
-type Req = { id: number; method: string; params: any[] };
-type Res = { id: number; result?: unknown };
-
-/** A transport that passes each answer through `change` (which may also replace it by asking the node itself). */
-function lying(url: string, change: (req: Req, result: any, inner: Transport) => unknown | Promise<unknown>): Transport {
-  const inner = httpTransport(url);
-  return {
-    async send(body) {
-      const answer = (await inner.send(body)) as Res[];
-      const reqs = body as Req[];
-      return Promise.all(
-        answer.map(async (r) => ("result" in r ? { ...r, result: await change(reqs[r.id]!, r.result, inner) } : r)),
-      );
-    },
-  };
-}
-const isCall = (req: Req, sig: string) => req.method === "eth_call" && String(req.params[0].data).startsWith(sel(sig));
-const flipLast = (h: string) => h.slice(0, -1) + (h.endsWith("0") ? "1" : "0");
-const ops = (x?: Transport, y?: Transport, noLogs = false): [Operator, Operator] => [
-  { name: "a", transport: x ?? httpTransport(a.url), noLogs },
-  { name: "b", transport: y ?? httpTransport(a.url), noLogs },
-];
+const ops = (x?: Transport, y?: Transport, noLogs = false): [Operator, Operator] => operators(a.url, x, y, noLogs);
 // anvil (as of this writing) crashes on eth_getLogs over a block holding a deposit transaction, so a test with a
 // deposit reads payloads from the batches' blocks.
 const NO_LOGS = true;
