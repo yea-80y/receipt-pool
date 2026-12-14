@@ -27,6 +27,7 @@
     "fixtures:contracts": "node --import tsx scripts/gen-contract-fixtures.ts",
     "fixtures:contracts:check": "node --import tsx scripts/gen-contract-fixtures.ts --check",
     "contracts:test": "cd contracts && forge test",
+    "contracts:test:osaka": "cd contracts && FOUNDRY_PROFILE=osaka forge test",
     "test:chain": "cd contracts && forge build -q && cd .. && node --import tsx --test test/chain/*.test.ts"
   },
   "dependencies": {
