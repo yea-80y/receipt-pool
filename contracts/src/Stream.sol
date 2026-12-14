@@ -73,7 +73,7 @@ contract Stream {
         address signer = ecrecover(digest, uint8(27 + (uint256(vs) >> 255)), r, bytes32(s));
         if (signer == address(0)) revert BadSignature();
         uint256 own = _posters[signer];
-        if (seq != own & COUNT_MASK) revert BadSeq();
+        if (seq != (own & COUNT_MASK)) revert BadSeq();
         _append(signer, own, root);
     }
 
