@@ -2,12 +2,23 @@
 // library itself.
 
 export {
+  OWN_START,
   STREAM_START,
   SyncError,
+  checkOwnPage,
+  foldOwn,
   syncDoor,
   syncEvent,
+  syncPosters,
   syncStream,
   type ChainSync,
+  type IndexedRecord,
+  type OwnFold,
+  type OwnPage,
+  type OwnPoint,
+  type PosterSync,
+  type PostersSync,
+  type PostersSyncOptions,
   type StreamBatchRecord,
   type StreamSync,
   type StreamSyncOptions,
@@ -20,4 +31,12 @@ export {
   type SyncTarget,
 } from "./sync.ts";
 export { RpcError, httpTransport, type Transport } from "./rpc.ts";
-export { AbiError } from "./abi.ts";
+export {
+  AbiError,
+  OWN_FINGERPRINT_SIZE,
+  PAYLOAD_SIZE,
+  POSTED_TOPIC,
+  payloadOfCalldata,
+  postCalldata,
+  postForCalldata,
+} from "./abi.ts";

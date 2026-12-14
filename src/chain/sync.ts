@@ -2,17 +2,21 @@
 // every registry and head answer is asked of both, at the same block hash, and must be byte-identical;
 // records and payloads may come from either (or any other source), because they are checked against the
 // head both agreed on and against the roots. Never takes its time from an RPC: the device clock is an input.
+//
+// The same holds for reading only some posters' batches (syncPosters): each poster's count and fingerprint are
+// asked of both operators at one block, and a poster's records count only once they fold, from a point the reader
+// already trusts, to exactly that pair.
 
-import { equal, type Bytes } from "../bytes.ts";
+import { assertLength, concat, equal, toHex, type Bytes } from "../bytes.ts";
 import { chunkAddress } from "../batch.ts";
-import { keccakString, u256 } from "../hash.ts";
-import { decodeRecords, verifyRecordsFrom } from "../records.ts";
+import { addr, keccak256, u256 } from "../hash.ts";
+import { RECORD_SIZE, decodeRecords, verifyRecordsFrom } from "../records.ts";
 import { CheckpointMismatch, type AccountKey, type EventSnapshot, type RegistryVersion, type StreamBatch } from "../reader.ts";
 import { buildDoorView, type DoorPins, type DoorSync, type DoorView } from "../door.ts";
 import type { BatchRecord } from "../stream.ts";
 import type { Checkpoint } from "../checkpoint.ts";
 import type { SlotOpening } from "../slots.ts";
-import { CALLS, DECODE, AbiError } from "./abi.ts";
+import { CALLS, DECODE, AbiError, OWN_FINGERPRINT_SIZE, PAYLOAD_SIZE, POSTED_TOPIC, payloadOfCalldata } from "./abi.ts";
 import { RpcError, batch, data, hex, hexQuantity, quantity, type Call, type Transport } from "./rpc.ts";
 
 export interface Operator {
@@ -69,10 +73,19 @@ export type SyncFailure =
   | "operators-disagree"
   /** The registry is not this stream's, the event is not registered, or another account holds it. */
   | "not-this-event"
-  /** The stream shows fewer batches than the checkpoint already read. */
+  /** The stream (or a poster) shows fewer batches than the checkpoint already read. */
   | "head-below-checkpoint"
   /** No source gave records that continue from the starting pair to the head. */
-  | "records-do-not-reach-head";
+  | "records-do-not-reach-head"
+  /**
+   * A poster's records as an operator gave them: one names another poster, or its index is not after the one before
+   * it or not below the stream's count, or a page holds other than one record per index.
+   */
+  | "own-record-out-of-place"
+  /** No operator gave a poster's records that fold from its starting pair to its count and fingerprint. */
+  | "own-records-do-not-reach-head"
+  /** A poster has more batches past its starting point than the read allows (maxOwnBatches). */
+  | "too-many-own-batches";
 
 export class SyncError extends Error {
   constructor(
@@ -83,9 +96,6 @@ export class SyncError extends Error {
     this.name = "SyncError";
   }
 }
-
-const POSTED_TOPIC = keccakString("Posted(uint256,bytes32,bytes32)");
-const POST_CALLDATA = 4 + 32 + 32 + 4000;
 
 interface Block {
   number: bigint;
@@ -227,7 +237,16 @@ async function recordsToHead(
   );
 }
 
-/** (5) Payloads for the given batches: from the given sources, then either operator; kept only if they fit the root. */
+/** A payload as the reader keeps one: exactly 4,000 bytes whose chunk address is the root of the batch's record. */
+function fits(p: Bytes | null, root: Bytes): p is Bytes {
+  return p instanceof Uint8Array && p.length === PAYLOAD_SIZE && equal(chunkAddress(p), root);
+}
+
+/**
+ * (5) Payloads for the given batches: from the given sources, then either operator; kept only if they fit the root.
+ * Every payload the reader keeps passes through here: given a batch's checked record, this gets its 4,000 bytes and
+ * checks them against the record's root, whatever their source.
+ */
 async function fillPayloads(
   ops: [Operator, Operator],
   stream: Bytes,
@@ -235,7 +254,6 @@ async function fillPayloads(
   recordOf: (index: number) => BatchRecord,
   sources: PayloadSource[],
 ): Promise<void> {
-  const fits = (p: Bytes | null, root: Bytes) => p !== null && p.length === 4000 && equal(chunkAddress(p), root);
   for (const source of sources) {
     for (const b of batches) {
       if (b.payload) continue;
@@ -304,6 +322,242 @@ export async function syncStream(
     head,
     from: { count: from.count, acc: from.acc },
     batches,
+    latestBlockTimes: ab.latest,
+  };
+}
+
+/** A trusted pair for one poster: how many batches it has in the stream, and its fingerprint over them. */
+export interface OwnPoint {
+  count: number;
+  /** 26 bytes: zero before the poster's first batch. */
+  fingerprint: Bytes;
+}
+
+export const OWN_START: Readonly<OwnPoint> = Object.freeze({ count: 0, fingerprint: new Uint8Array(OWN_FINGERPRINT_SIZE) });
+
+/**
+ * Where a fold over one poster's records stands: its fingerprint after `count` of its batches, the last of them at
+ * stream index `last` (-1 when that is not known: at the poster's start, or at a checkpoint).
+ */
+export interface OwnFold {
+  count: number;
+  fingerprint: Bytes;
+  last: number;
+}
+
+/** One page of a poster's records as ownRecords gives it: stream indexes, and the 64-byte records of those batches. */
+export interface OwnPage {
+  indexes: readonly number[];
+  records: Bytes;
+}
+
+/** A batch's record and its stream index. */
+export interface IndexedRecord extends BatchRecord {
+  index: number;
+}
+
+/**
+ * One step of a poster's fingerprint, as the stream takes it: the first 26 bytes of keccak256 over the fingerprint
+ * before as a word (its 26 bytes, then 6 zero bytes), the batch's stream index as a word, and the batch's 64-byte
+ * record as it stands. The record is hashed whole, so every field of it is covered as given.
+ */
+export function foldOwn(fingerprint: Bytes, index: number | bigint, record: Bytes): Bytes {
+  assertLength(fingerprint, OWN_FINGERPRINT_SIZE, "fingerprint");
+  assertLength(record, RECORD_SIZE, "record");
+  const before = new Uint8Array(32);
+  before.set(fingerprint);
+  return keccak256(concat(before, u256(index), record)).slice(0, OWN_FINGERPRINT_SIZE);
+}
+
+/**
+ * Checks one page of `poster`'s records and folds it onto `at`. Each record must name `poster`, and the index
+ * ownRecords gave beside it must come after the one before (on this page or the last page folded) and lie below
+ * `streamCount`, the stream's count at the block the poster's head was read at; the batch takes exactly that index.
+ * Otherwise this throws ("own-record-out-of-place").
+ *
+ * The batches returned are not yet proven: a page proves nothing alone. Only a fold from a trusted pair that reaches
+ * the poster's trusted (count, fingerprint) proves the records folded, and syncPosters returns nothing else.
+ */
+export function checkOwnPage(
+  poster: Bytes,
+  streamCount: number,
+  at: OwnFold,
+  page: OwnPage,
+): { at: OwnFold; batches: IndexedRecord[] } {
+  assertLength(poster, 20, "poster");
+  const n = page.indexes.length;
+  if (page.records.length !== RECORD_SIZE * n) {
+    throw new SyncError("own-record-out-of-place", `a page of ${n} indexes and ${page.records.length} bytes of records`);
+  }
+  let { count, fingerprint, last } = at;
+  const batches: IndexedRecord[] = [];
+  for (let k = 0; k < n; k++) {
+    const index = page.indexes[k]!;
+    const record = page.records.slice(RECORD_SIZE * k, RECORD_SIZE * (k + 1));
+    const r = decodeRecords(record)![0]!;
+    if (!equal(r.poster, poster)) throw new SyncError("own-record-out-of-place", `the record listed at index ${index} names another poster`);
+    if (!Number.isSafeInteger(index) || index <= last) throw new SyncError("own-record-out-of-place", `index ${index} does not come after ${last}`);
+    if (index >= streamCount) throw new SyncError("own-record-out-of-place", `index ${index} is not below the stream's count ${streamCount}`);
+    fingerprint = foldOwn(fingerprint, index, record);
+    count++;
+    last = index;
+    batches.push({ ...r, index });
+  }
+  return { at: { count, fingerprint, last }, batches };
+}
+
+/** One poster's part of a read; its batches are in stream order (by index, never by time). */
+export interface PosterSync {
+  poster: Bytes;
+  /** Where the read started for this poster: the pair given, or the poster's start. */
+  from: OwnPoint;
+  /** The poster's count and fingerprint at the read's block, from both operators. */
+  count: number;
+  fingerprint: Bytes;
+  /** The poster's batches from.count .. count - 1 in its own numbering, each record proven by the fold. */
+  batches: StreamBatchRecord[];
+}
+
+export interface PostersSync {
+  block: { number: bigint; hash: Bytes; time: bigint };
+  /** The stream's head at that block. */
+  head: StreamPoint;
+  /** One per poster asked, in the order asked. */
+  posters: PosterSync[];
+  latestBlockTimes: [bigint, bigint];
+}
+
+export interface PostersSyncOptions {
+  /** "finalized" (default) for anything that decides a ticket; "latest" for a poster's own bookkeeping. */
+  blockTag?: "finalized" | "latest";
+  /** Tried before the operators, in order. */
+  payloadSources?: PayloadSource[];
+  /** Records per ownRecords call (default 256). */
+  ownRecordsPerCall?: number;
+  /**
+   * The most batches read for one poster past its starting point (default 100,000). A poster with more fails the
+   * whole read ("too-many-own-batches"): its batches are never cut short.
+   */
+  maxOwnBatches?: number;
+  /** Skip payloads (records only). */
+  recordsOnly?: boolean;
+}
+
+/**
+ * A poster's records from its starting pair to its head, from whichever operator gives ones that fold to it. An
+ * operator whose answer fails, breaks a record rule or does not fold to the head is passed over; when none gives
+ * them, the failure says which rule an operator broke, if one did.
+ */
+async function ownRecordsToHead(
+  ops: [Operator, Operator],
+  call: AgreedBlock["call"],
+  stream: Bytes,
+  poster: Bytes,
+  from: OwnPoint,
+  to: OwnPoint,
+  streamCount: number,
+  perCall: number,
+): Promise<IndexedRecord[]> {
+  const failures: SyncError[] = [];
+  for (const op of ops) {
+    try {
+      let at: OwnFold = { count: from.count, fingerprint: from.fingerprint, last: -1 };
+      const got: IndexedRecord[] = [];
+      for (let i = from.count; i < to.count; i += perCall) {
+        const n = Math.min(perCall, to.count - i);
+        const [r] = await batch(op.transport, [call(stream, CALLS.ownRecords(poster, i, n))]);
+        const checked = checkOwnPage(poster, streamCount, at, DECODE.ownRecords(data(r, "ownRecords"), n));
+        at = checked.at;
+        got.push(...checked.batches);
+      }
+      if (at.count === to.count && equal(at.fingerprint, to.fingerprint)) return got;
+      failures.push(new SyncError("own-records-do-not-reach-head", `${op.name}: the records do not fold to the poster's fingerprint`));
+    } catch (e) {
+      if (e instanceof SyncError) failures.push(new SyncError(e.kind, `${op.name}: ${e.message.slice(e.kind.length + 2)}`));
+      else if (e instanceof RpcError || e instanceof AbiError) failures.push(new SyncError("own-records-do-not-reach-head", `${op.name}: ${e.message}`));
+      else throw e;
+    }
+  }
+  const lie = failures.find((f) => f.kind === "own-record-out-of-place");
+  if (lie) throw lie;
+  throw new SyncError(
+    "own-records-do-not-reach-head",
+    `poster ${toHex(poster)}: ${from.count === 0 ? "no operator gave records that reach its head" : "its checkpoint does not continue to its head"}`,
+  );
+}
+
+/**
+ * Reads the batches of the given posters and of no one else, at one block both operators show: each poster's count
+ * and fingerprint (headsOf) and the stream's head, byte for byte from both; then, per poster, its records from the
+ * pair the reader trusts for it to that count, kept only when they fold to that fingerprint; then each batch's
+ * payload. `from[k]` is where poster k's records start (absent or null: the poster's start); give one per poster or
+ * none. Which posters an event reads is the reader rule's to decide, not this function's.
+ */
+export async function syncPosters(
+  ops: [Operator, Operator],
+  target: { chainId: bigint; stream: Bytes },
+  posters: readonly Bytes[],
+  from: readonly (OwnPoint | null | undefined)[] = [],
+  opts: PostersSyncOptions = {},
+): Promise<PostersSync> {
+  const seen = new Set<string>();
+  for (const [k, p] of posters.entries()) {
+    assertLength(p, 20, `poster ${k}`);
+    if (seen.has(toHex(p))) throw new Error(`poster ${toHex(p)} is listed twice`);
+    seen.add(toHex(p));
+  }
+  if (from.length !== 0 && from.length !== posters.length) throw new Error("give one starting pair per poster, in the posters' order, or none");
+  const starts: OwnPoint[] = posters.map((_, k) => {
+    const f = from[k] ?? OWN_START;
+    assertLength(f.fingerprint, OWN_FINGERPRINT_SIZE, `fingerprint ${k}`);
+    if (!Number.isSafeInteger(f.count) || f.count < 0) throw new Error(`count ${k} is not a count`);
+    return { count: f.count, fingerprint: f.fingerprint.slice() };
+  });
+  const perCall = opts.ownRecordsPerCall ?? 256;
+  const max = opts.maxOwnBatches ?? 100_000;
+  if (!Number.isSafeInteger(perCall) || perCall < 1) throw new Error("ownRecordsPerCall must be a whole number above 0");
+  if (!Number.isSafeInteger(max) || max < 0) throw new Error("maxOwnBatches must be a whole number");
+
+  const ab = await agreedBlock(ops, target.chainId, opts.blockTag ?? "finalized");
+  const [h, hs] = await agreed(
+    ops,
+    [ab.call(target.stream, CALLS.head()), ab.call(target.stream, CALLS.headsOf(posters))],
+    (k) => ["head()", "headsOf()"][k]!,
+  );
+  const head = decoded(() => DECODE.head(h!));
+  const heads = decoded(() => DECODE.headsOf(hs!, posters.length));
+
+  // Every poster's bound is checked before any record is fetched.
+  posters.forEach((p, k) => {
+    const [start, to] = [starts[k]!, heads[k]!];
+    if (to.count < start.count) {
+      throw new SyncError("head-below-checkpoint", `poster ${toHex(p)} shows ${to.count} batches, the checkpoint read ${start.count}`);
+    }
+    if (to.count - start.count > max) {
+      throw new SyncError("too-many-own-batches", `poster ${toHex(p)} has ${to.count - start.count} batches to read, more than ${max}`);
+    }
+  });
+
+  const out: PosterSync[] = [];
+  for (const [k, p] of posters.entries()) {
+    const records = await ownRecordsToHead(ops, ab.call, target.stream, p, starts[k]!, heads[k]!, head.count, perCall);
+    out.push({
+      poster: p.slice(),
+      from: starts[k]!,
+      count: heads[k]!.count,
+      fingerprint: heads[k]!.fingerprint,
+      batches: records.map((r) => ({ ...r, payload: null })),
+    });
+  }
+  if (!opts.recordsOnly) {
+    const all = out.flatMap((s) => s.batches);
+    const byIndex = new Map(all.map((b) => [b.index, b]));
+    await fillPayloads(ops, target.stream, all, (i) => byIndex.get(i)!, opts.payloadSources ?? []);
+  }
+  return {
+    block: { number: ab.at.number, hash: ab.at.hash, time: ab.at.time },
+    head,
+    posters: out,
     latestBlockTimes: ab.latest,
   };
 }
@@ -392,35 +646,38 @@ export async function syncEvent(
   };
 }
 
-/**
- * Where a post's payload sits in its calldata (the stream takes only the canonical 4,068 bytes). Nothing else is
- * checked here: the caller keeps the bytes only if their chunk address is the batch's root.
- */
-function postPayload(v: unknown): Bytes | null {
-  let input: Bytes;
-  try {
-    input = data(v, "input");
-  } catch {
-    return null;
-  }
-  return input.length === POST_CALLDATA ? input.slice(68) : null;
+interface Want {
+  index: number;
+  record: BatchRecord;
 }
 
 /**
- * Each batch's payload is the input of the transaction that posted it (a deposit from the base layer
- * included): found through the Posted log of its index in its block, or, where that gives nothing, among the
- * block's transactions to the stream. Only canonical post calldata is read; the caller checks the root.
+ * The one place a payload is taken from a transaction: the last 4,000 bytes of its input (both entry points end with
+ * the payload), kept for each wanted batch whose record names their chunk address as its root. Nothing else about
+ * the transaction is read: not its selector, and never its sender, because a batch's poster is the one its record
+ * names (for postFor, the signer, not whoever sent it).
  */
-async function payloadsFrom(
-  op: Operator,
-  stream: Bytes,
-  want: { index: number; record: BatchRecord }[],
-): Promise<Map<number, Bytes>> {
+function payloadFromInput(input: unknown, want: readonly Want[], out: Map<number, Bytes>): void {
+  let bytes: Bytes;
+  try {
+    bytes = data(input, "input");
+  } catch {
+    return;
+  }
+  const p = payloadOfCalldata(bytes);
+  if (!p) return;
+  const root = chunkAddress(p);
+  for (const w of want) if (equal(root, w.record.root)) out.set(w.index, p);
+}
+
+/**
+ * Each batch's payload is in the input of the transaction that posted it (post, postFor, or a deposit from the
+ * base layer): found through the Posted log of its index and poster in its block, or, where that gives nothing,
+ * among the block's transactions to the stream. Every candidate goes through payloadFromInput.
+ */
+async function payloadsFrom(op: Operator, stream: Bytes, want: Want[]): Promise<Map<number, Bytes>> {
   const out = op.noLogs ? new Map<number, Bytes>() : await payloadsByLogs(op, stream, want);
-  const open = want.filter((w) => {
-    const p = out.get(w.index);
-    return !p || !equal(chunkAddress(p), w.record.root);
-  });
+  const open = want.filter((w) => !out.has(w.index));
   const blocks = [...new Set(open.map((w) => w.record.blockNumber))];
   const step = 20;
   for (let s = 0; s < blocks.length; s += step) {
@@ -439,23 +696,17 @@ async function payloadsFrom(
       if (!Array.isArray(txs)) return;
       const here = open.filter((w) => w.record.blockNumber === n);
       for (const tx of txs) {
+        // Only where the call went is used to find it; its sender is never read.
         const t = tx as { to?: unknown; input?: unknown };
         if (typeof t.to !== "string" || t.to.toLowerCase() !== hex(stream).toLowerCase()) continue;
-        const p = postPayload(t.input);
-        if (!p) continue;
-        const root = chunkAddress(p);
-        for (const w of here) if (equal(root, w.record.root)) out.set(w.index, p);
+        payloadFromInput(t.input, here, out);
       }
     });
   }
   return out;
 }
 
-async function payloadsByLogs(
-  op: Operator,
-  stream: Bytes,
-  want: { index: number; record: BatchRecord }[],
-): Promise<Map<number, Bytes>> {
+async function payloadsByLogs(op: Operator, stream: Bytes, want: Want[]): Promise<Map<number, Bytes>> {
   const out = new Map<number, Bytes>();
   const step = 100;
   for (let s = 0; s < want.length; s += step) {
@@ -471,7 +722,7 @@ async function payloadsByLogs(
               address: hex(stream),
               fromBlock: hexQuantity(w.record.blockNumber),
               toBlock: hexQuantity(w.record.blockNumber),
-              topics: [hex(POSTED_TOPIC), hex(u256(w.index))],
+              topics: [hex(POSTED_TOPIC), hex(u256(w.index)), hex(addr(w.record.poster))],
             },
           ],
         })),
@@ -479,12 +730,12 @@ async function payloadsByLogs(
     } catch {
       continue;
     }
-    const txs: { index: number; hash: string }[] = [];
+    const txs: { want: Want; hash: string }[] = [];
     part.forEach((w, k) => {
       const l = logs[k];
       if (!Array.isArray(l) || l.length !== 1) return;
       const h = (l[0] as { transactionHash?: unknown }).transactionHash;
-      if (typeof h === "string" && /^0x[0-9a-fA-F]{64}$/.test(h)) txs.push({ index: w.index, hash: h });
+      if (typeof h === "string" && /^0x[0-9a-fA-F]{64}$/.test(h)) txs.push({ want: w, hash: h });
     });
     if (txs.length === 0) continue;
     let got: unknown[];
@@ -496,10 +747,7 @@ async function payloadsByLogs(
     } catch {
       continue;
     }
-    txs.forEach((t, k) => {
-      const p = postPayload((got[k] as { input?: unknown } | null)?.input);
-      if (p) out.set(t.index, p);
-    });
+    txs.forEach((t, k) => payloadFromInput((got[k] as { input?: unknown } | null)?.input, [t.want], out));
   }
   return out;
 }

@@ -1,15 +1,17 @@
 // The engine's chain, over JSON-RPC: two operators for reading the stream (the library's checked reader), one URL
 // for sending. Keys sign locally (viem); a signature is deterministic, so a journaled transaction can be sent again.
+// The poster posts as each of its own keys (post): every batch it sends is that key's.
 
 import { keccak256, type Hex } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { chunkAddress, toHex, type Bytes } from "../../src/index.ts";
-import { httpTransport, syncStream, type Operator, type StreamPoint, type StreamSync } from "../../src/chain/index.ts";
+import { httpTransport, postCalldata, syncStream, type Operator, type StreamPoint, type StreamSync } from "../../src/chain/index.ts";
 import { batch, quantity, type Transport } from "../../src/chain/rpc.ts";
 import type { ChainPort, Fees } from "./engine.ts";
 import type { SignedTx } from "./store.ts";
 
-const POST_SELECTOR = keccak256(new TextEncoder().encode("post(bytes)")).slice(0, 10);
+/** How long a signed post may wait to land, by default: the stream refuses it once a block's time is past this. */
+export const DEFAULT_DEADLINE_SECONDS = 600;
 
 export interface ChainConfig {
   chainId: bigint;
@@ -17,13 +19,8 @@ export interface ChainConfig {
   operators: [{ name: string; url: string; noLogs?: boolean }, { name: string; url: string; noLogs?: boolean }];
   /** Where transactions go; the first operator when absent. */
   sendUrl?: string;
-}
-
-/** post(bytes) calldata for a 4,000-byte payload: selector, offset 0x20, length 4000, the bytes. */
-export function postCalldata(payload: Bytes): Hex {
-  if (payload.length !== 4000) throw new Error("a batch is 4,000 bytes");
-  const word = (n: number) => n.toString(16).padStart(64, "0");
-  return `${POST_SELECTOR}${word(32)}${word(4000)}${Buffer.from(payload).toString("hex")}` as Hex;
+  /** A post's deadline, in seconds after it is signed (default 600). */
+  deadlineSeconds?: number;
 }
 
 export class RpcChain implements ChainPort {
@@ -32,12 +29,17 @@ export class RpcChain implements ChainPort {
   private readonly ops: [Operator, Operator];
   private readonly send: Transport;
   private readonly cache = new Map<string, Bytes>();
+  private readonly deadlineSeconds: number;
 
+  /** `clock` (milliseconds) is what a post's deadline counts from. */
   constructor(
     private readonly cfg: ChainConfig,
     keys: Hex[],
+    private readonly clock: () => number = () => Date.now(),
   ) {
     if (keys.length === 0) throw new Error("a poster needs at least one key");
+    this.deadlineSeconds = cfg.deadlineSeconds ?? DEFAULT_DEADLINE_SECONDS;
+    if (!Number.isSafeInteger(this.deadlineSeconds) || this.deadlineSeconds < 1) throw new Error("deadlineSeconds must be a whole number of seconds above 0");
     this.accounts = keys.map((k) => privateKeyToAccount(k));
     this.keyCount = keys.length;
     this.ops = [
@@ -98,7 +100,8 @@ export class RpcChain implements ChainPort {
   signPost(key: number, nonce: number, payload: Bytes, fees: Fees): Promise<SignedTx> {
     // Our own payloads need no fetching back; the reader checks them against the roots all the same.
     this.cache.set(toHex(chunkAddress(payload)), payload);
-    return this.sign(key, nonce, this.cfg.stream, postCalldata(payload), fees);
+    const deadline = Math.floor(this.clock() / 1000) + this.deadlineSeconds;
+    return this.sign(key, nonce, this.cfg.stream, toHex(postCalldata(payload, deadline)), fees);
   }
 
   signCancel(key: number, nonce: number, fees: Fees): Promise<SignedTx> {
