@@ -820,7 +820,7 @@ const seatRefusal = (name: string, about: string, edit: (j: any) => void, covere
 export const seatThrowCases: ThrowCase[] = [
   { name: "refuse/batch-block-missing", about: "a batch with no blockNumber", input: () => { const j = baseSeatJson("refuse/seat-bn-missing"); delete j.batches[1].blockNumber; return j; } },
   seatRefusal("batch-block-negative", "a batch's blockNumber -1", (j) => { j.batches[0].blockNumber = "-1"; }),
-  seatRefusal("batch-block-descends", "a batch with a lower blockNumber than the one before it", (j) => { j.batches[2].blockNumber = "1"; }),
+  seatRefusal("batch-block-descends", "a batch with a lower blockNumber than the one before it", (j) => { j.event.versions = [j.event.versions[0]]; j.seats.versionBlocks = [null]; j.batches[2].blockNumber = "1"; }),
   seatRefusal("book-length", "a book of 19 bytes", (j) => { j.seats.book = j.seats.book.slice(0, -2); }),
   seatRefusal("at-block-negative", "atBlock -1", (j) => { j.seats.atBlock = "-1"; }),
   seatRefusal("batch-above-at-block", "a batch with a blockNumber above atBlock", (j) => { j.seats.atBlock = "2"; j.seats.sales = []; j.seats.versionBlocks = [null, "2"]; }),
@@ -833,7 +833,7 @@ export const seatThrowCases: ThrowCase[] = [
   seatRefusal("version-block-below-earlier", "a versionBlock below that of an earlier version", (j) => { j.event.versions.push({ ...j.event.versions[1], fromBatch: 3 }); j.batches = []; j.seats.versionBlocks = [null, "2", "1"]; }, true),
   seatRefusal("version-block-above-at-block", "a versionBlock above atBlock", (j) => { j.batches = [j.batches[0]]; j.seats.atBlock = "2"; j.seats.sales = []; j.seats.versionBlocks = [null, "3"]; }, true),
   seatRefusal("version-block-not-the-batch", "a versionBlock that is not the blockNumber of the batch with index fromBatch - 1", (j) => { j.seats.versionBlocks = [null, "3"]; }),
-  seatRefusal("version-block-lower-index-higher", "a batch with a lower index has a higher blockNumber than the versionBlock (batch fromBatch - 1 not given)", (j) => { j.batches = [j.batches[1], j.batches[2]]; j.seats.versionBlocks = [null, "1"]; }, true),
+  seatRefusal("version-block-lower-index-higher", "a batch with a lower index has a higher blockNumber than the versionBlock (batch fromBatch - 1 not given)", (j) => { j.batches = [j.batches[0], j.batches[2]]; j.seats.versionBlocks = [null, "0"]; }, true),
   seatRefusal("version-block-higher-index-lower", "a batch with index fromBatch or more has a lower blockNumber than the versionBlock (batch fromBatch - 1 not given)", (j) => { j.batches = [j.batches[0], j.batches[2]]; j.seats.versionBlocks = [null, "4"]; }, true),
   seatRefusal("sale-slot-negative", "a sale of slot -1", (j) => { j.seats.sales[0].slot = -1; }),
   seatRefusal("sale-slot-fraction", "a sale of slot 0.5", (j) => { j.seats.sales[0].slot = 0.5; }),
