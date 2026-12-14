@@ -21,6 +21,7 @@ export * from "./reader-v2.ts";
 export * from "./checkpoint.ts";
 export * from "./door.ts";
 export * from "./claim.ts";
+export * from "./seatbook.ts";
 // Only the hidden-key API: the file's field helpers (P, mod, sqrt, ...) have names too generic for the top level.
 export {
   hiddenKeyPair,
