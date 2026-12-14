@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 
+from .batch import entry_at
 from .keccak import keccak256
 from .secp256k1 import recover_compact
 
@@ -469,7 +470,7 @@ def read(inp: dict) -> dict:
         key = ev.key_at(b)
         time = int(batch["time"])
         for off in range(BATCH_ENTRIES):
-            entry = payload[off * ENTRY_SIZE:(off + 1) * ENTRY_SIZE]
+            entry = entry_at(payload, off)
             hit = awaited.get(entry[:32])
             if hit is None:
                 continue

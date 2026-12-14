@@ -6,8 +6,8 @@ import { assertLength, equal, isZero, toHex, type Bytes } from "./bytes.ts";
 import { H, keccak256, u256 } from "./hash.ts";
 import { RETURN_ADDRESS, ZERO_ADDRESS } from "./domains.ts";
 import { entryDigest } from "./eip712.ts";
-import { ENTRY_SIZE, FLAG_LOCKED, FLAGS_RESERVED_MASK, KIND, openEntry } from "./entry.ts";
-import { BATCH_ENTRIES, BATCH_SIZE, chunkAddress } from "./batch.ts";
+import { FLAG_LOCKED, FLAGS_RESERVED_MASK, KIND, openEntry } from "./entry.ts";
+import { BATCH_ENTRIES, BATCH_SIZE, chunkAddress, entryAt, tagsOf } from "./batch.ts";
 import { recoverDigest } from "./sig.ts";
 import { classIdOf, slotHash, type SlotOpening } from "./slots.ts";
 import { holderTag, orgTag, type StreamContext } from "./tags.ts";
@@ -406,10 +406,11 @@ export function readEvent(input: ReadInput, from?: ReaderState): ReadResult {
     const vk = versionAt(event.versions, b);
     const vinfo = versions[vk]!;
     const key = keyAt(event.keys, b);
+    const tags = tagsOf(payload);
     for (let offset = 0; offset < BATCH_ENTRIES; offset++) {
-      const entry = payload.slice(offset * ENTRY_SIZE, (offset + 1) * ENTRY_SIZE);
-      const hit = awaited.get(toHex(entry.slice(0, 32)));
+      const hit = awaited.get(toHex(tags[offset]!));
       if (!hit) continue;
+      const entry = entryAt(payload, offset);
       const g = hit.g;
       g.lastTouch = b;
       if (g.unsupportedFrom !== null && g.unsupportedFrom <= b) continue;

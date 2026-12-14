@@ -6,8 +6,13 @@ import sys
 import time
 
 from receipt_pool import chunk_address, raw_schema, read, recover_compact, terms_valid_bytes
+from receipt_pool.batch import (build_batch, entry_at, entry_proof, tag_at, tags_proof, verify_entry_proof,
+                                verify_segment, verify_tags_proof)
+from receipt_pool.classes import (check_class_table, class_of_slot, class_root, decode_class_table,
+                                  encode_class_table)
 from receipt_pool.formats import (acc_next, base45_decode, base45_encode, decode_qr, encode_record,
                                   record_page_address)
+from receipt_pool.terms_v2 import TermsV2, check_terms_v2, encode_terms_v2
 
 VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "vectors")
 
@@ -56,6 +61,96 @@ class Tally:
             print(f"MISMATCH {file} {name}: {detail}")
 
 
+def hexes(xs):
+    return [hexb(x) for x in xs]
+
+
+def check_batch(tally, v):
+    f = "batch.json"
+    payload = hexb(v["payload"])
+    entries = hexes(v["entries"])
+    tally.check(f, "layout", build_batch(entries) == payload, "build(entries) differs from payload")
+    tally.check(f, "entry_at", all(entry_at(payload, i) == e for i, e in enumerate(entries)), "entry_at differs")
+    root = chunk_address(payload)
+    tally.check(f, "root", "0x" + root.hex() == v["root"], "0x" + root.hex())
+    got = "0x" + chunk_address(bytes(4000)).hex()
+    tally.check(f, "zeroBatchRoot", got == v["zeroBatchRoot"], f"got {got}, want {v['zeroBatchRoot']}")
+    for p in v["proofs"]:
+        ok = (p["segmentIndex"] == 100 + p["place"] and hexb(p["segment"]) == tag_at(payload, p["place"])
+              and verify_segment(root, 4000, p["segmentIndex"], hexb(p["segment"]), hexes(p["path"])))
+        tally.check(f, f"tag segment {p['place']}", ok, "refused")
+    for b in v["entryProofs"]["bodySegments"]:
+        tally.check(f, f"body segment {b['place']}", b["first"] == 4 * b["place"], str(b["first"]))
+    for c in v["entryProofs"]["cases"]:
+        paths = [hexes(p) for p in c["paths"]]
+        got = verify_entry_proof(root, c["place"], hexb(c["entry"]), paths)
+        tally.check(f, "entry " + c["name"], got == c["valid"], f"verify gave {got}")
+        if c["valid"]:
+            tally.check(f, "entry paths " + c["name"], entry_proof(payload, c["place"]) == paths, "paths differ")
+    tp = v["tagsProof"]
+    tally.check(f, "tags", [tag_at(payload, i) for i in range(25)] == hexes(tp["tags"]), "tags differ")
+    tally.check(f, "tags proof", tags_proof(payload) == hexes(tp["proof"]), "proof differs")
+    for c in tp["cases"]:
+        got = verify_tags_proof(hexb(c["root"]), hexes(c["tags"]), hexes(c["proof"]))
+        tally.check(f, "tags " + c["name"], got == c["valid"], f"verify gave {got}")
+
+
+def triples(classes):
+    return [(c["id"], c["firstSlot"], c["slotCount"]) for c in classes]
+
+
+def check_classes(tally, v):
+    f = "classes.json"
+    ek = hexb(v["eventKey"])
+    for t in v["tables"]:
+        table = triples(t["classes"])
+        ok = ("0x" + encode_class_table(table).hex() == t["table"]
+              and "0x" + class_root(ek, t["N"], table).hex() == t["root"]
+              and decode_class_table(hexb(t["table"])) == table)
+        tally.check(f, t["name"] + " table and root", ok, "differs")
+        got = check_class_table(table, t["N"])
+        tally.check(f, t["name"] + " check", got == t["check"], f"got {got}, want {t['check']}")
+    for d in v["decode"]:
+        got = decode_class_table(hexb(d["bytes"]))
+        want = None if d["classes"] is None else triples(d["classes"])
+        tally.check(f, "decode " + d["name"], got == want, f"got {got}")
+    table = triples(v["classOfSlot"]["classes"])
+    for s in v["classOfSlot"]["slots"]:
+        c = class_of_slot(table, s["slot"])
+        got = None if c is None else c[0]
+        tally.check(f, f"class of slot {s['slot']}", got == s["id"], f"got {got}")
+
+
+def terms_v2_from_json(t):
+    return TermsV2(
+        schema=t["schema"],
+        classes=[(c["id"], c["moveMode"], c["maxMoves"], c["payMode"], c["firstSlot"], c["slotCount"])
+                 for c in t["classes"]],
+        transfer_cutoff=int(t["transferCutoff"]),
+        witnesses=[(hexb(w["key"]), int(w["notAfter"]), w["firstSlot"], w["slotCount"]) for w in t["witnesses"]],
+        delegates=[(hexb(d["key"]), d["scopes"], int(d["notAfter"])) for d in t["delegates"]],
+        posters=[(p["kind"], hexb(p["key"])) for p in t["posters"]],
+        claim_key=hexb(t["claimKey"]),
+        seat_book=hexb(t["seatBook"]),
+        modules=hexes(t["modules"]),
+        order_key=hexb(t["orderKey"]),
+        meta_ref=hexb(t["metaRef"]),
+    )
+
+
+def check_terms_v2_file(tally, v):
+    f = "terms-v2.json"
+    ek = hexb(v["eventKey"])
+    for c in v["encodings"]:
+        got = "0x" + encode_terms_v2(terms_v2_from_json(c["terms"])).hex()
+        tally.check(f, c["name"] + " encoding", got == c["bytes"], "bytes differ")
+    for c in v["encodings"] + v["raw"]:
+        got = check_terms_v2(hexb(c["bytes"]), v["N"], ek, hexb(c["root"]))
+        want = {k: c[k] for k in ("schema", "verdict", "reason", "unsupportedClasses") if k in c}
+        diff = first_difference(c["name"], got, want)
+        tally.check(f, c["name"], diff is None, diff)
+
+
 def main():
     t0 = time.time()
     tally = Tally()
@@ -80,12 +175,9 @@ def main():
         tally.check("signatures.json", case["name"], got == case["recovered"],
                     f"got {got}, want {case['recovered']}")
 
-    batch = load("batch.json")
-    got = "0x" + chunk_address(hexb(batch["payload"])).hex()
-    tally.check("batch.json", "root", got == batch["root"], f"got {got}, want {batch['root']}")
-    got = "0x" + chunk_address(bytes(4000)).hex()
-    tally.check("batch.json", "zeroBatchRoot", got == batch["zeroBatchRoot"],
-                f"got {got}, want {batch['zeroBatchRoot']}")
+    check_batch(tally, load("batch.json"))
+    check_classes(tally, load("classes.json"))
+    check_terms_v2_file(tally, load("terms-v2.json"))
 
     qr = load("qr.json")
     for c in qr["valid"]:

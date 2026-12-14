@@ -109,11 +109,31 @@ import {
   treeDepth,
   uintBE,
   utf8,
+  CLAIM_KEY_X25519,
+  X25519_SMALL_ORDER_U,
+  checkClassTable,
+  checkTermsV2,
+  classOfSlot,
+  classRoot,
+  classTableOf,
+  decodeClassTable,
+  encodeClassTable,
+  encodeTermsV2,
+  entryBodySegmentIndex,
+  tagsOf,
+  tagsProof,
+  verifyEntryProof,
+  verifyTagsProof,
   type Bytes,
+  type ClassRange,
   type ReadResult,
   type TermsV1,
+  type TermsV2,
+  type TermsV2Class,
+  type TermsWitness,
 } from "../src/index.ts";
-import { CTX, K, TEST_CHAIN_ID, TEST_POOL, TEST_REGISTRY, fillerFor, ref, testAddress, testBytes32 } from "./lib/fixtures.ts";
+import { x25519 } from "@noble/curves/ed25519.js";
+import { CTX, K, T0, DAY, TEST_CHAIN_ID, TEST_POOL, TEST_REGISTRY, fillerFor, ref, testAddress, testBytes32, testKey, type TestKey } from "./lib/fixtures.ts";
 import { baseTerms, cls, delegate, till, who, withS } from "./lib/build.ts";
 import { readerCases, type Exp } from "./lib/reader-cases.ts";
 import { doorCases, pinsOf } from "./lib/door-cases.ts";
@@ -537,23 +557,427 @@ function patchLast(b: Uint8Array): Uint8Array {
 function batch(): J {
   const ents = Array.from({ length: BATCH_ENTRIES }, (_, k) => fillerFor(`batch-vector/${k}`));
   const payload = buildBatch(ents);
+  const root = batchRoot(payload);
+  const zeroPayload = new Uint8Array(BATCH_SIZE);
+  const zeroRoot = batchRoot(zeroPayload);
+  for (let i = 0; i < BATCH_ENTRIES; i++) if (!equal(entryAt(payload, i), ents[i]!)) throw new Error(`entryAt(${i})`);
+
+  const flip = (b: Bytes, at: number) => {
+    const x = b.slice();
+    x[at] = x[at]! ^ 1;
+    return x;
+  };
+  const e7 = entryAt(payload, 7);
+  const p7 = entryProof(payload, 7);
+  const entryCases: { name: string; place: number; entry: Bytes; paths: Bytes[][]; valid: boolean }[] = [
+    ...[0, 7, 24].map((i) => ({ name: `place-${i}`, place: i, entry: entryAt(payload, i), paths: entryProof(payload, i), valid: true })),
+    { name: "same-tag-other-body", place: 7, entry: flip(e7, 100), paths: p7, valid: false },
+    { name: "other-tag-same-body", place: 7, entry: flip(e7, 0), paths: p7, valid: false },
+    { name: "the-entry-at-another-place", place: 8, entry: e7, paths: p7, valid: false },
+    { name: "tag-path-last", place: 7, entry: e7, paths: [...p7.slice(1), p7[0]!], valid: false },
+    { name: "body-paths-reversed", place: 7, entry: e7, paths: [p7[0]!, ...p7.slice(1).reverse()], valid: false },
+    { name: "the-tag-segment-alone", place: 7, entry: e7, paths: p7.slice(0, 1), valid: false },
+    { name: "four-paths", place: 7, entry: e7, paths: p7.slice(0, 4), valid: false },
+    { name: "six-paths", place: 7, entry: e7, paths: [...p7, p7[0]!], valid: false },
+    { name: "a-path-of-six", place: 7, entry: e7, paths: p7.map((p, k) => (k === 2 ? p.slice(0, 6) : p)), valid: false },
+    { name: "a-31-byte-sibling", place: 7, entry: e7, paths: p7.map((p, k) => (k === 1 ? p.map((s, j) => (j === 3 ? s.slice(0, 31) : s)) : p)), valid: false },
+    { name: "a-159-byte-entry", place: 7, entry: e7.slice(0, 159), paths: p7, valid: false },
+    { name: "place-25", place: 25, entry: e7, paths: p7, valid: false },
+    { name: "place-minus-1", place: -1, entry: e7, paths: p7, valid: false },
+  ];
+  for (const c of entryCases) {
+    if (verifyEntryProof(root, c.place, c.entry, c.paths) !== c.valid) throw new Error(`entry proof case ${c.name}`);
+  }
+
+  const tags = tagsOf(payload);
+  const proof = tagsProof(payload);
+  const otherTags = tagsOf(buildBatch(Array.from({ length: BATCH_ENTRIES }, (_, k) => fillerFor(`batch-vector/other/${k}`))));
+  const swap = <T>(xs: T[], a: number, b: number) => {
+    const x = xs.slice();
+    [x[a], x[b]] = [x[b]!, x[a]!];
+    return x;
+  };
+  const tagCases: { name: string; root: Bytes; tags: Bytes[]; proof: Bytes[]; valid: boolean }[] = [
+    { name: "valid", root, tags, proof, valid: true },
+    { name: "zero-batch", root: zeroRoot, tags: tagsOf(zeroPayload), proof: tagsProof(zeroPayload), valid: true },
+    { name: "tag-0-changed", root, tags: tags.map((t, i) => (i === 0 ? flip(t, 31) : t)), proof, valid: false },
+    { name: "tag-24-changed", root, tags: tags.map((t, i) => (i === 24 ? flip(t, 0) : t)), proof, valid: false },
+    { name: "tags-1-and-2-swapped", root, tags: swap(tags, 1, 2), proof, valid: false },
+    { name: "24-tags", root, tags: tags.slice(0, 24), proof, valid: false },
+    { name: "26-tags-the-last-a-zero-segment", root, tags: [...tags, new Uint8Array(32)], proof, valid: false },
+    { name: "a-31-byte-tag", root, tags: tags.map((t, i) => (i === 5 ? t.slice(0, 31) : t)), proof, valid: false },
+    { name: "proof-reversed", root, tags, proof: proof.slice().reverse(), valid: false },
+    { name: "proof-first-two-swapped", root, tags, proof: swap(proof, 0, 1), valid: false },
+    { name: "two-proof-nodes", root, tags, proof: proof.slice(0, 2), valid: false },
+    { name: "four-proof-nodes", root, tags, proof: [...proof, proof[2]!], valid: false },
+    { name: "proof-node-changed", root, tags, proof: proof.map((p, k) => (k === 1 ? flip(p, 7) : p)), valid: false },
+    { name: "a-33-byte-proof-node", root, tags, proof: proof.map((p, k) => (k === 2 ? concat(p, new Uint8Array(1)) : p)), valid: false },
+    { name: "the-zero-batch-root", root: zeroRoot, tags, proof, valid: false },
+    { name: "tags-of-another-batch", root, tags: otherTags, proof, valid: false },
+  ];
+  for (const c of tagCases) {
+    if (verifyTagsProof(c.root, c.tags, c.proof) !== c.valid) throw new Error(`tags proof case ${c.name}`);
+  }
+
   return {
     note: NOTE,
+    layout:
+      "entry_i = tag_i (32) || body_i (128). The payload holds body_0 .. body_24 (bytes 0-3199, body of place i = segments 4i .. 4i + 3), then tag_0 .. tag_24 (bytes 3200-3999, tag of place i = segment 100 + i); segments 125-127 are the chunk's zero padding",
+    entries: ents.map(h),
     payload: h(payload),
     span: h(spanLE(BATCH_SIZE)),
     bmtRoot: h(bmtRoot(payload)),
-    root: h(batchRoot(payload)),
-    proofs: [0, 7, 24].map((offset) => {
-      const seg = entryTagSegmentIndex(offset);
-      return { offset, segmentIndex: seg, segment: h(payload.slice(seg * 32, seg * 32 + 32)), path: segmentProof(payload, seg).map(h) };
+    root: h(root),
+    proofs: [0, 7, 24].map((place) => {
+      const seg = entryTagSegmentIndex(place);
+      return { place, segmentIndex: seg, segment: h(payload.slice(seg * 32, seg * 32 + 32)), path: segmentProof(payload, seg).map(h) };
     }),
-    entryProof: {
-      note: "a ticket entry is proved by its five segments; the tag segment alone proves only the tag",
-      offset: 7,
-      entry: h(entryAt(payload, 7)),
-      paths: entryProof(payload, 7).map((p) => p.map(h)),
+    entryProofs: {
+      note: "a ticket entry is proved by its five segments, in entry byte order: the tag's (100 + i), then the body's (4i .. 4i + 3); the tag segment alone proves only the tag",
+      bodySegments: [0, 7, 24].map((place) => ({ place, first: entryBodySegmentIndex(place) })),
+      cases: entryCases.map((c) => ({ name: c.name, place: c.place, entry: h(c.entry), paths: c.paths.map((p) => p.map(h)), valid: c.valid })),
     },
-    zeroBatchRoot: h(batchRoot(new Uint8Array(BATCH_SIZE))),
+    tagsProof: {
+      note: "the 25 tags prove against the root with three BMT nodes: over segments 96-99, over 64-95, over 0-63, in that order",
+      tags: tags.map(h),
+      proof: proof.map(h),
+      cases: tagCases.map((c) => ({ name: c.name, root: h(c.root), tags: c.tags.map(h), proof: c.proof.map(h), valid: c.valid })),
+    },
+    zeroBatchRoot: h(zeroRoot),
+  };
+}
+
+const R = (id: number, firstSlot: number, slotCount: number): ClassRange => ({ id, firstSlot, slotCount });
+
+function classes(): J {
+  const ek = deriveEventKey(TEST_CHAIN_ID, TEST_REGISTRY, K.account.addr, testBytes32("classes/salt"));
+  const MAX = 0xffffffff;
+  const gap = [R(1, 0, 60), R(2, 60, 30), R(7, 95, 5)];
+  const tables: { name: string; N: number; classes: ClassRange[]; expect: string | null }[] = [
+    { name: "empty", N: 1, classes: [], expect: null },
+    { name: "one-class-every-slot", N: 100, classes: [R(1, 0, 100)], expect: null },
+    { name: "a-gap-slots-90-to-94-have-no-class", N: 100, classes: gap, expect: null },
+    { name: "ids-not-in-slot-order", N: 100, classes: [R(1, 50, 50), R(2, 0, 50)], expect: null },
+    { name: "n-1", N: 1, classes: [R(5, 0, 1)], expect: null },
+    { name: "uint32-edges", N: MAX, classes: [R(0, 0, 1), R(MAX, 1, MAX - 1)], expect: null },
+    { name: "ids-equal", N: 100, classes: [R(1, 0, 10), R(1, 10, 10)], expect: "class ids not ascending" },
+    { name: "ids-descending", N: 100, classes: [R(2, 0, 10), R(1, 10, 10)], expect: "class ids not ascending" },
+    { name: "slot-count-0", N: 100, classes: [R(1, 0, 0)], expect: "class slotCount is 0" },
+    { name: "range-past-n", N: 100, classes: [R(1, 50, 51)], expect: "class range past N" },
+    { name: "range-wraps-uint32", N: 100, classes: [R(1, MAX, 2)], expect: "class range past N" },
+    { name: "last-slot-past-max-n", N: MAX, classes: [R(1, MAX, 1)], expect: "class range past N" },
+    { name: "overlap-by-one", N: 100, classes: [R(1, 0, 10), R(2, 9, 5)], expect: "class ranges overlap" },
+    { name: "overlap-out-of-id-order", N: 100, classes: [R(1, 50, 10), R(2, 0, 51)], expect: "class ranges overlap" },
+    { name: "same-range", N: 100, classes: [R(1, 0, 10), R(2, 0, 10)], expect: "class ranges overlap" },
+    { name: "range-inside-another", N: 100, classes: [R(1, 0, 100), R(2, 10, 5)], expect: "class ranges overlap" },
+    // Each rule runs over the whole table before the next: the reason is the earliest rule that fails anywhere.
+    { name: "order-ids-after-an-overlap", N: 100, classes: [R(5, 0, 10), R(6, 5, 10), R(4, 50, 1)], expect: "class ids not ascending" },
+    { name: "order-count-0-after-a-range-past-n", N: 100, classes: [R(1, 99, 2), R(2, 0, 0)], expect: "class slotCount is 0" },
+    { name: "order-past-n-after-an-overlap", N: 100, classes: [R(1, 0, 10), R(2, 5, 10), R(3, 95, 10)], expect: "class range past N" },
+  ];
+  for (const t of tables) {
+    if (checkClassTable(t.classes, t.N) !== t.expect) throw new Error(`class table case ${t.name}: ${checkClassTable(t.classes, t.N)}`);
+  }
+  const good = encodeClassTable(gap);
+  const set = (b: Bytes, at: number, v: number) => {
+    const x = b.slice();
+    x[at] = v;
+    return x;
+  };
+  const decodes: { name: string; bytes: Bytes }[] = [
+    { name: "a-table", bytes: good },
+    { name: "empty", bytes: new Uint8Array(0) },
+    { name: "uint32-max-everywhere", bytes: encodeClassTable([R(MAX, MAX, MAX)]) },
+    { name: "95-bytes", bytes: good.slice(0, 95) },
+    { name: "97-bytes", bytes: concat(good.slice(0, 96), new Uint8Array(1)) },
+    { name: "a-trailing-word", bytes: concat(good, new Uint8Array(32)) },
+    { name: "id-bit-32", bytes: set(good, 27, 1) },
+    { name: "first-slot-exactly-2-to-the-32", bytes: set(good, 32 + 27, 1) },
+    { name: "first-slot-top-byte", bytes: set(good, 32, 0x80) },
+    { name: "slot-count-bit-32-of-the-last-class", bytes: set(good, good.length - 5, 1) },
+  ];
+  const json = (c: ClassRange[]) => c.map((x) => ({ id: x.id, firstSlot: x.firstSlot, slotCount: x.slotCount }));
+  return {
+    note: NOTE,
+    rule:
+      "classTable = u32(id) || u32(firstSlot) || u32(slotCount) per class, each a 32-byte word, in the order given; root = keccak256(DOM_class-root || eventKey || u32(N) || classTable). check: ids strictly ascending, every slotCount >= 1, every firstSlot + slotCount <= N, no slot in two ranges; each rule over the whole table before the next (null = valid)",
+    eventKey: h(ek),
+    tables: tables.map((t) => ({
+      name: t.name,
+      N: t.N,
+      classes: json(t.classes),
+      table: h(encodeClassTable(t.classes)),
+      root: h(classRoot(ek, t.N, t.classes)),
+      check: checkClassTable(t.classes, t.N),
+    })),
+    decode: decodes.map((d) => {
+      const c = decodeClassTable(d.bytes);
+      return { name: d.name, bytes: h(d.bytes), classes: c === null ? null : json(c) };
+    }),
+    classOfSlot: {
+      classes: json(gap),
+      slots: [0, 59, 60, 89, 90, 94, 95, 99, 100, MAX].map((slot) => ({ slot, id: classOfSlot(gap, slot)?.id ?? null })),
+    },
+  };
+}
+
+function termsV2ToJson(t: TermsV2): J {
+  return {
+    schema: t.schema,
+    classes: t.classes.map((c) => ({ ...c })),
+    transferCutoff: t.transferCutoff.toString(),
+    witnesses: t.witnesses.map((w) => ({ key: h(w.key), notAfter: w.notAfter.toString(), firstSlot: w.firstSlot, slotCount: w.slotCount })),
+    delegates: t.delegates.map((d) => ({ key: h(d.key), scopes: d.scopes, notAfter: d.notAfter.toString() })),
+    posters: t.posters.map((p) => ({ kind: p.kind, key: h(p.key) })),
+    claimKey: h(t.claimKey),
+    seatBook: h(t.seatBook),
+    modules: t.modules.map(h),
+    orderKey: h(t.orderKey),
+    metaRef: h(t.metaRef),
+  };
+}
+
+const cl2 = (id: number, moveMode: number, maxMoves: number, payMode: number, firstSlot: number, slotCount: number): TermsV2Class => ({
+  id,
+  moveMode,
+  maxMoves,
+  payMode,
+  firstSlot,
+  slotCount,
+});
+const witness = (key: TestKey, notAfter: bigint, firstSlot: number, slotCount: number): TermsWitness => ({ key: key.addr, notAfter, firstSlot, slotCount });
+
+/** u as the 32 little-endian bytes X25519 reads. */
+function uLE(u: bigint): Bytes {
+  const out = new Uint8Array(32);
+  for (let k = 0; k < 32; k++) out[k] = Number((u >> BigInt(8 * k)) & 0xffn);
+  return out;
+}
+
+type V2Expect = { verdict: "valid"; unsupportedClasses: number[] } | { verdict: "invalid" | "unsupported"; reason: string };
+
+function termsV2(): J {
+  const N = 100;
+  const ek = deriveEventKey(TEST_CHAIN_ID, TEST_REGISTRY, K.account.addr, testBytes32("terms-v2/salt"));
+  const otherEk = deriveEventKey(TEST_CHAIN_ID, TEST_REGISTRY, K.account.addr, testBytes32("terms-v2/other-salt"));
+  const W = { a: testKey("witness"), b: testKey("witness-2") };
+  const claimPublic = x25519.getPublicKey(testBytes32("terms-v2/claim-secret"));
+  const claimKey = concat(new Uint8Array([CLAIM_KEY_X25519]), claimPublic);
+  const typed = (type: number, key: Bytes) => concat(new Uint8Array([type]), key);
+  const P = (1n << 255n) - 19n;
+  const BIT255 = 1n << 255n;
+  const poster = (kind: number, label: string) => ({ kind, key: testAddress(`terms-v2/poster/${label}`) });
+  const U64 = (1n << 64n) - 1n;
+
+  const typical: TermsV2 = {
+    schema: 2,
+    classes: [cl2(1, MOVE_MODE.GIFT, 3, 1, 0, 60), cl2(2, MOVE_MODE.EXCHANGE_ONLY, 0, 1, 60, 30), cl2(3, MOVE_MODE.LOCKED, 0, 2, 90, 10)],
+    transferCutoff: T0 + 30n * DAY,
+    witnesses: [witness(W.a, T0 + 30n * DAY, 0, 90)],
+    delegates: [delegate(K.delegate, SCOPE.VOID | SCOPE.REISSUE, T0 + 30n * DAY)],
+    posters: [poster(0, "a")],
+    claimKey,
+    seatBook: testAddress("terms-v2/seat-book"),
+    modules: [],
+    orderKey: new Uint8Array(0),
+    metaRef: testBytes32("terms-v2/meta"),
+  };
+  const minimal: TermsV2 = {
+    schema: 2,
+    classes: [],
+    transferCutoff: 0n,
+    witnesses: [],
+    delegates: [],
+    posters: [],
+    claimKey: new Uint8Array(0),
+    seatBook: new Uint8Array(20),
+    modules: [],
+    orderKey: new Uint8Array(0),
+    metaRef: new Uint8Array(32),
+  };
+  const full: TermsV2 = {
+    ...typical,
+    classes: [cl2(1, 2, 65535, 1, 0, 40), cl2(7, 1, 0, 2, 40, 40), cl2(0xffffffff, 0, 0, 255, 80, 20)],
+    transferCutoff: U64,
+    witnesses: [witness(W.a, U64, 0, 60), witness(W.b, 1n, 60, 40)],
+    delegates: [delegate(K.delegate, 3, 0n), delegate(K.delegate2, 1, U64)],
+    posters: [poster(0, "a"), poster(0, "b"), poster(0, "c")],
+    modules: [testAddress("module-1"), testAddress("module-2")],
+    orderKey: concat(testBytes32("terms-v2/order-key/a"), new Uint8Array([0xab])),
+  };
+  const valid = (...unsupportedClasses: number[]): V2Expect => ({ verdict: "valid", unsupportedClasses });
+  const invalid = (reason: string): V2Expect => ({ verdict: "invalid", reason });
+  const unsupported = (reason: string): V2Expect => ({ verdict: "unsupported", reason });
+  const withClaimKey = (key: Bytes) => ({ ...typical, claimKey: typed(CLAIM_KEY_X25519, key) });
+  const rootOf = (t: TermsV2, eventKey = ek, n = N) => classRoot(eventKey, n, classTableOf(t));
+  const movedClass3 = { ...typical, classes: [typical.classes[0]!, typical.classes[1]!, cl2(3, 0, 0, 2, 91, 9)] };
+
+  const cases: { name: string; t: TermsV2; root?: Bytes; expect: V2Expect }[] = [
+    { name: "minimal", t: minimal, expect: valid() },
+    { name: "typical", t: typical, expect: valid() },
+    { name: "full", t: full, expect: valid(0xffffffff) },
+    { name: "pay-modes-0-and-3-unsupported-classes", t: { ...typical, classes: [cl2(1, 2, 3, 0, 0, 10), cl2(2, 2, 3, 1, 10, 10), cl2(4, 2, 3, 3, 20, 10)] }, expect: valid(1, 4) },
+    { name: "pay-mode-0-only-no-claim-key", t: { ...minimal, classes: [cl2(1, 2, 3, 0, 0, 100)] }, expect: valid(1) },
+    { name: "pay-mode-1-only-no-seat-book", t: { ...typical, classes: [cl2(1, 2, 3, 1, 0, 100)], seatBook: new Uint8Array(20) }, expect: valid() },
+    { name: "claim-key-with-no-paying-class", t: { ...typical, classes: [cl2(1, 2, 3, 0, 0, 100)] }, expect: valid(1) },
+    { name: "slots-in-no-class", t: { ...typical, classes: [cl2(1, 2, 3, 1, 10, 20), cl2(2, 2, 3, 2, 50, 10)] }, expect: valid() },
+    { name: "no-posters", t: { ...typical, posters: [] }, expect: valid() },
+    { name: "witness-range-ends-at-n-and-witnesses-overlap", t: { ...typical, witnesses: [witness(W.a, 1n, 0, 100), witness(W.b, 1n, 50, 50)] }, expect: valid() },
+    { name: "claim-key-u-2", t: withClaimKey(uLE(2n)), expect: valid() },
+    { name: "claim-key-u-p-minus-2", t: withClaimKey(uLE(P - 2n)), expect: valid() },
+    // Unsupported: the schema, then the rooms a later spec may fill.
+    { name: "schema-1", t: { ...typical, schema: 1 }, expect: unsupported("schema is not 2") },
+    { name: "schema-3", t: { ...typical, schema: 3 }, expect: unsupported("schema is not 2") },
+    { name: "claim-key-type-0", t: { ...typical, claimKey: typed(0, claimPublic) }, expect: unsupported("claim key type") },
+    { name: "claim-key-type-2", t: { ...typical, claimKey: typed(2, claimPublic) }, expect: unsupported("claim key type") },
+    { name: "claim-key-type-2-one-byte", t: { ...typical, claimKey: new Uint8Array([2]) }, expect: unsupported("claim key type") },
+    { name: "poster-kind-1", t: { ...typical, posters: [poster(0, "a"), poster(1, "b")] }, expect: unsupported("poster kind") },
+    { name: "order-claim-key-type-before-poster-kind", t: { ...typical, claimKey: typed(2, claimPublic), posters: [poster(1, "a")] }, expect: unsupported("claim key type") },
+    { name: "order-unsupported-before-invalid-ids", t: { ...typical, claimKey: typed(2, claimPublic), classes: [cl2(2, 2, 3, 1, 0, 10), cl2(1, 2, 3, 1, 10, 10)] }, expect: unsupported("claim key type") },
+    { name: "order-unsupported-before-invalid-root", t: { ...typical, posters: [poster(1, "a")] }, root: rootOf(minimal), expect: unsupported("poster kind") },
+    { name: "order-poster-kind-before-invalid-ids", t: { ...typical, posters: [poster(1, "a")], classes: [cl2(2, 2, 3, 1, 0, 10), cl2(1, 2, 3, 1, 10, 10)] }, expect: unsupported("poster kind") },
+    { name: "order-unsupported-before-repeated-poster", t: { ...typical, posters: [poster(1, "a"), poster(0, "a")] }, expect: unsupported("poster kind") },
+    // Invalid, one rule at a time.
+    { name: "class-ids-equal", t: { ...typical, classes: [cl2(1, 2, 3, 1, 0, 10), cl2(1, 2, 3, 1, 10, 10)] }, expect: invalid("class ids not ascending") },
+    { name: "class-ids-descending", t: { ...typical, classes: [cl2(2, 2, 3, 1, 0, 10), cl2(1, 2, 3, 1, 10, 10)] }, expect: invalid("class ids not ascending") },
+    { name: "move-mode-3", t: { ...typical, classes: [cl2(1, 3, 3, 1, 0, 10)] }, expect: invalid("moveMode above 2") },
+    { name: "move-mode-255", t: { ...typical, classes: [cl2(1, 2, 3, 1, 0, 10), cl2(2, 255, 3, 1, 10, 10)] }, expect: invalid("moveMode above 2") },
+    { name: "class-slot-count-0", t: { ...typical, classes: [cl2(1, 2, 3, 1, 0, 0)] }, expect: invalid("class slotCount is 0") },
+    { name: "class-range-past-n", t: { ...typical, classes: [cl2(1, 2, 3, 1, 50, 51)] }, expect: invalid("class range past N") },
+    { name: "class-range-wraps", t: { ...typical, classes: [cl2(1, 2, 3, 1, 0xffffffff, 2)] }, expect: invalid("class range past N") },
+    { name: "class-ranges-overlap", t: { ...typical, classes: [cl2(1, 2, 3, 1, 0, 60), cl2(2, 2, 3, 1, 59, 10)] }, expect: invalid("class ranges overlap") },
+    { name: "class-root-of-another-table", t: movedClass3, root: rootOf(typical), expect: invalid("class root") },
+    { name: "class-root-of-another-event", t: typical, root: rootOf(typical, otherEk), expect: invalid("class root") },
+    { name: "class-root-of-another-n", t: typical, root: rootOf(typical, ek, N + 1), expect: invalid("class root") },
+    { name: "class-root-zero", t: typical, root: new Uint8Array(32), expect: invalid("class root") },
+    { name: "witness-slot-count-0", t: { ...typical, witnesses: [witness(W.a, 1n, 0, 0)] }, expect: invalid("witness slotCount is 0") },
+    { name: "witness-range-past-n", t: { ...typical, witnesses: [witness(W.a, 1n, 50, 51)] }, expect: invalid("witness range past N") },
+    { name: "witness-range-wraps", t: { ...typical, witnesses: [witness(W.a, 1n, 0xffffffff, 2)] }, expect: invalid("witness range past N") },
+    { name: "delegate-scope-bit-2", t: { ...typical, delegates: [delegate(K.delegate, 4, 1n)] }, expect: invalid("delegate scopes reserved bits") },
+    { name: "delegate-scope-bit-7", t: { ...typical, delegates: [delegate(K.delegate, 0x81, 1n)] }, expect: invalid("delegate scopes reserved bits") },
+    { name: "poster-key-repeated", t: { ...typical, posters: [poster(0, "a"), poster(0, "a")] }, expect: invalid("poster key repeated") },
+    { name: "poster-key-repeated-not-adjacent", t: { ...typical, posters: [poster(0, "a"), poster(0, "b"), poster(0, "a")] }, expect: invalid("poster key repeated") },
+    { name: "claim-key-type-byte-only", t: { ...typical, claimKey: new Uint8Array([1]) }, expect: invalid("claim key length") },
+    { name: "claim-key-32-bytes", t: { ...typical, claimKey: claimKey.slice(0, 32) }, expect: invalid("claim key length") },
+    { name: "claim-key-34-bytes", t: { ...typical, claimKey: concat(claimKey, new Uint8Array(1)) }, expect: invalid("claim key length") },
+    ...X25519_SMALL_ORDER_U.map((u, k) => ({ name: `claim-key-small-order-${k}`, t: withClaimKey(uLE(u)), expect: invalid("claim key of small order") })),
+    { name: "claim-key-small-order-u-p", t: withClaimKey(uLE(P)), expect: invalid("claim key of small order") },
+    { name: "claim-key-small-order-u-p-plus-1", t: withClaimKey(uLE(P + 1n)), expect: invalid("claim key of small order") },
+    { name: "claim-key-small-order-u-1-bit-255", t: withClaimKey(uLE(1n | BIT255)), expect: invalid("claim key of small order") },
+    { name: "claim-key-small-order-3-bit-255", t: withClaimKey(uLE(X25519_SMALL_ORDER_U[3]! | BIT255)), expect: invalid("claim key of small order") },
+    { name: "no-claim-key-pay-mode-1", t: { ...typical, claimKey: new Uint8Array(0), classes: [cl2(1, 2, 3, 0, 0, 10), cl2(2, 2, 3, 1, 10, 10)] }, expect: invalid("no claim key") },
+    { name: "no-claim-key-pay-mode-2", t: { ...typical, claimKey: new Uint8Array(0), classes: [cl2(1, 2, 3, 2, 0, 10)] }, expect: invalid("no claim key") },
+    { name: "no-seat-book-pay-mode-2", t: { ...typical, seatBook: new Uint8Array(20) }, expect: invalid("no seat book") },
+    // Two invalid rules at once: the earlier one is reported.
+    { name: "order-ids-before-move-mode", t: { ...typical, classes: [cl2(2, 3, 3, 1, 0, 10), cl2(1, 2, 3, 1, 10, 10)] }, expect: invalid("class ids not ascending") },
+    { name: "order-move-mode-before-overlap", t: { ...typical, classes: [cl2(1, 2, 3, 1, 0, 10), cl2(2, 3, 3, 1, 5, 10)] }, expect: invalid("moveMode above 2") },
+    { name: "order-class-table-before-root", t: { ...typical, classes: [cl2(1, 2, 3, 1, 0, 0)] }, root: rootOf(typical), expect: invalid("class slotCount is 0") },
+    { name: "order-root-before-witness", t: { ...movedClass3, witnesses: [witness(W.a, 1n, 0, 0)] }, root: rootOf(typical), expect: invalid("class root") },
+    { name: "order-witness-count-0-over-all-witnesses-first", t: { ...typical, witnesses: [witness(W.a, 1n, 99, 2), witness(W.b, 1n, 0, 0)] }, expect: invalid("witness slotCount is 0") },
+    { name: "order-witness-range-before-delegate", t: { ...typical, witnesses: [witness(W.a, 1n, 99, 2)], delegates: [delegate(K.delegate, 4, 1n)] }, expect: invalid("witness range past N") },
+    { name: "order-delegate-before-poster", t: { ...typical, delegates: [delegate(K.delegate, 4, 1n)], posters: [poster(0, "a"), poster(0, "a")] }, expect: invalid("delegate scopes reserved bits") },
+    { name: "order-poster-before-claim-key-length", t: { ...typical, posters: [poster(0, "a"), poster(0, "a")], claimKey: claimKey.slice(0, 32) }, expect: invalid("poster key repeated") },
+    { name: "order-claim-key-length-before-seat-book", t: { ...typical, claimKey: claimKey.slice(0, 32), seatBook: new Uint8Array(20) }, expect: invalid("claim key length") },
+    { name: "order-small-order-before-seat-book", t: { ...withClaimKey(uLE(0n)), seatBook: new Uint8Array(20) }, expect: invalid("claim key of small order") },
+    { name: "order-no-claim-key-before-seat-book", t: { ...typical, claimKey: new Uint8Array(0), seatBook: new Uint8Array(20) }, expect: invalid("no claim key") },
+  ];
+
+  const typicalBytes = encodeTermsV2(typical);
+  const fullBytes = encodeTermsV2(full);
+  const minimalBytes = encodeTermsV2(minimal);
+  const at = (b: Bytes, i: number, v: number) => {
+    const x = b.slice();
+    x[i] = v;
+    return x;
+  };
+  /** Absolute position of byte `byte` of head word `w`. */
+  const head = (w: number, byte = 31) => 32 + 32 * w + byte;
+  /** Absolute position of the start of the tail a head word points at. */
+  const tail = (b: Bytes, w: number) => 32 + Number(BigInt(h(b.slice(head(w, 0), head(w, 0) + 32))));
+  const addToWord = (b: Bytes, pos: number, delta: number) => {
+    const x = b.slice();
+    const v = BigInt(h(x.slice(pos, pos + 32))) + BigInt(delta);
+    x.set(uintBE(v, 32), pos);
+    return x;
+  };
+  const raw: { name: string; bytes: Bytes; root?: Bytes; expect: V2Expect }[] = [
+    { name: "empty", bytes: new Uint8Array(0), expect: unsupported("schema is not 2") },
+    { name: "short-10", bytes: new Uint8Array(10).fill(1), expect: unsupported("schema is not 2") },
+    { name: "63-bytes", bytes: typicalBytes.slice(0, 63), expect: unsupported("schema is not 2") },
+    { name: "64-bytes-0x20-then-2", bytes: typicalBytes.slice(0, 64), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "first-word-0x40", bytes: at(typicalBytes, 31, 0x40), expect: unsupported("schema is not 2") },
+    { name: "schema-with-bit-16", bytes: at(typicalBytes, head(0, 29), 1), expect: unsupported("schema is not 2") },
+    { name: "a-terms-v1-encoding", bytes: encodeTerms(baseTerms(N)), expect: unsupported("schema is not 2") },
+    { name: "schema-1-and-a-trailing-byte", bytes: concat(encodeTermsV2({ ...typical, schema: 1 }), new Uint8Array(1)), expect: unsupported("schema is not 2") },
+    { name: "trailing-word", bytes: concat(typicalBytes, new Uint8Array(32)), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "trailing-byte", bytes: concat(typicalBytes, new Uint8Array(1)), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "truncated-word", bytes: typicalBytes.slice(0, typicalBytes.length - 32), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "truncated-byte", bytes: typicalBytes.slice(0, typicalBytes.length - 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "transfer-cutoff-bit-64", bytes: at(typicalBytes, head(2, 23), 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "seat-book-high-byte", bytes: at(typicalBytes, head(7, 0), 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "class-id-bit-32", bytes: at(typicalBytes, tail(typicalBytes, 1) + 32 + 27, 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "class-move-mode-bit-8", bytes: at(typicalBytes, tail(typicalBytes, 1) + 64 + 30, 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "class-max-moves-bit-16", bytes: at(typicalBytes, tail(typicalBytes, 1) + 96 + 29, 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "class-pay-mode-bit-8", bytes: at(typicalBytes, tail(typicalBytes, 1) + 128 + 30, 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "class-first-slot-bit-32", bytes: at(typicalBytes, tail(typicalBytes, 1) + 160 + 27, 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "class-slot-count-bit-32", bytes: at(typicalBytes, tail(typicalBytes, 1) + 192 + 27, 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "witness-key-high-byte", bytes: at(typicalBytes, tail(typicalBytes, 3) + 32, 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "witness-not-after-bit-64", bytes: at(typicalBytes, tail(typicalBytes, 3) + 64 + 23, 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "delegate-scopes-bit-8", bytes: at(typicalBytes, tail(typicalBytes, 4) + 64 + 30, 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "poster-kind-bit-8", bytes: at(typicalBytes, tail(typicalBytes, 5) + 32 + 30, 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "poster-key-high-byte", bytes: at(typicalBytes, tail(typicalBytes, 5) + 64 + 11, 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "module-high-byte", bytes: at(fullBytes, tail(fullBytes, 8) + 32, 1), expect: invalid("not the canonical TermsV2 encoding") },
+    ...[1, 3, 4, 5, 6, 8, 9].map((w) => ({
+      name: `offset-word-${w}-plus-32`,
+      bytes: addToWord(fullBytes, head(w, 0), 32),
+      root: rootOf(full),
+      expect: invalid("not the canonical TermsV2 encoding"),
+    })),
+    { name: "offset-word-9-minus-32", bytes: addToWord(fullBytes, head(9, 0), -32), root: rootOf(full), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "witnesses-share-the-classes-tail", bytes: (() => { const x = minimalBytes.slice(); x.set(x.slice(head(1, 0), head(1, 0) + 32), head(3, 0)); return x; })(), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "claim-key-dirty-padding", bytes: at(typicalBytes, tail(typicalBytes, 6) + 32 + 63, 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "order-key-dirty-padding", bytes: at(fullBytes, fullBytes.length - 1, 1), root: rootOf(full), expect: invalid("not the canonical TermsV2 encoding") },
+    // 32 of the 33 key bytes: the last one is left in the padding, which is then not zero.
+    { name: "claim-key-length-word-minus-1", bytes: addToWord(typicalBytes, tail(typicalBytes, 6), -1), expect: invalid("not the canonical TermsV2 encoding") },
+    // 34 bytes: the extra byte is the first zero of the padding, so these ARE the canonical bytes of a 34-byte key.
+    { name: "claim-key-length-word-plus-1", bytes: addToWord(typicalBytes, tail(typicalBytes, 6), 1), expect: invalid("claim key length") },
+    { name: "claim-key-length-word-plus-32", bytes: addToWord(typicalBytes, tail(typicalBytes, 6), 32), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "classes-length-plus-1", bytes: addToWord(typicalBytes, tail(typicalBytes, 1), 1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "posters-length-minus-1", bytes: addToWord(typicalBytes, tail(typicalBytes, 5), -1), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "classes-length-huge", bytes: at(typicalBytes, tail(typicalBytes, 1), 0xff), expect: invalid("not the canonical TermsV2 encoding") },
+    { name: "order-key-length-huge", bytes: at(fullBytes, tail(fullBytes, 9), 0xff), root: rootOf(full), expect: invalid("not the canonical TermsV2 encoding") },
+  ];
+
+  const verdict = (bytes: Bytes, root: Bytes, name: string, want: V2Expect) => {
+    const v = checkTermsV2(bytes, N, ek, root);
+    const got: J =
+      v.verdict === "valid"
+        ? { schema: v.schema.toString(), verdict: v.verdict, unsupportedClasses: v.unsupportedClasses }
+        : { schema: v.schema.toString(), verdict: v.verdict, reason: v.reason };
+    const { schema: _s, ...rest } = got as { schema: string };
+    if (JSON.stringify(rest) !== JSON.stringify(want)) throw new Error(`terms v2 case ${name}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+    return got as { [k: string]: J };
+  };
+  const names = new Set<string>();
+  const unique = (n: string) => {
+    if (names.has(n)) throw new Error(`duplicate terms v2 case ${n}`);
+    names.add(n);
+  };
+  return {
+    note: NOTE,
+    N,
+    eventKey: h(ek),
+    encodings: cases.map((c) => {
+      unique(c.name);
+      const bytes = encodeTermsV2(c.t);
+      const root = c.root ?? rootOf(c.t);
+      return { name: c.name, terms: termsV2ToJson(c.t), bytes: h(bytes), root: h(root), ...verdict(bytes, root, c.name, c.expect) };
+    }),
+    raw: raw.map((c) => {
+      unique(c.name);
+      const root = c.root ?? rootOf(typical);
+      return { name: c.name, bytes: h(c.bytes), root: h(root), ...verdict(c.bytes, root, c.name, c.expect) };
+    }),
   };
 }
 
@@ -834,7 +1258,11 @@ function stamps(): J {
       itemInList: { span: list.length, segmentIndex: 1, path: segmentProof(list, 1).map(h) },
       batchPayload: h(payload),
       batchRoot: h(batchRoot(payload)),
-      entryInBatch: { span: BATCH_SIZE, segmentIndex: entryTagSegmentIndex(STAMP_OFFSET), path: segmentProof(payload, 0).map(h) },
+      entryInBatch: {
+        span: BATCH_SIZE,
+        segmentIndex: entryTagSegmentIndex(STAMP_OFFSET),
+        path: segmentProof(payload, entryTagSegmentIndex(STAMP_OFFSET)).map(h),
+      },
     },
   };
 }
@@ -847,6 +1275,8 @@ const FILES: Record<string, () => J> = {
   "signatures.json": signatures,
   "typed-data.json": typedData,
   "terms.json": terms,
+  "classes.json": classes,
+  "terms-v2.json": termsV2,
   "batch.json": batch,
   "acc.json": acc,
   "qr.json": qr,

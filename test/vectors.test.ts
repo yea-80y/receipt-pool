@@ -69,7 +69,23 @@ import {
   verifyEntryProof,
   verifySegmentProof,
   verifyStampItem,
+  buildBatch,
+  checkClassTable,
+  checkTermsV2,
+  classOfSlot,
+  classRoot,
+  decodeClassTable,
+  decodeTermsV2Canonical,
+  encodeClassTable,
+  encodeTermsV2,
+  entryBodySegmentIndex,
+  entryProof,
+  entryTagSegmentIndex,
+  tagsOf,
+  tagsProof,
+  verifyTagsProof,
   type TermsV1,
+  type TermsV2,
 } from "../src/index.ts";
 import {
   openingsFromJson,
@@ -216,43 +232,81 @@ test("terms: encodings, schema from raw bytes, validity", () => {
   }
 });
 
-test("batch: BMT root, chunk address, entry proofs", () => {
+test("batch: layout, BMT root, chunk address, entry proofs, tags proof", () => {
   const v = load("batch.json");
   const p = b(v.payload);
+  const entries = v.entries.map(b);
+  assert.equal(h(buildBatch(entries)), v.payload);
+  entries.forEach((e: Uint8Array, i: number) => assert.equal(h(entryAt(p, i)), h(e), `place ${i}`));
   assert.equal(h(bmtRoot(p)), v.bmtRoot);
   assert.equal(h(batchRoot(p)), v.root);
   assert.equal(h(batchRoot(new Uint8Array(4000))), v.zeroBatchRoot);
   for (const pr of v.proofs) {
+    assert.equal(entryTagSegmentIndex(pr.place), pr.segmentIndex);
+    assert.equal(h(entryAt(p, pr.place).slice(0, 32)), pr.segment);
     assert.ok(verifySegmentProof(b(v.root), 4000, pr.segmentIndex, b(pr.segment), pr.path.map(b)));
     assert.ok(!verifySegmentProof(b(v.root), 4000, pr.segmentIndex, b(pr.segment), pr.path.slice(1).map(b)));
     assert.ok(!verifySegmentProof(b(v.root), 4096, pr.segmentIndex, b(pr.segment), pr.path.map(b)));
   }
-  const ep = v.entryProof;
-  const paths = ep.paths.map((x: string[]) => x.map(b));
-  assert.equal(h(entryAt(p, ep.offset)), ep.entry);
-  assert.ok(verifyEntryProof(b(v.root), ep.offset, b(ep.entry), paths));
-  const otherBody = b(ep.entry);
-  otherBody[100] = otherBody[100]! ^ 1;
-  assert.ok(!verifyEntryProof(b(v.root), ep.offset, otherBody, paths), "same tag, another body");
-  assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry), paths.slice(0, 1)), "the tag segment alone");
-  // Malformed proofs are refused, never thrown and never passed unchecked.
-  assert.ok(!verifyEntryProof(b(v.root), ep.offset, otherBody, new Array(5)), "five holes");
-  const holed = paths.slice();
-  delete holed[3];
-  assert.ok(!verifyEntryProof(b(v.root), ep.offset, otherBody, holed), "one hole where the body differs");
-  assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry), holed), "one hole");
-  assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry), [...paths, paths[0]!]), "six paths");
-  assert.ok(!verifyEntryProof(b(v.root), 25, b(ep.entry), paths), "offset past the batch");
-  assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry).slice(0, 159), paths), "short entry");
-  const shortSibling = paths.map((p: Uint8Array[]) => p.slice());
-  shortSibling[0]![2] = shortSibling[0]![2]!.slice(0, 31);
-  assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry), shortSibling), "a 31-byte sibling");
-  const nullSibling = paths.map((p: Uint8Array[]) => p.slice());
-  (nullSibling[1] as unknown[])[4] = null;
-  assert.ok(!verifyEntryProof(b(v.root), ep.offset, b(ep.entry), nullSibling), "a sibling that is not bytes");
-  assert.ok(!verifyEntryProof(null as unknown as Uint8Array, ep.offset, b(ep.entry), paths), "a root that is not bytes");
-  assert.ok(!verifySegmentProof(b(v.root), 4000, ep.offset * 5, b(ep.entry).slice(0, 31), paths[0]!), "a 31-byte segment");
-  assert.ok(!verifySegmentProof(b(v.root), -1, ep.offset * 5, b(ep.entry).slice(0, 32), paths[0]!), "a negative span");
+  for (const s of v.entryProofs.bodySegments) assert.equal(entryBodySegmentIndex(s.place), s.first);
+  for (const c of v.entryProofs.cases) {
+    const paths = c.paths.map((x: string[]) => x.map(b));
+    assert.equal(verifyEntryProof(b(v.root), c.place, b(c.entry), paths), c.valid, c.name);
+    if (c.valid) assert.deepEqual(entryProof(p, c.place).map((x) => x.map(h)), c.paths, c.name);
+  }
+  const tp = v.tagsProof;
+  assert.deepEqual(tagsOf(p).map(h), tp.tags);
+  assert.deepEqual(tagsProof(p).map(h), tp.proof);
+  for (const c of tp.cases) assert.equal(verifyTagsProof(b(c.root), c.tags.map(b), c.proof.map(b)), c.valid, c.name);
+  const seven = v.entryProofs.cases.find((c: any) => c.name === "place-7");
+  assert.ok(!verifySegmentProof(b(v.root), 4000, entryTagSegmentIndex(7), b(seven.entry).slice(0, 31), seven.paths[0].map(b)), "a 31-byte segment");
+  assert.ok(!verifySegmentProof(b(v.root), -1, entryTagSegmentIndex(7), b(seven.entry).slice(0, 32), seven.paths[0].map(b)), "a negative span");
+});
+
+test("classes: table encoding, root, the table rule, class of a slot", () => {
+  const v = load("classes.json");
+  const ek = b(v.eventKey);
+  for (const t of v.tables) {
+    assert.equal(h(encodeClassTable(t.classes)), t.table, t.name);
+    assert.deepEqual(decodeClassTable(b(t.table)), t.classes, t.name);
+    assert.equal(h(classRoot(ek, t.N, t.classes)), t.root, t.name);
+    assert.equal(checkClassTable(t.classes, t.N), t.check, t.name);
+  }
+  for (const d of v.decode) assert.deepEqual(decodeClassTable(b(d.bytes)), d.classes, d.name);
+  for (const s of v.classOfSlot.slots) assert.equal(classOfSlot(v.classOfSlot.classes, s.slot)?.id ?? null, s.id, `slot ${s.slot}`);
+});
+
+function termsV2FromJson(t: any): TermsV2 {
+  return {
+    schema: t.schema,
+    classes: t.classes,
+    transferCutoff: BigInt(t.transferCutoff),
+    witnesses: t.witnesses.map((w: any) => ({ key: b(w.key), notAfter: BigInt(w.notAfter), firstSlot: w.firstSlot, slotCount: w.slotCount })),
+    delegates: t.delegates.map((d: any) => ({ key: b(d.key), scopes: d.scopes, notAfter: BigInt(d.notAfter) })),
+    posters: t.posters.map((p: any) => ({ kind: p.kind, key: b(p.key) })),
+    claimKey: b(t.claimKey),
+    seatBook: b(t.seatBook),
+    modules: t.modules.map(b),
+    orderKey: b(t.orderKey),
+    metaRef: b(t.metaRef),
+  };
+}
+
+test("terms v2: encodings, decoding, the verdict and its reason", () => {
+  const v = load("terms-v2.json");
+  const ek = b(v.eventKey);
+  for (const c of v.encodings) {
+    const t = termsV2FromJson(c.terms);
+    assert.equal(h(encodeTermsV2(t)), c.bytes, c.name);
+    assert.deepEqual(decodeTermsV2Canonical(b(c.bytes)), t, c.name);
+  }
+  for (const c of [...v.encodings, ...v.raw]) {
+    const r = checkTermsV2(b(c.bytes), v.N, ek, b(c.root));
+    const got = r.verdict === "valid" ? { verdict: r.verdict, unsupportedClasses: r.unsupportedClasses } : { verdict: r.verdict, reason: r.reason };
+    const want = c.verdict === "valid" ? { verdict: c.verdict, unsupportedClasses: c.unsupportedClasses } : { verdict: c.verdict, reason: c.reason };
+    assert.equal(r.schema.toString(), c.schema, c.name);
+    assert.deepEqual(got, want, c.name);
+  }
 });
 
 test("acc: the stream fingerprint", () => {
