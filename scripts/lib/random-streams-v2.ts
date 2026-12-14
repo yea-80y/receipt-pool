@@ -60,7 +60,7 @@ class Gen {
   constructor(seed: number) {
     this.r = new Rng(seed);
     this.alt = this.r.chance(0.2);
-    this.w = new WorldV2(`random/${seed}`, this.alt ? { N: ALT_N, classes: ALT_CLASSES } : {});
+    this.w = new WorldV2(`random/${seed}`, this.alt ? { N: ALT_N, classes: ALT_CLASSES, seatBook: W.stranger.addr } : { seatBook: W.stranger.addr });
   }
 
   /** A time a little after `t`, or the same second, or just either side of a boundary that matters. */

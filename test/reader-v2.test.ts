@@ -82,7 +82,7 @@ function eventOf(versions: { terms: TermsV2 | Bytes; fromBatch: number }[]): Eve
     pool: ctx.pool,
     eventKey: EK,
     N,
-    root: classRoot(EK, N, table),
+    root: classRoot(EK, N, terms().seatBook, table),
     cancelled: false,
     cancelledFromBatch: 0,
     versions: versions.map((v) => ({ terms: v.terms instanceof Uint8Array ? v.terms : encodeTermsV2(v.terms), fromBatch: v.fromBatch, time: 100n })),

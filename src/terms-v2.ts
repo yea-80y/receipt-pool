@@ -272,7 +272,7 @@ export function checkTermsV2(terms: Bytes, N: number, eventKey: Bytes, root: Byt
   const table = classTableOf(t);
   const tableReason = checkClassTable(table, N);
   if (tableReason !== null) return invalid(tableReason);
-  if (!equal(classRoot(eventKey, N, table), root)) return invalid("class root");
+  if (!equal(classRoot(eventKey, N, t.seatBook, table), root)) return invalid("class root");
   if (t.witnesses.some((w) => w.slotCount < 1)) return invalid("witness slotCount is 0");
   if (t.witnesses.some((w) => w.firstSlot + w.slotCount > N)) return invalid("witness range past N");
   if (t.delegates.some((d) => (d.scopes & SCOPES_RESERVED_MASK) !== 0)) return invalid("delegate scopes reserved bits");

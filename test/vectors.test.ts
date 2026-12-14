@@ -269,7 +269,7 @@ test("classes: table encoding, root, the table rule, class of a slot", () => {
   for (const t of v.tables) {
     assert.equal(h(encodeClassTable(t.classes)), t.table, t.name);
     assert.deepEqual(decodeClassTable(b(t.table)), t.classes, t.name);
-    assert.equal(h(classRoot(ek, t.N, t.classes)), t.root, t.name);
+    assert.equal(h(classRoot(ek, t.N, b(t.seatBook), t.classes)), t.root, t.name);
     assert.equal(checkClassTable(t.classes, t.N), t.check, t.name);
   }
   for (const d of v.decode) assert.deepEqual(decodeClassTable(b(d.bytes)), d.classes, d.name);
