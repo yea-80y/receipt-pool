@@ -195,14 +195,14 @@ function termsOf(ev: Ev, o: { seatPay?: number; posters?: TestKey[]; claimsLocke
  * Registers an event of the account in the registry, and (seated, unless told not to) in the book. Seated: the class
  * root names the book, and class 2 is sold through it unless `firstPay` says otherwise for the first version.
  */
-async function eventOn(label: string, o: { seated?: boolean; inBook?: boolean; firstPay?: number } = {}): Promise<Ev> {
+async function eventOn(label: string, o: { seated?: boolean; inBook?: boolean; firstPay?: number; posters?: TestKey[] } = {}): Promise<Ev> {
   const seated = o.seated ?? true;
   const salt = testBytes32(`seat-sync/${label}/salt`);
   const eventKey = deriveEventKey(TEST_CHAIN_ID, TEST_REGISTRY, ACCOUNT.addr, salt);
   const seats = seated && (o.inBook ?? true) ? await registerSeats(a, { account: ACCOUNT.addr, salt, seats: N, pay: PAY_WITNESS }) : null;
   const ev: Ev = { label, salt, eventKey, claim: claimKeyOf(eventKey, testBytes32(`seat-sync/${label}/kE`)), seated, seats, at: await a.time() };
   const root = classRoot(eventKey, N, seated ? TEST_BOOK : ZERO20, TABLE);
-  await registryCall(a, ACCOUNT.addr, "register", [toHex(salt), N, toHex(root), toHex(termsOf(ev, { seatPay: o.firstPay }))]);
+  await registryCall(a, ACCOUNT.addr, "register", [toHex(salt), N, toHex(root), toHex(termsOf(ev, { seatPay: o.firstPay, posters: o.posters }))]);
   return ev;
 }
 
@@ -452,7 +452,10 @@ test("resume: from a proven head only the later sales are read; at the head noth
   ]);
 
   const w = watched();
-  const later = await syncSeatSales(w.ops, target(ev), first.head);
+  const given = { count: first.head.count, fingerprint: first.head.fingerprint.slice() };
+  const later = await syncSeatSales(w.ops, target(ev), given);
+  // What the read returns is its own: the caller's checkpoint changed afterwards does not change it.
+  given.fingerprint.fill(0);
   assert.equal(later.block.number, b5);
   assert.deepEqual(later.from, first.head);
   assert.deepEqual(later.sales, all.slice(4));
@@ -725,8 +728,11 @@ test("version blocks: the block of the first batch each version governs, agreed;
   const p1 = bought(ev, [12], [K.holderB]);
   await buy(ev, p1);
   await postBatch(POSTER); // batch 3
-  // Version 1 (from batch 4): class 2 is no longer sold through the book, and a second poster is listed.
-  await registryCall(a, ACCOUNT.addr, "update", [toHex(ev.eventKey), toHex(termsOf(ev, { seatPay: PAY_MODE.HIDDEN_CLAIM, posters: [POSTER, POSTER2] }))]);
+  // Version 1 (from batch 4): class 2 is no longer sold through the book, and a second poster is listed. Version 2,
+  // with no batch between, from batch 4 too: the same terms again.
+  const v1 = toHex(termsOf(ev, { seatPay: PAY_MODE.HIDDEN_CLAIM, posters: [POSTER, POSTER2] }));
+  await registryCall(a, ACCOUNT.addr, "update", [toHex(ev.eventKey), v1]);
+  await registryCall(a, ACCOUNT.addr, "update", [toHex(ev.eventKey), v1]);
   const p2 = bought(ev, [13], [K.holderC]);
   await buy(ev, p2); // after version 1 was registered, with no batch since
   await a.finalise();
@@ -738,9 +744,12 @@ test("version blocks: the block of the first batch each version governs, agreed;
   // (a) No batch since version 1: its block is not known (null), and every sale stands under version 0.
   const w = watched();
   const r = await syncDoorV2(w.ops, pins, ev.claim.secret, now);
-  assert.equal(r.sync.event.versions[1]!.fromBatch, 4);
+  assert.deepEqual(
+    r.sync.event.versions.map((v) => v.fromBatch),
+    [2, 4, 4],
+  );
   assert.equal(r.sync.count, 4);
-  assert.deepEqual(r.sync.seats!.versionBlocks, [b2, null]);
+  assert.deepEqual(r.sync.seats!.versionBlocks, [b2, null, null]);
   // Both operators asked for the one record, once, at the agreed block.
   for (const reqs of [w.a(), w.b()]) assert.deepEqual(recordsAsked(reqs), [uintWord(32) + uintWord(1) + uintWord(2)]);
   assert.deepEqual(verdicts(r.view.read.sales), ["11:ticket", "12:ticket", "13:ticket"]);
@@ -758,11 +767,17 @@ test("version blocks: the block of the first batch each version governs, agreed;
   const now2 = (await a.time()) + 5n;
   const w2 = watched();
   const r2 = await syncDoorV2(w2.ops, pins, ev.claim.secret, now2);
-  assert.deepEqual(r2.sync.seats!.versionBlocks, [b2, b4]);
+  assert.deepEqual(r2.sync.seats!.versionBlocks, [b2, b4, b4]);
+  // Batch 4 is asked for once, though two versions start at it.
   for (const reqs of [w2.a(), w2.b()]) assert.deepEqual(recordsAsked(reqs), [uintWord(32) + uintWord(2) + uintWord(2) + uintWord(4)]);
-  // The batches before the event's first version are not read for it.
+  // The batches before the event's first version are not read for it, by the door nor by the event's whole read.
   assert.deepEqual(
     r2.sync.batches.map((b) => b.index),
+    [2, 3, 4, 5],
+  );
+  const whole = await syncEvent(ops(), { chainId: TEST_CHAIN_ID, stream: TEST_POOL, registry: TEST_REGISTRY, eventKey: ev.eventKey, account: ACCOUNT.addr }, 0n);
+  assert.deepEqual(
+    whole.batches.map((b) => b.index),
     [2, 3, 4, 5],
   );
   // The sale made before batch 4's block keeps version 0; those in its block (before it in the block or after it)
@@ -773,7 +788,7 @@ test("version blocks: the block of the first batch each version governs, agreed;
   assert.equal(says(r2.view, qr(ev, 3, K.holderA), now2), "admit/on-chain");
   // A pass that pins only version 0 reads every sale under it; what the chain shows still reads them by the rule.
   const p = await syncDoorV2(ops(), await pinsOf(ev, 1), ev.claim.secret, now2);
-  assert.deepEqual(p.sync.seats!.versionBlocks, [b2, b4]);
+  assert.deepEqual(p.sync.seats!.versionBlocks, [b2, b4, b4]);
   assert.deepEqual(verdicts(p.view.read.sales), ["11:ticket", "12:ticket", "13:ticket", "14:ticket", "15:ticket", "16:ticket"]);
   assert.deepEqual(verdicts(p.view.snapshot.read.sales), verdicts(r2.view.read.sales));
   // The poster only the unpinned version lists is fetched too, in the first round with the others (each round's keys
@@ -788,14 +803,14 @@ test("version blocks: the block of the first batch each version governs, agreed;
   // The records come from both operators: one that differs is a disagreement.
   const flip: Change = (req, result) => (isCall(req, "recordsAt(uint256[])") ? setWord(result, 3, uintWord(1n << 200n)) : result);
   await fails(syncDoorV2(ops(lie(flip)), pins, ev.claim.secret, now2), "operators-disagree", "recordsAt()");
-  // Version 1 said (by both) to start at the stream's count (6): its first batch is not there yet, so null. One past
-  // it cannot be on any chain.
+  // The last version said (by both) to start at the stream's count (6): its first batch is not there yet, so null.
+  // One past it cannot be on any chain.
   const startsAt =
     (fromBatch: number): Change =>
     (req, result) =>
-      isCall(req, "version(bytes32,uint256)") && String(req.params[0].data).endsWith(uintWord(1)) ? setWord(result, 1, uintWord(fromBatch)) : result;
+      isCall(req, "version(bytes32,uint256)") && String(req.params[0].data).endsWith(uintWord(2)) ? setWord(result, 1, uintWord(fromBatch)) : result;
   const atEnd = await syncDoorV2(ops(lie(startsAt(6)), lie(startsAt(6))), pins, ev.claim.secret, now2);
-  assert.deepEqual(atEnd.sync.seats!.versionBlocks, [b2, null]);
+  assert.deepEqual(atEnd.sync.seats!.versionBlocks, [b2, b4, null]);
   await fails(syncDoorV2(ops(lie(startsAt(7)), lie(startsAt(7))), pins, ev.claim.secret, now2), "rpc", "batch 7, past the stream's 6 batches");
 });
 
@@ -912,6 +927,12 @@ test("the posters' read and the registry's read, now shared with the door on sch
     (sig: string): Change =>
     (req, result) =>
       isCall(req, sig) ? flipLast(result) : result;
+  // The posters' limits: refused before anything is asked.
+  const quiet = watched();
+  for (const o of [{ ownRecordsPerCall: 0 }, { maxOwnBatches: -1 }]) {
+    await assert.rejects(syncPosters(quiet.ops, stream, [POSTER.addr], [], o), /ownRecordsPerCall|maxOwnBatches/);
+  }
+  assert.equal(quiet.a().length + quiet.b().length, 0);
   await fails(syncPosters(ops(lie(onCall("head()"))), stream, [POSTER.addr]), "operators-disagree", "head()");
   await fails(syncPosters(ops(lie(onCall("headsOf(address[])"))), stream, [POSTER.addr]), "operators-disagree", "headsOf()");
   // The door: the registry's record as it is, a cancelled event included.
@@ -922,6 +943,24 @@ test("the posters' read and the registry's read, now shared with the door on sch
   // A registered event with no version (both operators say so) is an operator's fault.
   const noVersions: Change = (req, result) => (isCall(req, "eventOf(bytes32)") ? setWord(result, 5, uintWord(0)) : result);
   await fails(syncDoorV2(ops(lie(noVersions), lie(noVersions)), pins, ev.claim.secret, now), "rpc", "no terms version");
+});
+
+test("a round that needs no key's batches still reads the seat book, and asks for no key's batches", async () => {
+  // Both operators say the account has no key (a registry never does: registering needs one) and the terms list no
+  // poster: the first round needs the book alone, the second the buyer's batches (a holder's own count for its seat).
+  const ev = await eventOn("keyless", { posters: [] });
+  const p = bought(ev, [12], [K.holderB]);
+  const sold = await buy(ev, p);
+  await a.finalise();
+  const now = (await a.time()) + 5n;
+  const noKeys: Change = (req, result) => (isCall(req, "keyCount(address)") ? setWord(result, 0, uintWord(0)) : result);
+  const w = watched(lie(noKeys), lie(noKeys));
+  const d = await syncDoorV2(w.ops, { ...(await pinsOf(ev)), keys: [] }, ev.claim.secret, now);
+  assert.deepEqual(d.sync.event.keys, []);
+  assert.deepEqual(d.sync.seats!.sales, salesOf([[p, sold]]));
+  assert.deepEqual(d.sync.covered, [K.holderB.addr]);
+  assert.deepEqual([d.view.read.needSeatBook, d.view.read.needPosters], [null, []]);
+  for (const reqs of [w.a(), w.b()]) assert.equal(callsTo(reqs, "headsOf(address[])"), 1);
 });
 
 test("rounds: each owner the read finds is fetched at the same block until nothing more is asked; a move by an owner's own key applies", async () => {
@@ -988,6 +1027,10 @@ test("rounds: each owner the read finds is fetched at the same block until nothi
   await fails(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxRounds: 2 }), "too-many-rounds");
   await fails(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxRounds: 1 }), "too-many-rounds", "after 1 rounds", "2 keys");
   for (const maxRounds of [0, 1.5]) await assert.rejects(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxRounds }), /maxRounds/);
+  // A claim secret of another length: refused before anything is asked.
+  const early = watched();
+  await assert.rejects(syncDoorV2(early.ops, pins, ev.claim.secret.slice(1), now), /claim secret/);
+  assert.equal(early.a().length + early.b().length, 0);
   // The keys' limits are the posters' read's: checked before anything is asked, and a key past the limit fails.
   for (const o of [{ ownRecordsPerCall: 0 }, { ownRecordsPerCall: 1.5 }, { maxOwnBatches: -1 }, { maxOwnBatches: 1.5 }]) {
     const quiet = watched();
