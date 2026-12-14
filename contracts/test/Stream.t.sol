@@ -621,7 +621,7 @@ contract StreamTest is Test {
 
     /// forge-config: default.fuzz.runs = 96
     function testFuzz_ownListsMatchModel(bytes32 seed) public {
-        uint256 n = 10;
+        uint256 n = 16;
         Model memory m;
         m.roots = new bytes32[](n);
         m.posters = new address[](n);
@@ -635,7 +635,8 @@ contract StreamTest is Test {
         uint256 blockNumber = 30_000_000;
         for (uint256 i = 0; i < n; i++) {
             uint256 x = uint256(keccak256(abi.encode(seed, "step", i)));
-            uint256 a = x % 4;
+            // The first poster gets most batches, so its list runs over several storage words.
+            uint256 a = x % 8 < 5 ? 0 : x % 8 - 4;
             // Often the same block and second as the batch before.
             time += (x >> 8) % 3 == 0 ? 0 : (x >> 16) % 600;
             blockNumber += (x >> 32) % 3;
@@ -743,6 +744,47 @@ contract StreamTest is Test {
         assertEq(mine[0], 0);
         assertEq(mine[1], 2);
         assertEq(stream.indexesOf(relayer, 0, 1)[0], 1);
+    }
+
+    /// @dev A poster's list keeps five indexes to a storage word: every position of a word, the step from one word
+    /// to the next, and a neighbour's list in between, read whole and from every starting point.
+    function test_ownListAcrossStorageWords() public {
+        uint48[] memory mine = new uint48[](13);
+        uint48[] memory theirs = new uint48[](26);
+        uint256 total;
+        uint256 other;
+        for (uint256 k = 0; k < 13; k++) {
+            // One, two or three batches of the other poster between this poster's.
+            for (uint256 j = 0; j <= k % 3; j++) {
+                theirs[other++] = uint48(total++);
+                postAs(relayer, new bytes(4000));
+            }
+            mine[k] = uint48(total++);
+            if (k % 2 == 0) postAs(signer, new bytes(4000));
+            else postForAs(relayer, signerKey, new bytes(4000), NEVER, uint48(k));
+            // The list so far, after every batch.
+            uint48[] memory soFar = stream.indexesOf(signer, 0, uint48(k + 1));
+            for (uint256 i = 0; i <= k; i++) assertEq(soFar[i], mine[i]);
+        }
+        assertEq(countOf(signer), 13);
+        for (uint48 from = 0; from <= 13; from++) {
+            for (uint48 len = 0; from + len <= 13; len++) {
+                uint48[] memory page = stream.indexesOf(signer, from, len);
+                (uint48[] memory page2, bytes memory recs) = stream.ownRecords(signer, from, len);
+                assertEq(page.length, len);
+                assertEq(page2.length, len);
+                for (uint256 i = 0; i < len; i++) {
+                    assertEq(page[i], mine[from + i]);
+                    assertEq(page2[i], mine[from + i]);
+                    assertEq(address(bytes20(slice(recs, 64 * i + 32, 20))), signer);
+                }
+            }
+        }
+        uint48[] memory all = stream.indexesOf(relayer, 0, uint48(other));
+        for (uint256 i = 0; i < other; i++) {
+            assertEq(all[i], theirs[i]);
+            assertEq(posterOf(all[i]), relayer);
+        }
     }
 
     function test_batchesInTheOrderAsked() public {
@@ -866,30 +908,42 @@ contract StreamTest is Test {
         floor_ = 21000 + 10 * (4 * nonzero + zeros);
     }
 
-    /// @dev Gas a transaction pays for this call, and how far that is over the floor (0 = the floor alone).
-    function paid(string memory what, address sender, bytes memory data) internal returns (uint256 total, uint256 over) {
-        (uint256 standard, uint256 floor_) = floorOf(data);
-        uint256 execution = measure(sender, data);
-        total = standard + execution > floor_ ? standard + execution : floor_;
+    /// @dev What a transaction pays for this call, and how far that is over the floor (0 = the floor alone). Only
+    /// under `isolate`, where each call is a transaction of its own and the figure is the whole transaction's gas
+    /// (it matched Base Sepolia's receipts to within the input's zero bytes, 12-14). Without it, a word this test
+    /// wrote earlier counts as already changed and each update reads 2,800 gas cheaper than a real one.
+    function paid(string memory what, address sender, bytes memory data) internal returns (uint256 over) {
+        (, uint256 floor_) = floorOf(data);
+        vm.prank(sender, sender);
+        (bool ok,) = address(stream).call(data);
+        assertTrue(ok);
+        uint256 total = vm.lastCallGas().gasTotalUsed;
+        assertGe(total, floor_, "run this test under isolate");
         over = total - floor_;
         console.log(what);
         console.log("  input bytes", data.length, "floor", floor_);
-        console.log("  execution", execution, "standard + execution", standard + execution);
         console.log("  pays", total, "over the floor by", over);
     }
 
+    /// forge-config: default.isolate = true
     function test_gasAgainstCalldataFloor() public {
         vm.warp(1_900_000_000);
         bytes32 seed = keccak256("floor");
-        (, uint256 over) = paid("post, the stream's first batch", poster, postData(payloadOf(seed, 0)));
-        (uint256 later, uint256 laterOver) = paid("post, a later batch of the same poster", poster, postData(payloadOf(seed, 1)));
-        (, uint256 firstForOver) = paid("postFor, the signer's first batch", relayer, postForData(payloadOf(seed, 2)));
-        (uint256 laterFor, uint256 laterForOver) = paid("postFor, a later batch of the same signer", relayer, postForData(payloadOf(seed, 3)));
-        over;
-        firstForOver;
-        // The everyday cases, pinned so a change that costs gas is seen: at most 3% over the floor.
-        assertLt(laterOver * 100, later * 3);
-        assertLt(laterForOver * 100, laterFor * 3);
+        // Someone else's batch first, so that no index below is 0 (a stored 0 leaves its word empty).
+        postAs(makeAddr("an earlier poster"), payloadOf(seed, 99));
+        for (uint256 k = 0; k < 11; k++) {
+            uint256 over = paid(string.concat("post, the poster's batch ", vm.toString(k)), poster, postData(payloadOf(seed, k)));
+            // Four in five pay the floor alone; the fifth takes a new word for the poster's list.
+            if (k % 5 != 0) assertEq(over, 0);
+            else if (k != 0) assertLt(over, 7_000);
+            else assertLt(over, 25_000);
+        }
+        for (uint256 k = 0; k < 11; k++) {
+            uint256 over = paid(string.concat("postFor, the signer's batch ", vm.toString(k)), relayer, postForData(payloadOf(seed, 20 + k)));
+            if (k % 5 != 0) assertEq(over, 0);
+            else if (k != 0) assertLt(over, 9_500);
+            else assertLt(over, 27_500);
+        }
     }
 
     function slice(bytes memory b, uint256 start, uint256 len) internal pure returns (bytes memory out) {

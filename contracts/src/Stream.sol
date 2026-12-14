@@ -45,7 +45,8 @@ contract Stream {
     mapping(uint256 => bytes32) private _records;
     /// @dev A poster's word: its fingerprint (26 bytes) || the number of its batches (uint48).
     mapping(address => uint256) private _posters;
-    /// @dev _own[poster][k] = the stream index of that poster's k-th batch.
+    /// @dev _own[poster][j] = the stream indexes of that poster's batches 5j .. 5j + 4, 48 bits each, the first in
+    /// the lowest bits: four posts in five update a word instead of taking a new one.
     mapping(address => mapping(uint256 => uint256)) private _own;
 
     /// @notice Posts one batch as the sender. Only a top-level call by a plain key: not a contract, not a delegated
@@ -117,7 +118,7 @@ contract Stream {
     }
 
     /// @dev `own` is `who`'s word as read by the caller. A count cannot reach 2^48 (a block holds a few thousand
-    /// batches at most), so `k + 1` never carries into the fingerprint and an index always fits a uint48.
+    /// batches at most), so `k + 1` never carries into the fingerprint and an index always fits its 48 bits.
     function _append(address who, uint256 own, bytes32 root) private {
         uint256 index = _count;
         uint48 time = uint48(block.timestamp);
@@ -128,7 +129,7 @@ contract Stream {
         _acc = acc;
         _count = index + 1;
         uint256 k = own & COUNT_MASK;
-        _own[who][k] = index;
+        _own[who][k / 5] |= index << (48 * (k % 5));
         uint256 mine = uint256(keccak256(abi.encode(own & ~COUNT_MASK, index, root, time, blockNumber)));
         _posters[who] = (mine & ~COUNT_MASK) | (k + 1);
         emit Posted(index, who, root, acc);
@@ -190,7 +191,7 @@ contract Stream {
         _inOwnRange(who, from, n);
         out = new uint48[](n);
         for (uint256 k = 0; k < n; k++) {
-            out[k] = uint48(_own[who][uint256(from) + k]);
+            out[k] = uint48(_ownAt(who, uint256(from) + k));
         }
     }
 
@@ -200,10 +201,14 @@ contract Stream {
         indexes = new uint48[](n);
         out = new bytes(64 * uint256(n));
         for (uint256 k = 0; k < n; k++) {
-            uint256 index = _own[who][uint256(from) + k];
+            uint256 index = _ownAt(who, uint256(from) + k);
             indexes[k] = uint48(index);
             _copyRecord(out, k, index);
         }
+    }
+
+    function _ownAt(address who, uint256 k) private view returns (uint256) {
+        return (_own[who][k / 5] >> (48 * (k % 5))) & COUNT_MASK;
     }
 
     function _inOwnRange(address who, uint48 from, uint48 n) private view {

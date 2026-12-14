@@ -10,7 +10,7 @@ import {Deploy} from "../script/Deploy.s.sol";
 /// @notice The pinned build. A compiler, setting or source change moves these hashes: then the change is deliberate,
 /// the hashes are updated here, and the deployment record and the audit scope follow.
 contract BuildTest is Test {
-    bytes32 constant STREAM_INIT = 0xc8a7bfa25f32232b5f886c727386e07e629ea545760d5f82d40b1c631e93cea8;
+    bytes32 constant STREAM_INIT = 0x5c4c02504ac034af9816ea950f4d88a7628af0d56adf6a2e4c921cfe7ce74ee0;
     bytes32 constant REGISTRY_INIT = 0x8b06e63419f9a36c7f4b7ff9f79c1f4f6027cf55897eec1c71a56851951e8b19;
     bytes32 constant KEYSTORE_INIT = 0x4fc25d10c2dc72ff93b1129aa2fe75eb0fd60684007605e5a5c3018dccf53c0e;
 
