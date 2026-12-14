@@ -138,7 +138,7 @@ def check_terms_v2(raw: bytes, n: int, event_key: bytes, root: bytes) -> dict:
     reason = check_class_table(table, n)
     if reason is not None:
         return out("invalid", reason)
-    if class_root(event_key, n, table) != root:
+    if class_root(event_key, n, t.seat_book, table) != root:
         return out("invalid", "class root")
     if any(count == 0 for _, _, _, count in t.witnesses):
         return out("invalid", "witness slotCount is 0")

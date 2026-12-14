@@ -2,10 +2,10 @@
 // R_E. A slot's class is the class whose range holds it, so no later terms version can move a slot to another
 // class: a version whose table hashes to anything else is not VALID.
 //   classTable = for each class, in the order given: u32(id) || u32(firstSlot) || u32(slotCount), 32-byte words
-//   R_E        = H(DOM_class-root, eventKey, N, classTable)
+//   R_E        = H(DOM_class-root, eventKey, N, addr(seatBook), classTable)
 
-import { bytesToBigInt, concat, type Bytes } from "./bytes.ts";
-import { H, b32, u32 } from "./hash.ts";
+import { assertLength, bytesToBigInt, concat, type Bytes } from "./bytes.ts";
+import { H, addr, b32, u32 } from "./hash.ts";
 import { DOM } from "./domains.ts";
 
 export interface ClassRange {
@@ -73,13 +73,18 @@ export function checkClassTable(classes: ClassRange[], N: number): string | null
   return null;
 }
 
-/** R_E = keccak256(DOM.classRoot || b32(eventKey) || u32(N) || encodeClassTable(classes)), i.e. H over the words. */
-export function classRoot(eventKey: Bytes, N: number, classes: ClassRange[]): Bytes {
+/**
+ * R_E = keccak256(DOM.classRoot || b32(eventKey) || u32(N) || addr(seatBook) || encodeClassTable(classes)), i.e. H over
+ * the words. seatBook is the event's 20-byte seat book address (all zero when it has none): the root pins it, so no
+ * later terms version can name another one.
+ */
+export function classRoot(eventKey: Bytes, N: number, seatBook: Bytes, classes: ClassRange[]): Bytes {
   assertN(N);
+  assertLength(seatBook, 20, "seatBook");
   const table = encodeClassTable(classes);
   const words: Bytes[] = [];
   for (let at = 0; at < table.length; at += WORD) words.push(table.slice(at, at + WORD));
-  return H(DOM.classRoot, b32(eventKey), u32(N), ...words);
+  return H(DOM.classRoot, b32(eventKey), u32(N), addr(seatBook), ...words);
 }
 
 /** The class whose range holds `slot`, or undefined (a slot in no range has no class, so no valid entries). */

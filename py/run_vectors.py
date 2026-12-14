@@ -113,7 +113,7 @@ def check_classes(tally, v):
     for t in v["tables"]:
         table = triples(t["classes"])
         ok = ("0x" + encode_class_table(table).hex() == t["table"]
-              and "0x" + class_root(ek, t["N"], table).hex() == t["root"]
+              and "0x" + class_root(ek, t["N"], hexb(t["seatBook"]), table).hex() == t["root"]
               and decode_class_table(hexb(t["table"])) == table)
         tally.check(f, t["name"] + " table and root", ok, "differs")
         got = check_class_table(table, t["N"])

@@ -1,11 +1,11 @@
 """The class table and its root, from the format text.
 
 A class is (id, firstSlot, slotCount), each a uint32 written as one 32-byte word; the table is the classes in the
-order given. The registry holds R_E = H(DOM_class-root, eventKey, N, table words). A slot's class is the class
+order given. The registry holds R_E = H(DOM_class-root, eventKey, N, seatBook, table words). A slot's class is the class
 whose range holds it.
 """
 
-from .reader import H, dom, u256
+from .reader import H, addr_word, dom, u256
 
 DOM_CLASS_ROOT = dom("class-root")
 U32 = 1 << 32
@@ -50,9 +50,9 @@ def check_class_table(classes, n: int):
     return None
 
 
-def class_root(event_key: bytes, n: int, classes) -> bytes:
+def class_root(event_key: bytes, n: int, seat_book: bytes, classes) -> bytes:
     _check_n(n)
-    return H(DOM_CLASS_ROOT, event_key, u256(n), *(u256(x) for c in classes for x in c))
+    return H(DOM_CLASS_ROOT, event_key, u256(n), addr_word(seat_book), *(u256(x) for c in classes for x in c))
 
 
 def class_of_slot(classes, slot: int):

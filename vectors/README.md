@@ -14,7 +14,7 @@ durations in seconds, schema numbers, secp256k1 scalars) are decimal strings; sm
 | `entries.json` | one entry of each kind: struct hash, digest, signature, plaintext, body key, iv, keystream, the 160 bytes |
 | `signatures.json` | the strict signature rule: valid, both parities, s at n/2 and n/2 + 1, r = 0 / n / n + 1 / off the curve, and so on (`recovered: null` = refused) |
 | `typed-data.json` | `Entry`, `Promise`, `DoorPass`, `DoorPassLive`, `Refuse`, `Paid`, `Post`: struct hash, digest, signature |
-| `classes.json` | class tables (ticket classes as slot ranges): the table's bytes, the class root, the check's verdict with its reason, decoding, and the class of a slot |
+| `classes.json` | class tables (ticket classes as slot ranges): the table's bytes, the class root (over the event key, N, the seat book address and the table), the check's verdict with its reason, decoding, and the class of a slot |
 | `terms-v2.json` | TermsV2 encodings and raw byte strings: schema, verdict (valid, unsupported or invalid with its reason) for N = `N` and the class root, and the classes this reader does not support |
 | `claims.json` | hidden claims: for each, the buyer's and the reader's values step by step (hidden tag, shared secret, key, keystream, `Paid` digest and signature, plaintext, the 160 bytes), and entries that must not open or must not count, with what the reader returns |
 | `terms.json` | TermsV1 encodings and raw byte strings: schema read from raw bytes, and validity for N = `N` |

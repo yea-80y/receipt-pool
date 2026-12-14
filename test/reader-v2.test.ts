@@ -85,14 +85,15 @@ function terms(over: Partial<TermsV2> = {}): TermsV2 {
 }
 
 function eventOf(versions: { terms: TermsV2 | Bytes; fromBatch: number }[]): EventSnapshot {
-  const first = versions[0]!.terms;
-  const table = (first instanceof Uint8Array ? terms() : first).classes.map((c) => ({ id: c.id, firstSlot: c.firstSlot, slotCount: c.slotCount }));
+  // The registered root is the first version's: its class ranges, and the seat book every later version must name.
+  const first = versions[0]!.terms instanceof Uint8Array ? terms() : versions[0]!.terms;
+  const table = first.classes.map((c) => ({ id: c.id, firstSlot: c.firstSlot, slotCount: c.slotCount }));
   return {
     chainId: ctx.chainId,
     pool: ctx.pool,
     eventKey: EK,
     N,
-    root: classRoot(EK, N, table),
+    root: classRoot(EK, N, first.seatBook, table),
     cancelled: false,
     cancelledFromBatch: 0,
     versions: versions.map((v) => ({ terms: v.terms instanceof Uint8Array ? v.terms : encodeTermsV2(v.terms), fromBatch: v.fromBatch, time: 100n })),

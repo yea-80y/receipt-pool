@@ -265,10 +265,13 @@ export const readerV2Cases: Case[] = [
     name: "claim/seat-book-class",
     about: "payMode 2 (the seat book) is not read by this build: the class is unsupported from that version, its ticket is no longer judged",
     run: () => {
-      const w = std("claim/seat-book-class");
+      // The world's class root pins the seat book from the start; the second version only turns a class to it.
+      const w = new WorldV2("claim/seat-book-class", { seatBook: W.stranger.addr });
+      w.setKey(W.issuer);
+      w.terms(w.termsV2());
       const c = w.claim(0, A.addr, W.witness);
       w.post(P1, [c.entry]);
-      w.terms(w.termsV2({ seatBook: W.stranger.addr }, { 1: { payMode: PAY_MODE.SEAT_BOOK } }));
+      w.terms(w.termsV2({}, { 1: { payMode: PAY_MODE.SEAT_BOOK } }));
       w.post(P1, [w.claim(1, A.addr, W.witness).entry, w.move(c, { n: 0, v: 0 }, B.addr, A), w.voidE(c, 0, W.issuer)]);
       w.post(A, [w.move(c, { n: 0, v: 0 }, B.addr, A)]);
       w.markMissing(2);

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   DOM,
   H,
+  addr,
   b32,
   checkClassTable,
   classOfSlot,
@@ -13,11 +14,14 @@ import {
   u32,
   type ClassRange,
 } from "../src/index.ts";
-import { testBytes32 } from "../scripts/lib/fixtures.ts";
+import { testAddress, testBytes32 } from "../scripts/lib/fixtures.ts";
 
 const R = (id: number, firstSlot: number, slotCount: number): ClassRange => ({ id, firstSlot, slotCount });
 const MAX = 0xffffffff;
 const ek = testBytes32("classes-test/event");
+const BOOK = testAddress("classes-test/seat-book");
+const OTHER_BOOK = testAddress("classes-test/seat-book-2");
+const NO_BOOK = new Uint8Array(20);
 
 test("class table: three words a class, in the order given; decode is its exact inverse", () => {
   const table = [R(1, 0, 60), R(2, 60, 30), R(MAX, 95, 5)];
@@ -92,32 +96,37 @@ test("check: the rules run in order, each over the whole table before the next",
 test("check and root: N is 1 .. 2^32 - 1; anything else is a caller's error", () => {
   for (const N of [0, -1, 1.5, 2 ** 32, Number.NaN]) {
     assert.throws(() => checkClassTable([], N), /N out of range/, `N = ${N}`);
-    assert.throws(() => classRoot(ek, N, []), /N out of range/, `N = ${N}`);
+    assert.throws(() => classRoot(ek, N, BOOK, []), /N out of range/, `N = ${N}`);
   }
-  assert.doesNotThrow(() => classRoot(ek, 1, []));
-  assert.doesNotThrow(() => classRoot(ek, MAX, []));
+  assert.doesNotThrow(() => classRoot(ek, 1, BOOK, []));
+  assert.doesNotThrow(() => classRoot(ek, MAX, BOOK, []));
   assert.throws(() => checkClassTable([R(1.5, 0, 1)], 10));
   assert.throws(() => checkClassTable([R(1, -1, 1)], 10));
 });
 
-test("root: H over DOM_class-root, eventKey, N and the table's words; every input moves it", () => {
+test("root: H over DOM_class-root, eventKey, N, the seat book's word and the table's words; every input moves it", () => {
   const table = [R(1, 0, 60), R(2, 60, 30)];
-  const want = H(DOM.classRoot, b32(ek), u32(100), ...table.flatMap((c) => [u32(c.id), u32(c.firstSlot), u32(c.slotCount)]));
-  assert.deepEqual(classRoot(ek, 100, table), want);
-  assert.deepEqual(classRoot(ek, 100, []), H(DOM.classRoot, b32(ek), u32(100)));
+  const words = table.flatMap((c) => [u32(c.id), u32(c.firstSlot), u32(c.slotCount)]);
+  const want = H(DOM.classRoot, b32(ek), u32(100), addr(BOOK), ...words);
+  assert.deepEqual(classRoot(ek, 100, BOOK, table), want);
+  assert.deepEqual(classRoot(ek, 100, BOOK, []), H(DOM.classRoot, b32(ek), u32(100), addr(BOOK)));
+  assert.deepEqual(classRoot(ek, 100, NO_BOOK, table), H(DOM.classRoot, b32(ek), u32(100), new Uint8Array(32), ...words));
   const roots = [
-    classRoot(ek, 100, table),
-    classRoot(ek, 101, table),
-    classRoot(testBytes32("classes-test/other"), 100, table),
-    classRoot(ek, 100, [R(1, 0, 60), R(2, 60, 31)]),
-    classRoot(ek, 100, [R(1, 0, 60), R(3, 60, 30)]),
-    classRoot(ek, 100, [R(1, 1, 59), R(2, 60, 30)]),
-    classRoot(ek, 100, table.slice().reverse()),
-    classRoot(ek, 100, table.slice(0, 1)),
-    classRoot(ek, 100, []),
+    classRoot(ek, 100, BOOK, table),
+    classRoot(ek, 100, OTHER_BOOK, table),
+    classRoot(ek, 100, NO_BOOK, table),
+    classRoot(ek, 101, BOOK, table),
+    classRoot(testBytes32("classes-test/other"), 100, BOOK, table),
+    classRoot(ek, 100, BOOK, [R(1, 0, 60), R(2, 60, 31)]),
+    classRoot(ek, 100, BOOK, [R(1, 0, 60), R(3, 60, 30)]),
+    classRoot(ek, 100, BOOK, [R(1, 1, 59), R(2, 60, 30)]),
+    classRoot(ek, 100, BOOK, table.slice().reverse()),
+    classRoot(ek, 100, BOOK, table.slice(0, 1)),
+    classRoot(ek, 100, BOOK, []),
   ];
   assert.equal(new Set(roots.map((r) => Buffer.from(r).toString("hex"))).size, roots.length);
-  assert.throws(() => classRoot(new Uint8Array(31), 100, table));
+  assert.throws(() => classRoot(new Uint8Array(31), 100, BOOK, table));
+  for (const bad of [0, 19, 21, 32]) assert.throws(() => classRoot(ek, 100, new Uint8Array(bad), table), /seatBook/, `${bad} bytes`);
 });
 
 test("class of a slot: the range that holds it, or none", () => {

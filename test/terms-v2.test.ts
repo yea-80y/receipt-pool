@@ -65,7 +65,7 @@ const full: TermsV2 = {
   orderKey: concat(testBytes32("terms-v2-test/order-key"), new Uint8Array([0xab])),
 };
 
-const rootOf = (t: TermsV2) => classRoot(ek, N, classTableOf(t));
+const rootOf = (t: TermsV2, seatBook = t.seatBook) => classRoot(ek, N, seatBook, classTableOf(t));
 /** [verdict, reason] or ["valid", unsupportedClasses], against the terms' own class root unless one is given. */
 function judge(t: TermsV2 | Bytes, root?: Bytes): [string, string | number[]] {
   const bytes = t instanceof Uint8Array ? t : encodeTermsV2(t);
@@ -269,8 +269,11 @@ test("check: every invalid reason, each failing alone", () => {
     ["class past N", { ...typical, classes: [cls(1, 1, 50, 51)] }, undefined, "class range past N"],
     ["classes overlap", { ...typical, classes: [cls(1, 1, 0, 10), cls(2, 1, 9, 10)] }, undefined, "class ranges overlap"],
     ["root of another table", { ...typical, classes: [cls(1, 1, 0, 61), cls(2, 1, 61, 29), cls(3, 2, 90, 10)] }, rootOf(typical), "class root"],
-    ["root of another event", typical, classRoot(testBytes32("terms-v2-test/other"), N, classTableOf(typical)), "class root"],
-    ["root of another N", typical, classRoot(ek, N + 1, classTableOf(typical)), "class root"],
+    ["root of another event", typical, classRoot(testBytes32("terms-v2-test/other"), N, typical.seatBook, classTableOf(typical)), "class root"],
+    ["root of another N", typical, classRoot(ek, N + 1, typical.seatBook, classTableOf(typical)), "class root"],
+    ["root of another seat book", typical, rootOf(typical, addr("other-seat-book")), "class root"],
+    ["root made with no seat book", typical, rootOf(typical, new Uint8Array(20)), "class root"],
+    ["root made with a seat book, version names none", { ...typical, classes: [cls(1, 1, 0, 100)], seatBook: new Uint8Array(20) }, rootOf(typical), "class root"],
     ["root 31 bytes", typical, rootOf(typical).slice(0, 31), "class root"],
     ["witness slotCount 0", { ...typical, witnesses: [witness("witness", 0, 0)] }, undefined, "witness slotCount is 0"],
     ["witness past N", { ...typical, witnesses: [witness("witness", 50, 51)] }, undefined, "witness range past N"],

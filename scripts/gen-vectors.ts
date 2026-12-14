@@ -656,13 +656,17 @@ function classes(): J {
   const ek = deriveEventKey(TEST_CHAIN_ID, TEST_REGISTRY, K.account.addr, testBytes32("classes/salt"));
   const MAX = 0xffffffff;
   const gap = [R(1, 0, 60), R(2, 60, 30), R(7, 95, 5)];
-  const tables: { name: string; N: number; classes: ClassRange[]; expect: string | null }[] = [
+  const tables: { name: string; N: number; seatBook?: Bytes; classes: ClassRange[]; expect: string | null }[] = [
     { name: "empty", N: 1, classes: [], expect: null },
     { name: "one-class-every-slot", N: 100, classes: [R(1, 0, 100)], expect: null },
     { name: "a-gap-slots-90-to-94-have-no-class", N: 100, classes: gap, expect: null },
     { name: "ids-not-in-slot-order", N: 100, classes: [R(1, 50, 50), R(2, 0, 50)], expect: null },
     { name: "n-1", N: 1, classes: [R(5, 0, 1)], expect: null },
     { name: "uint32-edges", N: MAX, classes: [R(0, 0, 1), R(MAX, 1, MAX - 1)], expect: null },
+    { name: "a-seat-book", N: 100, seatBook: testAddress("classes/seat-book"), classes: gap, expect: null },
+    { name: "another-seat-book", N: 100, seatBook: testAddress("classes/seat-book-2"), classes: gap, expect: null },
+    { name: "empty-with-a-seat-book", N: 1, seatBook: testAddress("classes/seat-book"), classes: [], expect: null },
+    { name: "uint32-edges-with-a-seat-book", N: MAX, seatBook: new Uint8Array(20).fill(0xff), classes: [R(0, 0, 1), R(MAX, 1, MAX - 1)], expect: null },
     { name: "ids-equal", N: 100, classes: [R(1, 0, 10), R(1, 10, 10)], expect: "class ids not ascending" },
     { name: "ids-descending", N: 100, classes: [R(2, 0, 10), R(1, 10, 10)], expect: "class ids not ascending" },
     { name: "slot-count-0", N: 100, classes: [R(1, 0, 0)], expect: "class slotCount is 0" },
@@ -703,14 +707,15 @@ function classes(): J {
   return {
     note: NOTE,
     rule:
-      "classTable = u32(id) || u32(firstSlot) || u32(slotCount) per class, each a 32-byte word, in the order given; root = keccak256(DOM_class-root || eventKey || u32(N) || classTable). check: ids strictly ascending, every slotCount >= 1, every firstSlot + slotCount <= N, no slot in two ranges; each rule over the whole table before the next (null = valid)",
+      "classTable = u32(id) || u32(firstSlot) || u32(slotCount) per class, each a 32-byte word, in the order given; root = keccak256(DOM_class-root || eventKey || u32(N) || addr(seatBook) || classTable), seatBook the 20-byte seat book address (all zero when the event has none). check: ids strictly ascending, every slotCount >= 1, every firstSlot + slotCount <= N, no slot in two ranges; each rule over the whole table before the next (null = valid)",
     eventKey: h(ek),
     tables: tables.map((t) => ({
       name: t.name,
       N: t.N,
       classes: json(t.classes),
       table: h(encodeClassTable(t.classes)),
-      root: h(classRoot(ek, t.N, t.classes)),
+      seatBook: h(t.seatBook ?? new Uint8Array(20)),
+      root: h(classRoot(ek, t.N, t.seatBook ?? new Uint8Array(20), t.classes)),
       check: checkClassTable(t.classes, t.N),
     })),
     decode: decodes.map((d) => {
@@ -812,7 +817,7 @@ function termsV2(): J {
   const invalid = (reason: string): V2Expect => ({ verdict: "invalid", reason });
   const unsupported = (reason: string): V2Expect => ({ verdict: "unsupported", reason });
   const withClaimKey = (key: Bytes) => ({ ...typical, claimKey: typed(CLAIM_KEY_X25519, key) });
-  const rootOf = (t: TermsV2, eventKey = ek, n = N) => classRoot(eventKey, n, classTableOf(t));
+  const rootOf = (t: TermsV2, eventKey = ek, n = N, seatBook = t.seatBook) => classRoot(eventKey, n, seatBook, classTableOf(t));
   const movedClass3 = { ...typical, classes: [typical.classes[0]!, typical.classes[1]!, cl2(3, 0, 0, 2, 91, 9)] };
 
   const cases: { name: string; t: TermsV2; root?: Bytes; expect: V2Expect }[] = [
@@ -852,6 +857,9 @@ function termsV2(): J {
     { name: "class-root-of-another-table", t: movedClass3, root: rootOf(typical), expect: invalid("class root") },
     { name: "class-root-of-another-event", t: typical, root: rootOf(typical, otherEk), expect: invalid("class root") },
     { name: "class-root-of-another-n", t: typical, root: rootOf(typical, ek, N + 1), expect: invalid("class root") },
+    { name: "class-root-of-another-seat-book", t: typical, root: rootOf(typical, ek, N, testAddress("terms-v2/other-seat-book")), expect: invalid("class root") },
+    { name: "class-root-made-with-no-seat-book", t: typical, root: rootOf(typical, ek, N, new Uint8Array(20)), expect: invalid("class root") },
+    { name: "class-root-made-with-a-seat-book-version-has-none", t: { ...typical, classes: [cl2(1, 2, 3, 1, 0, 100)], seatBook: new Uint8Array(20) }, root: rootOf(typical, ek, N, typical.seatBook), expect: invalid("class root") },
     { name: "class-root-zero", t: typical, root: new Uint8Array(32), expect: invalid("class root") },
     { name: "witness-slot-count-0", t: { ...typical, witnesses: [witness(W.a, 1n, 0, 0)] }, expect: invalid("witness slotCount is 0") },
     { name: "witness-range-past-n", t: { ...typical, witnesses: [witness(W.a, 1n, 50, 51)] }, expect: invalid("witness range past N") },

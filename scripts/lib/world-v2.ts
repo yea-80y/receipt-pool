@@ -110,7 +110,10 @@ export class WorldV2 {
   private missing = new Set<number>();
   private replaced = new Map<number, Bytes>();
 
-  constructor(name: string, o: { N?: number; classes?: TermsV2Class[] } = {}) {
+  /** The seat book the class root pins (all zero when the event has none): every version of this world names it. */
+  readonly seatBook: Bytes;
+
+  constructor(name: string, o: { N?: number; classes?: TermsV2Class[]; seatBook?: Bytes } = {}) {
     this.name = name;
     this.N = o.N ?? N_DEFAULT;
     this.classes = o.classes ?? CLASSES_DEFAULT;
@@ -118,7 +121,8 @@ export class WorldV2 {
     this.kE = testBytes32(`v2/${name}/kE`);
     this.claimKey = claimKeyOf(this.eventKey, this.kE);
     const table: ClassRange[] = this.classes.map((c) => ({ id: c.id, firstSlot: c.firstSlot, slotCount: c.slotCount }));
-    this.root = classRoot(this.eventKey, this.N, table);
+    this.seatBook = o.seatBook ?? new Uint8Array(20);
+    this.root = classRoot(this.eventKey, this.N, this.seatBook, table);
   }
 
   get count(): number {
@@ -133,6 +137,7 @@ export class WorldV2 {
   termsV2(over: Partial<TermsV2> = {}, classes: Partial<Record<number, Partial<TermsV2Class>>> = {}): TermsV2 {
     return {
       ...emptyTermsV2(),
+      seatBook: this.seatBook,
       classes: this.classes.map((c) => ({ ...c, ...(classes[c.id] ?? {}) })),
       transferCutoff: CUTOFF,
       witnesses: [
