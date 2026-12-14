@@ -123,6 +123,19 @@ function block(v: unknown, what: string): Block {
   return { number: quantity(b.number, `${what} number`), hash, time: quantity(b.timestamp, `${what} timestamp`) };
 }
 
+/**
+ * One batch of calls to one operator as one SOURCE among others: any failure of its transport (a network error, a
+ * malformed reply, an RPC error) is an RpcError, so the caller passes that operator over and tries the next. Every
+ * read that may fall back to the other operator sends through here, never through `batch` directly. Internal.
+ */
+export async function send(op: Operator, calls: Call[]): Promise<unknown[]> {
+  try {
+    return await batch(op.transport, calls);
+  } catch (e) {
+    throw e instanceof RpcError ? e : new RpcError(e instanceof Error ? e.message : String(e));
+  }
+}
+
 /** Runs one batch of calls on an operator; any failure of that operator is an "rpc" sync failure. */
 async function ask(op: Operator, calls: Call[]): Promise<unknown[]> {
   try {
@@ -235,7 +248,7 @@ async function recordsToHead(
       const got: BatchRecord[] = [];
       for (let i = from.count; i < head.count; i += perCall) {
         const n = Math.min(perCall, head.count - i);
-        const [r] = await batch(op.transport, [call(stream, CALLS.records(i, n))]);
+        const [r] = await send(op, [call(stream, CALLS.records(i, n))]);
         const decodedRecords = decodeRecords(DECODE.records(data(r, "records"), n));
         if (!decodedRecords) throw new RpcError("records do not decode");
         got.push(...decodedRecords);
@@ -479,7 +492,7 @@ async function ownRecordsToHead(
       const got: IndexedRecord[] = [];
       for (let i = from.count; i < to.count; i += perCall) {
         const n = Math.min(perCall, to.count - i);
-        const [r] = await batch(op.transport, [call(stream, CALLS.ownRecords(poster, i, n))]);
+        const [r] = await send(op, [call(stream, CALLS.ownRecords(poster, i, n))]);
         const checked = checkOwnPage(poster, streamCount, at, DECODE.ownRecords(data(r, "ownRecords"), n));
         at = checked.at;
         got.push(...checked.batches);

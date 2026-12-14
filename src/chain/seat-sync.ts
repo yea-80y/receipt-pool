@@ -20,7 +20,7 @@ import { buildDoorViewV2, type DoorSyncV2, type DoorViewV2 } from "../door-v2.ts
 import type { PosterBatch } from "../reader-v2.ts";
 import { SALES_FINGERPRINT_SIZE, SALES_START, type SalesHead, type SeatSale } from "../seatbook.ts";
 import { AbiError, CALLS, DECODE } from "./abi.ts";
-import { RpcError, batch, data, hex, hexQuantity, quantity, type Call } from "./rpc.ts";
+import { RpcError, data, hex, hexQuantity, quantity } from "./rpc.ts";
 import { SEAT_CALLS, SEAT_DECODE, SOLD_TOPIC, SalesProofError, blocksOfSales, salesFromLogs, type SoldLogAt, type SoldSeat } from "./seat-abi.ts";
 import {
   OWN_START,
@@ -31,6 +31,7 @@ import {
   fillPayloads,
   ownLimits,
   postersAt,
+  send,
   snapshotAt,
   type AgreedBlock,
   type Operator,
@@ -99,15 +100,6 @@ function seatLimits(o: SeatSalesOptions): SeatLimits {
   whole(l.maxSeats, 0, "maxSeats");
   whole(l.logsPerCall, 1, "logBlocksPerCall");
   return l;
-}
-
-/** One batch of calls to one operator as one source: any failure of its transport is that source's failure. */
-async function send(op: Operator, calls: Call[]): Promise<unknown[]> {
-  try {
-    return await batch(op.transport, calls);
-  } catch (e) {
-    throw e instanceof RpcError ? e : new RpcError(e instanceof Error ? e.message : String(e));
-  }
 }
 
 /** Why an operator, as a source, failed: an answer outside the protocol or the ABI, or logs that do not prove. */

@@ -127,6 +127,14 @@ function watched(x?: Transport, y?: Transport, noLogs: [boolean, boolean] = [fal
   const sendsB: Req[][] = [];
   return { ops: ops(recording(sendsA, x), recording(sendsB, y), noLogs), sendsA, sendsB, a: () => sendsA.flat(), b: () => sendsB.flat() };
 }
+/**
+ * Operators whose every request fails at once: for misuse that must be refused before anything is asked. A build that
+ * forgot the check asks, and fails fast here, instead of paging forever with a page size of 0.
+ */
+const refusing = (): [Operator, Operator] => {
+  const no: Transport = { send: async () => { throw new Error("asked: the misuse was not refused first"); } };
+  return [{ name: "a", transport: no, noLogs: false }, { name: "b", transport: no, noLogs: false }];
+};
 const logRequests = (reqs: Req[]) => reqs.filter((r) => r.method === "eth_getLogs");
 const logBlocks = (reqs: Req[]) => logRequests(reqs).map((r) => BigInt(r.params[0].fromBlock));
 const callsTo = (reqs: Req[], sig: string) => reqs.filter((r) => isCall(r, sig)).length;
@@ -494,6 +502,10 @@ test("resume: from a proven head only the later sales are read; at the head noth
   await assert.rejects(syncSeatSales(misuse.ops, { ...target(ev), book: new Uint8Array(19) }));
   await assert.rejects(syncSeatSales(misuse.ops, { ...target(ev), eventKey: new Uint8Array(31) }));
   for (const o of [{ soldBlocksPerCall: 0 }, { logBlocksPerCall: 0 }, { maxSales: -1 }, { maxSeats: 1.5 }]) {
+    // First against operators that refuse every request: a build that asks anything fails here at once.
+    const [name] = Object.keys(o);
+    await assert.rejects(syncSeatSales(refusing(), target(ev), SALES_START, o), new RegExp(`^Error: ${name}`));
+    await assert.rejects(syncDoorV2(refusing(), await pinsOf(ev), ev.claim.secret, 0n, { seatSales: o }), new RegExp(`^Error: ${name}`));
     await assert.rejects(syncSeatSales(misuse.ops, target(ev), SALES_START, o));
   }
   assert.equal(misuse.a().length + misuse.b().length, 0);
@@ -546,7 +558,15 @@ test("lying operators: a wrong answer from one costs a request, never another li
     ["soldBlocks names another block", soldAt(25, (b) => b - 1n), true],
     ["soldBlocks names a block past the one read", soldAt(25, () => last + 100n), false],
     ["events names too few seats", seatsShown(25), true],
-    ["events names more seats than any event may have", seatsShown(2 ** 32 - 1), false],
+    // Its pages are refused too: a build that paged past the limit would fail here at once, never page for ever.
+    [
+      "events names more seats than any event may have",
+      (req, result) => {
+        if (isCall(req, "soldBlocks(bytes32,uint32,uint32)")) throw new Error("paged past the limit");
+        return seatsShown(2 ** 32 - 1)(req, result);
+      },
+      false,
+    ],
     ["an events answer cut short", (req, result) => (isCall(req, "events(bytes32)") ? result.slice(0, -64) : result), false],
     ["a log dropped", logsAt(group, (l) => l.slice(1)), true],
     ["a log repeated", logsAt(group, (l) => [...l, l[0]]), true],
@@ -577,8 +597,15 @@ test("lying operators: a wrong answer from one costs a request, never another li
       assert.fail(`${name}, both: ${e.message}`),
     );
   }
-  // A count of seats past the limit is never paged through.
-  const many = watched(lie(seatsShown(2 ** 32 - 1)));
+  // A count of seats past the limit is never paged through. The liar refuses every page outright, so a build that
+  // pages anyway fails at its first page here rather than paging through four billion seats.
+  const noPages: Transport = {
+    send: async (body) => {
+      if ((body as Req[]).some((q) => isCall(q, "soldBlocks(bytes32,uint32,uint32)"))) throw new Error("paged past the limit");
+      return lie(seatsShown(2 ** 32 - 1)).send(body);
+    },
+  };
+  const many = watched(noPages);
   await syncSeatSales(many.ops, target(ev));
   assert.equal(callsTo(many.a(), "soldBlocks(bytes32,uint32,uint32)"), 0);
   // The limit is the caller's: at 25 seats a true book of 30 is passed over, at 30 it is read.
@@ -930,6 +957,7 @@ test("the posters' read and the registry's read, now shared with the door on sch
   // The posters' limits: refused before anything is asked.
   const quiet = watched();
   for (const o of [{ ownRecordsPerCall: 0 }, { maxOwnBatches: -1 }]) {
+    await assert.rejects(syncPosters(refusing(), stream, [POSTER.addr], [], o), new RegExp(`^Error: ${Object.keys(o)[0]}`));
     await assert.rejects(syncPosters(quiet.ops, stream, [POSTER.addr], [], o), /ownRecordsPerCall|maxOwnBatches/);
   }
   assert.equal(quiet.a().length + quiet.b().length, 0);
@@ -1033,6 +1061,7 @@ test("rounds: each owner the read finds is fetched at the same block until nothi
   assert.equal(early.a().length + early.b().length, 0);
   // The keys' limits are the posters' read's: checked before anything is asked, and a key past the limit fails.
   for (const o of [{ ownRecordsPerCall: 0 }, { ownRecordsPerCall: 1.5 }, { maxOwnBatches: -1 }, { maxOwnBatches: 1.5 }]) {
+    await assert.rejects(syncDoorV2(refusing(), pins, ev.claim.secret, now, o), new RegExp(`^Error: ${Object.keys(o)[0]}`));
     const quiet = watched();
     await assert.rejects(syncDoorV2(quiet.ops, pins, ev.claim.secret, now, o), /ownRecordsPerCall|maxOwnBatches/);
     assert.equal(quiet.a().length + quiet.b().length, 0);

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { decodeAbiParameters, encodeAbiParameters, type Hex } from "viem";
 import { concat, encodeRecord, fromHex, keccakString, toHex, type Bytes } from "../../src/index.ts";
-import { OWN_START, SyncError, foldOwn, syncPosters, syncStream, type PayloadSource, type Transport } from "../../src/chain/index.ts";
+import { OWN_START, SyncError, foldOwn, httpTransport, syncPosters, syncStream, type PayloadSource, type Transport } from "../../src/chain/index.ts";
 import { CALLS } from "../../src/chain/abi.ts";
 import { TEST_CHAIN_ID, TEST_POOL, testAddress, testKey } from "../../scripts/lib/fixtures.ts";
 import { headOf, installContracts, post, postCalldata, postFor, signedPostCalldata, startAnvil, type Anvil } from "../../scripts/lib/anvil.ts";
@@ -241,7 +241,12 @@ test("syncPosters resumes from a poster's checkpoint, in pages of any size; a ch
   // Misuse is refused before anything is asked.
   await assert.rejects(syncPosters(ops(), TARGET, [A, A]), /listed twice/);
   await assert.rejects(syncPosters(ops(), TARGET, [A, B], [pointOf(0)]), /one starting pair per poster/);
-  await assert.rejects(syncPosters(ops(), TARGET, [A], [], { ownRecordsPerCall: 0 }));
+  // Against operators that refuse every request: a build that asked anything (and, with a page size of 0, would page
+  // for ever) fails here at once.
+  const no: Transport = { send: async () => { throw new Error("asked: the misuse was not refused first"); } };
+  const refusing = operators(a.url, no, no);
+  await assert.rejects(syncPosters(refusing, TARGET, [A], [], { ownRecordsPerCall: 0 }), /^Error: ownRecordsPerCall/);
+  await assert.rejects(syncPosters(refusing, TARGET, [A], [], { maxOwnBatches: -1 }), /^Error: maxOwnBatches/);
 });
 
 test("syncPosters: an operator's records that break a rule or do not fold to the head are refused, from both or used from the other", async () => {
@@ -295,6 +300,17 @@ test("syncPosters: an operator's records that break a rule or do not fold to the
     recs[64 * 4 + 57] = recs[64 * 4 + 57]! ^ 1;
     return { ...p, recs };
   }), "own-records-do-not-reach-head");
+
+  // A transport that itself fails on the records (a network error, not an RPC error): that operator is passed over.
+  const inner = httpTransport(a.url);
+  const offline: Transport = {
+    send: async (body) => {
+      if ((body as Req[]).some((q) => isCall(q, OWN))) throw new TypeError("fetch failed");
+      return inner.send(body);
+    },
+  };
+  assert.deepEqual((await syncPosters(ops(offline), TARGET, [A, B])).posters, honest.posters);
+  await assert.rejects(syncPosters(ops(offline, offline), TARGET, [A, B]), failsWith("own-records-do-not-reach-head"));
 
   // headsOf: the operators must give the same word for every poster, at the same block.
   const otherHeads = lying(a.url, (req, res: Hex) => (isCall(req, "headsOf(address[])") ? flipLast(res) : res));
