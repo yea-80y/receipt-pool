@@ -22,6 +22,7 @@ durations in seconds, schema numbers, secp256k1 scalars) are decimal strings; sm
 | `records.json` | 64-byte batch records with the fingerprint after each, and a record page (exactly 64 records = one 4,096-byte chunk) with its Swarm chunk address; the two records after it are a tail, not a page |
 | `reader.json` | reader-rule cases: `input` (registry snapshot, `count`, batches, slot openings) -> `output` |
 | `door.json` | one-device scanner cases: pins, sync, refusals, already admitted, device time, QR -> `verdict` |
+| `reader-v2.json` | schema 2 reader-rule cases: `input` (registry snapshot, `count`, batches with their posters, claim secret, `hints`, `covered`) -> `output`; `refused`: inputs the rule does not read |
 
 The files up to `records.json` pin the formats and the numbers marked (P) in the specification; `reader.json` pins
 the reader rule. `door.json` is this library's reference behaviour for one lead device: it has one
@@ -32,6 +33,13 @@ implementation and is not frozen with the formats.
 Slot openings come without paths: the reader takes them as already checked against the event's root
 (`derivations.json` pins the tree and its paths). The reader evaluates the batches it is given; which of them
 are final is the caller's business.
+
+## reader-v2.json
+
+Each case's `about` says what it is there to show. `hints` is a sorted list of tags, or null; `covered` a list of
+poster keys whose batches are all given, or null (then every batch from the first version on is given). A batch's
+`payload` is null when its bytes could not be had. `refused` holds inputs the rule does not read at all; the two
+readers word their reasons differently, so only the refusal is pinned.
 
 ## door.json input
 

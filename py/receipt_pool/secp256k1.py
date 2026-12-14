@@ -105,6 +105,15 @@ def recover(digest: bytes, r: int, s: int, y_parity: int):
     return addr
 
 
+def address_of(private_key: bytes) -> bytes:
+    """The address of a private key: the vectors name each test key's address, and this checks it."""
+    k = int.from_bytes(private_key, "big")
+    if not 1 <= k < N:
+        raise ValueError("not a secp256k1 private key")
+    q = _affine(_mul2(k, _to_jac(G), 0, None))
+    return keccak256(q[0].to_bytes(32, "big") + q[1].to_bytes(32, "big"))[12:]
+
+
 def recover_compact(digest: bytes, sig: bytes):
     """EIP-2098: r (32) || yParity in the top bit of byte 32, s in the remaining 255 bits."""
     if len(sig) != 64:

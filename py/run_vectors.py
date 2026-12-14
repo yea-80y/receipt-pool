@@ -5,9 +5,17 @@ import os
 import sys
 import time
 
-from receipt_pool import chunk_address, raw_schema, read, recover_compact, terms_valid_bytes
+from receipt_pool import chunk_address, keccak256, raw_schema, read, recover_compact, terms_valid_bytes
 from receipt_pool.batch import (build_batch, entry_at, entry_proof, tag_at, tags_proof, verify_entry_proof,
                                 verify_segment, verify_tags_proof)
+from receipt_pool.claim import (claim_key_of, hc_key, hc_keystream, hc_mac, ticket_secret, try_open_claim)
+from receipt_pool.eip712 import paid_digest, paid_struct_hash, post_digest, post_struct_hash
+from receipt_pool.elligator import (ed_decode, ed_encode, ed_order_dividing_8, hidden_key_pair, reveal_public,
+                                    torsion)
+from receipt_pool.reader import domain_separator
+from receipt_pool.reader_v2 import read_v2
+from receipt_pool.secp256k1 import address_of
+from receipt_pool.x25519 import public_key, shared_secret, x25519
 from receipt_pool.classes import (check_class_table, class_of_slot, class_root, decode_class_table,
                                   encode_class_table)
 from receipt_pool.formats import (acc_next, base45_decode, base45_encode, decode_qr, encode_record,
@@ -151,9 +159,153 @@ def check_terms_v2_file(tally, v):
         tally.check(f, c["name"], diff is None, diff)
 
 
+def label_random(label):
+    """The vectors' random function: call j gives the first n bytes of keccak256(label + "/" + j)."""
+    calls = [0]
+
+    def random(n):
+        out = keccak256(f"{label}/{calls[0]}".encode())[:n]
+        calls[0] += 1
+        return out
+    return random
+
+
+def found_to_json(f):
+    if f is None:
+        return None
+    return {"slot": f.slot, "flags": f.flags, "owner": "0x" + f.owner.hex(), "ref": "0x" + f.ref.hex(),
+            "tag": "0x" + f.tag.hex(), "signer": None if f.signer is None else "0x" + f.signer.hex(),
+            "ticketSecret": "0x" + f.ticket_secret.hex()}
+
+
+# The order of k times a point of order 8.
+TORSION_ORDER = {0: 1, 1: 8, 2: 4, 3: 8, 4: 2, 5: 8, 6: 4, 7: 8}
+
+
+def check_claims(tally, v):
+    f = "claims.json"
+    ctx = v["context"]
+    chain_id, pool = int(ctx["chainId"]), hexb(ctx["pool"])
+    tally.check(f, "domain separator", "0x" + domain_separator(chain_id, pool).hex() == ctx["domainSeparator"], "differs")
+    tally.check(f, "witness", "0x" + address_of(hexb(v["witness"]["privateKey"])).hex() == v["witness"]["address"],
+                "address differs")
+    tally.check(f, "sizes", v["sizes"] == {"entry": 160, "tag": 32, "mac": 6, "pt": 122}, json.dumps(v["sizes"]))
+
+    def check_key(c):
+        ek, k_e = hexb(c["eventKey"]), hexb(c["kE"])
+        secret, public = claim_key_of(ek, k_e)
+        ok = "0x" + secret.hex() == c["claimSecret"] and "0x" + public.hex() == c["claimPublic"]
+        tally.check(f, c["name"] + " claim key", ok, "differs")
+        return int(c["chainId"]), hexb(c["pool"]), ek, secret, public
+
+    for c in v["positive"]:
+        name = c["name"]
+        cid, pl, ek, claim_secret, claim_public = check_key(c)
+        buyer = c["buyer"]
+        secret, hidden, tweak, tries = hidden_key_pair(label_random(c["random"]["label"]))
+        tally.check(f, name + " draws", (tries == c["random"]["tries"] and "0x" + secret.hex() == buyer["secret"]
+                                         and tweak == buyer["tweak"] and "0x" + hidden.hex() == buyer["tag"]),
+                    f"tries {tries} tweak {tweak} tag 0x{hidden.hex()}")
+        small = ed_decode(hexb(buyer["smallOrderPoint"]))
+        ok = (small is not None and ed_encode(torsion(tweak)) == hexb(buyer["smallOrderPoint"])
+              and ed_order_dividing_8(small) == TORSION_ORDER[tweak & 7])
+        tally.check(f, name + " small-order point", ok, buyer["smallOrderPoint"])
+        tally.check(f, name + " tweak bits", buyer["signHigh"] == bool(tweak & 8) and buyer["topBits"] == tweak & 0xC0,
+                    "differ")
+        tally.check(f, name + " public key", "0x" + public_key(secret).hex() == buyer["publicKey"], "differs")
+        tag = hexb(buyer["tag"])
+        revealed = reveal_public(tag)
+        tally.check(f, name + " revealed", "0x" + revealed.hex() == buyer["revealed"], "0x" + revealed.hex())
+        s = hexb(c["S"])
+        tally.check(f, name + " S", x25519(claim_secret, revealed) == s and x25519(secret, claim_public) == s,
+                    "the two sides disagree with the vector")
+        k = hc_key(cid, pl, ek, s, tag)
+        tally.check(f, name + " K", "0x" + k.hex() == c["K"], "0x" + k.hex())
+        ks = hc_keystream(k)
+        tally.check(f, name + " keystream", "0x" + ks.hex() == c["keystream"], "differs")
+        paid = c["paid"]
+        m = paid["message"]
+        fields = (hexb(m["eventKey"]), m["slot"], hexb(m["tag"]), m["flags"], hexb(m["owner"]), hexb(m["ref"]))
+        tally.check(f, name + " paid fields", fields[0] == ek and fields[2] == tag, "eventKey or tag differ")
+        tally.check(f, name + " paid struct hash", "0x" + paid_struct_hash(*fields).hex() == paid["structHash"], "differs")
+        digest = paid_digest(cid, pl, *fields)
+        tally.check(f, name + " paid digest", "0x" + digest.hex() == paid["digest"], "differs")
+        sig = hexb(paid["sig"])
+        signer = recover_compact(digest, sig)
+        ok = (signer is not None and "0x" + signer.hex() == paid["signer"]
+              and "0x" + address_of(hexb(paid["signerPrivateKey"])).hex() == paid["signer"])
+        tally.check(f, name + " paid signer", ok, "differs")
+        pt = m["slot"].to_bytes(4, "big") + bytes([1, m["flags"]]) + fields[4] + fields[5] + sig
+        tally.check(f, name + " pt", "0x" + pt.hex() == c["pt"], "differs")
+        ct = bytes(a ^ b for a, b in zip(pt, ks))
+        tally.check(f, name + " ct", "0x" + ct.hex() == c["ct"], "differs")
+        mac = hc_mac(k, ct)
+        tally.check(f, name + " mac", "0x" + mac.hex() == c["mac"], "differs")
+        tally.check(f, name + " entry", tag + mac + ct == hexb(c["entry"]), "differs")
+        b = ticket_secret(cid, pl, ek, s, tag, m["slot"])
+        tally.check(f, name + " ticket secret", "0x" + b.hex() == c["ticketSecret"], "differs")
+        got = found_to_json(try_open_claim(cid, pl, ek, claim_secret, hexb(c["entry"])))
+        diff = first_difference(name, got, c["expected"])
+        tally.check(f, name + " opened", diff is None, diff)
+
+    for c in v["negative"]:
+        name = c["name"]
+        cid, pl, ek, claim_secret, _ = check_key(c)
+        entry = hexb(c["entry"])
+        if "revealed" in c:
+            revealed = reveal_public(entry[:32])
+            ok = ("0x" + revealed.hex() == c["revealed"] and x25519(claim_secret, revealed) == hexb(c["S"])
+                  and shared_secret(claim_secret, revealed) is None)
+            tally.check(f, name + " small order", ok, "0x" + revealed.hex())
+        got = found_to_json(try_open_claim(cid, pl, ek, claim_secret, entry))
+        diff = first_difference(name, got, c["expected"])
+        tally.check(f, name, diff is None, diff)
+
+
+def check_typed_data(tally, v):
+    """The Paid and Post entries (the other types are the schema 1 reader's and are not repeated here)."""
+    f = "typed-data.json"
+    d = v["domain"]
+    chain_id, pool = int(d["chainId"]), hexb(d["verifyingContract"])
+    ok = d["name"] == "Receipt Pool" and d["version"] == "1"
+    tally.check(f, "domain", ok and "0x" + domain_separator(chain_id, pool).hex() == v["domainSeparator"], "differs")
+    signer = v["signer"]
+    tally.check(f, "signer", "0x" + address_of(hexb(v["signerPrivateKey"])).hex() == signer, "differs")
+    m = v["Paid"]["message"]
+    fields = (hexb(m["eventKey"]), m["slot"], hexb(m["tag"]), m["flags"], hexb(m["owner"]), hexb(m["ref"]))
+    items = {
+        "Paid": (paid_struct_hash(*fields), paid_digest(chain_id, pool, *fields)),
+    }
+    m = v["Post"]["message"]
+    fields = (hexb(m["root"]), int(m["deadline"]), int(m["seq"]))
+    items["Post"] = (post_struct_hash(*fields), post_digest(chain_id, pool, *fields))
+    for name, (struct_hash, digest) in items.items():
+        x = v[name]
+        tally.check(f, name + " struct hash", "0x" + struct_hash.hex() == x["structHash"], "0x" + struct_hash.hex())
+        tally.check(f, name + " digest", "0x" + digest.hex() == x["digest"], "0x" + digest.hex())
+        got = recover_compact(digest, hexb(x["sig"]))
+        tally.check(f, name + " signature", got is not None and "0x" + got.hex() == signer, "recovers another signer")
+
+
 def main():
     t0 = time.time()
     tally = Tally()
+
+    check_claims(tally, load("claims.json"))
+    check_typed_data(tally, load("typed-data.json"))
+
+    v2 = load("reader-v2.json")
+    for case in v2["cases"]:
+        got = read_v2(case["input"])
+        diff = first_difference("output", got, case["output"])
+        tally.check("reader-v2.json", case["name"], diff is None, diff)
+    for case in v2["refused"]:
+        try:
+            read_v2(case["input"])
+            refused = False
+        except ValueError:  # InputError is a ValueError, and so is a malformed field
+            refused = True
+        tally.check("reader-v2.json", case["name"], refused, "accepted an input the rule refuses")
 
     for case in load("reader.json")["cases"]:
         got = read(case["input"])

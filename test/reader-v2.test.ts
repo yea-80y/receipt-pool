@@ -521,4 +521,14 @@ test("input that is not a stream is refused", () => {
   assert.throws(() => read([batch(1, A.poster, [])], { count: 1 }));
   assert.throws(() => read([b0], { count: 2 }), /every batch/);
   assert.throws(() => read([b0], { claimSecret: new Uint8Array(31) }));
+  // A field that is not what its type says is refused, never read some other way.
+  const good = eventOf([{ terms: terms(), fromBatch: 0 }]);
+  assert.equal(read([b0], { event: good }).tickets.length, 0);
+  assert.throws(() => read([b0], { event: { ...good, keys: [{ ...good.keys[0]!, key: good.keys[0]!.key.slice(1) }] } }), /account key/);
+  assert.throws(() => read([b0], { event: { ...good, keys: [{ ...good.keys[0]!, fromBatch: -1 }] } }), /batch number/);
+  assert.throws(() => read([b0], { event: { ...good, versions: [{ ...good.versions[0]!, fromBatch: -1 }] } }), /batch number/);
+  assert.throws(() => read([b0], { event: { ...good, versions: [{ ...good.versions[0]!, fromBatch: 0.5 }] } }), /batch number/);
+  assert.throws(() => read([b0], { hints: new Set([toHex(b0.root).slice(0, -2)]) }), /hint/);
+  assert.throws(() => read([b0], { hints: new Set([toHex(b0.root).toUpperCase()]) }), /hint/);
+  assert.equal(read([b0], { hints: new Set([toHex(b0.root)]) }).tried, 0);
 });

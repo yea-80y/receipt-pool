@@ -231,11 +231,22 @@ function validateInput(input: ReadInputV2): void {
   assertLength(input.claimSecret, 32, "claim secret");
   if (!Number.isInteger(count) || count < 0) throw new Error("count is not a whole number");
   if (event.versions.length === 0) throw new Error("the event has no version");
-  for (let k = 1; k < event.versions.length; k++) {
-    if (event.versions[k]!.fromBatch < event.versions[k - 1]!.fromBatch) throw new Error("versions are not in order");
+  // Every batch number is a whole number of 0 or more and every fixed-size field has its size: an input that is
+  // not what its type says is refused, never read some other way, so two readers cannot differ on it.
+  const batchNumber = (n: number, what: string) => {
+    if (!Number.isInteger(n) || n < 0) throw new Error(`${what} is not a batch number`);
+  };
+  for (const [k, v] of event.versions.entries()) {
+    batchNumber(v.fromBatch, `version ${k}'s fromBatch`);
+    if (k > 0 && v.fromBatch < event.versions[k - 1]!.fromBatch) throw new Error("versions are not in order");
   }
-  for (let k = 1; k < event.keys.length; k++) {
-    if (event.keys[k]!.fromBatch < event.keys[k - 1]!.fromBatch) throw new Error("account keys are not in order");
+  for (const [k, a] of event.keys.entries()) {
+    batchNumber(a.fromBatch, `account key ${k}'s fromBatch`);
+    assertLength(a.key, 20, "account key");
+    if (k > 0 && a.fromBatch < event.keys[k - 1]!.fromBatch) throw new Error("account keys are not in order");
+  }
+  if (input.hints !== null) {
+    for (const h of input.hints) if (!/^0x[0-9a-f]{64}$/.test(h)) throw new Error("a hint is not a 32-byte tag in lower-case hex");
   }
   let last = -1;
   for (const b of batches) {
