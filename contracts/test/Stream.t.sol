@@ -1365,6 +1365,9 @@ contract StreamTest is Test {
         } else if (!anyRefusal) {
             bool late = at >= 94 && at < 100 && uint48(uint256(bytes32(slice(bad, 68, 32)))) < block.timestamp;
             assertEq(ret, abi.encodeWithSelector(late ? Stream.Expired.selector : Stream.BadSignature.selector));
+        } else {
+            // The offset or the length word: the argument decoder may refuse it first (no data), or the shape check.
+            assertTrue(ret.length == 0 || keccak256(ret) == keccak256(abi.encodeWithSelector(Stream.BadPayload.selector)), "refused by the decoder or the shape check");
         }
     }
 
