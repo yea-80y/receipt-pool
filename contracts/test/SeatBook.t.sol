@@ -1240,6 +1240,21 @@ contract SeatBookTest is SeatBookBase {
         assertEq(count, order.length);
     }
 
+    /// A block number is taken as 48 bits, in the seat's word and in the fold alike (as on the stream). Past block 2^48,
+    /// about 1.8 million years of 200 ms blocks, it would start again from zero.
+    function test_C_a_block_is_taken_as_48_bits_in_the_word_and_the_fold() public {
+        vm.roll(2 ** 48 + 7);
+        SeatBook.Purchase memory p = _purchaseOf(ev, A, _s(3));
+        _send(ev, A, p);
+        (uint48 b, uint48 x) = _soldAt(ev, 3);
+        assertEq(b, 7);
+        assertEq(x, 0);
+        bytes32 h = keccak256(abi.encode(bytes32(0), uint256(0), uint256(3), p.owners[0], p.refs[0], p.keyPart, uint256(7)));
+        (uint48 count, bytes26 fingerprint) = book.headOf(ev);
+        assertEq(count, 1);
+        assertEq(fingerprint, bytes26(h));
+    }
+
     function test_C_the_Sold_log_names_the_first_index_of_its_sales() public {
         _send(ev, A, _purchaseOf(ev, A, _s(1, 2)));
         SeatBook.Purchase memory p = _purchaseOf(ev, B, _s(10, 11, 12));

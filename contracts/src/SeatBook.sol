@@ -64,7 +64,7 @@ contract SeatBook {
         uint32 seats;
         uint32 reserveWindow;
         uint8 maxGroup;
-        bool closed; // no reservations and no purchases until new witnesses take over
+        bool closed; // until new witnesses take over: no reservations, and purchases only of the buyer's own reserved seats
         address passWitness; // signs reservation passes (the ration): cannot sell
         uint32 replaceNotice;
         address controller;
@@ -345,8 +345,8 @@ contract SeatBook {
         }
     }
 
-    /// @notice For each seat, the block its sale was recorded in and the sale's index among the event's sales (both 0
-    /// when not sold; no sale is in block 0). The sale's own record (owner, ref, key part) is in the Sold log of that
+    /// @notice For each seat, the block its sale was recorded in (as 48 bits) and the sale's index among the event's
+    /// sales (both 0 when not sold; no sale is in block 0). The sale's own record (owner, ref, key part) is in the Sold log of that
     /// block, so a reader fetches it directly and never scans a range; the indexes order the sales without trusting
     /// log order, and the fold of the records in index order must reach the event's head (headOf).
     function soldBlocks(bytes32 eventKey, uint32 from, uint32 count) external view returns (uint48[] memory blocks, uint48[] memory indexes) {
