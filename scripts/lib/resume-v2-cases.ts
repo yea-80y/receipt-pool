@@ -9,7 +9,19 @@ import { DAY, testBytes32 } from "./fixtures.ts";
 import { cutAt, restAfter } from "./cut-v2.ts";
 import { readInputV2FromJson, readInputV2ToJson, readerStateV2FromJson, readerStateV2ToJson } from "./json-v2.ts";
 import type { J } from "./json.ts";
-import { CheckpointMismatch, CheckpointNotResumable, OWNER_ALLOWANCE, PAY_MODE, concat, readEventV2, toHex } from "../../src/index.ts";
+import { x25519 } from "@noble/curves/ed25519.js";
+import {
+  CLAIM_KEY_X25519,
+  CheckpointMismatch,
+  CheckpointNotResumable,
+  OWNER_ALLOWANCE,
+  PAY_MODE,
+  concat,
+  encodeTermsV2,
+  readEventV2,
+  toHex,
+  versionPin,
+} from "../../src/index.ts";
 
 const A = W.holderA;
 const B = W.holderB;
@@ -329,6 +341,13 @@ export const resumeRefusals: ResumeRefusal[] = [
     build: seated(4n, false, (s, x) => x.seats.sales.forEach((sale: any, k: number) => (sale.index = k))),
   },
   {
+    name: "resume-refuse/book-other-sale-index",
+    about: "another book's sales numbered from the state's sale count: a book's sales are its own, from index 0",
+    outcome: "refused",
+    message: /every sale from index 0/,
+    build: seated(4n, false, (s, x) => (x.seats.book = hex(W.book2.addr))),
+  },
+  {
     name: "resume-refuse/input-gap",
     about: "covered = none and a batch after the state's count left out",
     outcome: "refused",
@@ -387,17 +406,48 @@ export const resumeRefusals: ResumeRefusal[] = [
     s.versions[0].verdict = "invalid";
     x.claimSecret = OTHER_SECRET();
   })),
+  // Pins agree, both read the version as valid, and its terms name another claim key: a read with the state's claim
+  // key stops at that version, so none leaves this state. Only the terms show it.
+  contradiction("version-claim-key", "a held version below the state's count, valid on both, naming another claim key", /version 1, held as read, names another claim key/, () => {
+    const { w, j } = seatedLife();
+    const state = checkpointAt(j, 9n);
+    const input = restAfter(j, state);
+    const other = concat(new Uint8Array([CLAIM_KEY_X25519]), x25519.getPublicKey(testBytes32("resume/another-claim-secret")));
+    input.event.versions[1].terms = hex(encodeTermsV2(w.termsV2({ transferCutoff: CUTOFF + DAY, claimKey: other })));
+    state.versions[1].pin = hex(versionPin(readInputV2FromJson(input).event.versions[1]!));
+    return { state, input };
+  }),
+  // The same with a held verdict this reader does not give (unsupported here): not resumable, the claim key unread.
+  {
+    name: "resume-refuse/version-claim-key-unsupported",
+    about: "a held version naming a claim key of a type this reader does not read: its verdict differs, not resumable",
+    outcome: "not-resumable",
+    build: () => {
+      const { w, j } = seatedLife();
+      const state = checkpointAt(j, 9n);
+      const input = restAfter(j, state);
+      input.event.versions[1].terms = hex(encodeTermsV2(w.termsV2({ transferCutoff: CUTOFF + DAY, claimKey: UNSUPPORTED_KEY })));
+      state.versions[1].pin = hex(versionPin(readInputV2FromJson(input).event.versions[1]!));
+      return { state, input };
+    },
+  },
   // Not resumable.
   { name: "resume-refuse/verdict-differs", about: "a held version's verdict differs from this reader's", outcome: "not-resumable", build: seated(4n, false, (s) => (s.versions[0].verdict = "invalid")) },
   { name: "resume-refuse/unsupported-classes-differ", about: "the state's unsupported classes differ from this reader's", outcome: "not-resumable", build: seated(4n, false, (s) => (s.unsupportedClasses = [{ id: 9, from: 0 }])) },
   { name: "resume-refuse/book-gone", about: "the state read a book's sales, this read is given none", outcome: "not-resumable", build: seated(4n, false, (s, x) => (x.seats = null)) },
-  { name: "resume-refuse/book-other", about: "the sales now come from another book", outcome: "not-resumable", build: seated(4n, false, (s, x) => (x.seats.book = hex(W.book2.addr))) },
+  {
+    name: "resume-refuse/book-other",
+    about: "the sales now come from another book (its own, from index 0)",
+    outcome: "not-resumable",
+    build: seated(4n, false, (s, x) => ((x.seats.book = hex(W.book2.addr)), (x.seats.sales[0].index = 0))),
+  },
   {
     name: "resume-refuse/book-other-old-sales",
     about: "another book, whose sales include a block at or before the state's and a seat the state has a sale of: not resumable, never a contradiction (the state says nothing of that book)",
     outcome: "not-resumable",
     build: seated(4n, false, (s, x) => {
       x.seats.book = hex(W.book2.addr);
+      x.seats.sales[0].index = 0;
       x.seats.sales[0].block = "4";
       x.seats.sales[0].slot = SEAT.seat;
     }),

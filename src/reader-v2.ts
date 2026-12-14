@@ -452,9 +452,10 @@ function validateInput(input: ReadInputV2, from: ReaderStateV2 | null): void {
         }
       }
     }
-    // The book's own order: every sale from the first (a resumed read: from the checkpoint's sale count), none left
+    // The book's own order: every sale from the first (a resumed read of the checkpoint's book: from its sale count;
+    // another book's sales are that book's own, from 0, and the read is then not resumable), none left
     // out. Its blocks then never go back.
-    const first = from === null ? 0 : from.sales.length;
+    const first = from === null || from.book === null || !equal(from.book, seats.book) ? 0 : from.sales.length;
     let prev: SeatSale | null = null;
     const sold = new Set<number>();
     for (const [k, s] of seats.sales.entries()) {
@@ -726,7 +727,16 @@ export function readEventV2(input: ReadInputV2, checkpoint?: ReaderStateV2): Rea
   // The first version at which the read stops (a format or a claim key this reader does not have), as an index.
   const stopVersion = versions.findIndex((v) => v.verdict.verdict === "unsupported" || !v.claimKeyKnown);
 
-  if (cp !== null) checkResumable(input, cp, versions.map((v) => v.verdict), classUnsupportedFrom);
+  if (cp !== null) {
+    // The last contradiction, the one only the terms show: a held version both read as valid that names another claim
+    // key. A read with the state's claim key stops there, so it never leaves a state past it.
+    for (const [j, held] of cp.versions.entries()) {
+      if (held.fromBatch < cp.count && held.verdict === "valid" && versions[j]!.verdict.verdict === "valid" && !versions[j]!.claimKeyKnown) {
+        throw new CheckpointMismatch(`version ${j}, held as read, names another claim key than its`);
+      }
+    }
+    checkResumable(input, cp, versions.map((v) => v.verdict), classUnsupportedFrom);
+  }
 
   // Coverage: which keys' batches the read needs, and from which batch a missing one leaves it open. Batches before
   // `from` are not this read's to need.
