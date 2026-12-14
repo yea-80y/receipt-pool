@@ -146,13 +146,15 @@ function sideOf(ev: EventSnapshot, versions: RegistryVersion[], keys: AccountKey
   const allUnverified = read.missingFrom !== null || read.claimKeyUnknownFrom !== null || [...needed].some((k) => listed.has(k));
   const tickets = new Map<number, TicketV2>(read.tickets.map((t) => [t.slot, t]));
   const deadSeats = new Set(read.sales.filter((s) => DEAD.has(s.verdict)).map((s) => s.slot));
+  // A sale the read was handed and did not judge: whatever stopped it, that seat is not known.
+  const openSeats = new Set(read.sales.filter((s) => s.verdict === "not-read").map((s) => s.slot));
 
   const slot = (index: number): DoorSlot => {
     const cls = classOfSlot(classes, index);
     const t = tickets.get(index);
     if (read.eventUnsupportedFrom !== null) return { kind: "unsupported" };
-    if ((cls && unsupportedClasses.has(cls.id)) || (t && t.unsupportedFrom !== null)) return { kind: "unsupported" };
-    if (allUnverified) return { kind: "unverified" };
+    if (cls && unsupportedClasses.has(cls.id)) return { kind: "unsupported" };
+    if (allUnverified || openSeats.has(index)) return { kind: "unverified" };
     if (read.needSeatBook !== null && cls && seatedEver.has(cls.id)) return { kind: "unverified" };
     // An owner's own batches count for the tickets it owns: without them this ticket may have moved on.
     if (t && t.state.status === "owned" && needed.has(toHex(t.state.owner))) return { kind: "unverified" };

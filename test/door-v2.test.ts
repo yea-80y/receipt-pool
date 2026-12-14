@@ -311,7 +311,9 @@ test("a promise admits for an unclaimed slot when its signer could make the clai
   // Not a signer of first claims: a stranger, a delegate, the seats' witness (its range does not hold slot 7).
   for (const k of [K.stranger, K.voider, K.reissuer, K.payWitness]) assert.equal(by(k), "refuse/no-ticket");
   // The witness's range is slots 0 to 49, and its time ends at 2000.
+  assert.equal(by(K.witness, 0), "admit/by-promise");
   assert.equal(by(K.witness, 49), "admit/by-promise");
+  assert.equal(by(K.witness, 50), "refuse/no-ticket"); // the first slot past its range
   assert.equal(by(K.witness, 70), "refuse/no-ticket"); // no class holds slot 70
   assert.equal(says(view, qr(7, K.a, { promise: { by: K.witness, expiresAt: 3000n } }), { at: 2000n }), "admit/by-promise");
   assert.equal(says(view, qr(7, K.a, { promise: { by: K.witness, expiresAt: 3000n } }), { at: 2001n }), "refuse/no-ticket");
@@ -392,6 +394,10 @@ test("without the seat book's sales no seat can be confirmed; other tickets are 
     assert.equal(says(view, qr(8, K.a)), "refuse/no-ticket");
     assert.equal(says(view, qr(70, K.a)), "refuse/no-ticket");
   }
+  // Another book's record of a slot is not this event's: it takes nothing from a promise for that slot.
+  const stray = viewOf({ batches, sales: [buy(105n, 9, A.c)], seats: { book: A.stranger } });
+  assert.deepEqual(stray.read.sales.map((x) => x.verdict), ["other-book"]);
+  assert.equal(says(stray, qr(9, K.a, { promise: { by: K.witness } })), "admit/by-promise");
   assert.equal(says(viewOf({ batches, sales: [s] }), qr(55, K.a)), "admit/on-chain");
 });
 
@@ -456,6 +462,12 @@ test("a form this reader does not read is never no ticket: the whole event, or o
   assert.equal(says(one, qr(8, K.a)), "cannot-confirm/unsupported");
   assert.equal(says(one, qr(55, K.a)), "admit/on-chain");
   assert.equal(says(one, qr(70, K.a)), "refuse/no-ticket");
+
+  // The same when the pass does not pin that version: unsupported is said as unsupported, not as a changed event.
+  const unpinnedAll = viewOf({ event, batches, sales: [s], pins: { versions: 1 } });
+  assert.equal(unpinnedAll.slot(7).kind, "state");
+  assert.equal(says(unpinnedAll, qr(7, K.a)), "cannot-confirm/unsupported");
+  assert.equal(says(unpinnedAll, qr(55, K.a)), "cannot-confirm/unsupported");
 });
 
 test("a refusal counts by the key, a void delegate, or the promise's own signer", () => {
@@ -468,6 +480,12 @@ test("a refusal counts by the key, a void delegate, or the promise's own signer"
   for (const k of [K.reissuer, K.witness, K.stranger]) assert.equal(withRefusal(refuse(7, 0, k)), "admit/on-chain");
   assert.equal(withRefusal(refuse(8, 0, K.org)), "admit/on-chain");
   assert.equal(withRefusal(refuse(7, 1, K.org)), "admit/on-chain");
+  // Nor is the key's refusal of the same slot of another event.
+  const elsewhere = { eventKey: keccakString("another event"), slot: 7, epoch: 0 };
+  assert.equal(withRefusal({ message: elsewhere, sig: signRefuse(ctx, K.org, elsewhere) }), "admit/on-chain");
+  // A promise's signer takes back that promise, not the ticket's present epoch: a code that also carries a
+  // reissue delegate's promise of epoch 1 is not refused at epoch 0 by that delegate.
+  assert.equal(withRefusal(refuse(7, 0, K.reissuer), qr(7, K.a, { promise: { by: K.reissuer, epoch: 1 } })), "admit/on-chain");
   // The delegate's time ends at 3000.
   assert.equal(withRefusal(refuse(7, 0, K.voider), qr(7, K.a), 3000n), "refuse/refused-by-organiser");
   assert.equal(withRefusal(refuse(7, 0, K.voider), qr(7, K.a), 3001n), "admit/on-chain");
@@ -547,6 +565,22 @@ test("a pass that pins more than the sync shows greys every ticket and every pro
   assert.equal(says(view, qr(9, K.a)), "cannot-confirm/event-changed");
   assert.equal(says(view, qr(7, K.b)), "cannot-confirm/event-changed");
   assert.equal(scan(view, qr(7, K.a)).listNotFinal, true);
+  // A slot the event does not have is no ticket whatever the pass knows: no version can add slots.
+  assert.equal(says(view, qr(N, K.a)), "refuse/no-ticket");
+  // The list cannot be called final either, however late the sync: the hidden version may move the cut-off.
+  const late = viewOf({ batches: [batch(0, A.poster, [c.entry])], pins: { extraVersion: true }, sync: { syncTime: 9000n, deviceTimeAtSync: 9000n } });
+  assert.equal(scan(late, qr(7, K.a)).listNotFinal, true);
+  assert.equal(scan(viewOf({ batches: [batch(0, A.poster, [c.entry])], sync: { syncTime: 9000n, deviceTimeAtSync: 9000n } }), qr(7, K.a)).listNotFinal, false);
+});
+
+test("a sale the read was handed and did not judge leaves that seat open", () => {
+  // The terms are registered at stream count 1 and the sync shows no batch: the read judges nothing yet.
+  const event = eventOf([{ terms: terms(), fromBatch: 1 }]);
+  const s = buy(95n, 55, A.a);
+  const view = viewOf({ event, sales: [s], seats: { versionBlocks: [null] } });
+  assert.deepEqual(view.read.sales.map((x) => x.verdict), ["not-read"]);
+  assert.equal(says(view, qr(55, K.a)), "cannot-confirm/unverified");
+  assert.equal(says(view, qr(56, K.a)), "refuse/no-ticket");
 });
 
 test("a key the pass does not pin: its refusal greys, its promise greys, neither decides", () => {
@@ -566,6 +600,13 @@ test("a key the pass does not pin: its refusal greys, its promise greys, neither
   assert.equal(v2.hidden, true);
   assert.equal(says(v2, qr(9, K.a), { refusals: [] }), "cannot-confirm/event-changed");
   assert.equal(says(v2, qr(9, K.a, { promise: { by: K.org2 } }), { refusals: [refuse(9, 0, K.org2)] }), "refuse/refused-by-organiser");
+  // Its refusal of a ticket on the chain counts, as the accepted key's; the key before it no longer refuses.
+  assert.equal(says(v2, qr(7, K.a), { refusals: [refuse(7, 0, K.org2)] }), "refuse/refused-by-organiser");
+  assert.equal(says(v2, qr(7, K.a), { refusals: [refuse(7, 0, K.org)] }), "cannot-confirm/event-changed");
+  // A pin is the key AND the batch it holds from: the same key pinned from another batch is not the chain's entry.
+  const other = buildDoorViewV2({ ...ahead.pins, keys: [{ key: A.org, fromBatch: 3 }] }, sync, CLAIM.secret);
+  assert.deepEqual([other.hidden, other.unpinnedFrom], [true, 0]);
+  assert.deepEqual([ahead.hidden, ahead.unpinnedFrom], [false, null]);
 });
 
 test("live codes: required ones hold back green and grey, never a refusal", () => {
@@ -616,6 +657,15 @@ test("the notes a verdict carries: a list that is not final, a stale sync, the d
   const v = scan(viewOf({ event: broken, batches, sync: { syncTime: 9000n, deviceTimeAtSync: 9000n } }), qr(7, K.a));
   assert.equal(v.listNotFinal, true);
   assert.equal(`${v.result}/${v.reason}`, "admit/on-chain");
+  // Under a change the pass does not pin, the later cut-off of the two views decides; shown terms that are not
+  // valid give none.
+  const at = (event: EventSnapshot, syncTime: bigint) =>
+    scan(viewOf({ event, batches, pins: { versions: 1 }, sync: { syncTime, deviceTimeAtSync: syncTime } }), qr(7, K.a)).listNotFinal;
+  const laterCutoff = eventOf([{ terms: terms(), fromBatch: 0 }, { terms: terms({ transferCutoff: 6000n }), fromBatch: 1 }]);
+  assert.deepEqual([at(laterCutoff, 5500n), at(laterCutoff, 6000n), at(laterCutoff, 6001n)], [true, true, false]);
+  const earlierCutoff = eventOf([{ terms: terms(), fromBatch: 0 }, { terms: terms({ transferCutoff: 4000n }), fromBatch: 1 }]);
+  assert.deepEqual([at(earlierCutoff, 4500n), at(earlierCutoff, 5001n)], [true, false]);
+  assert.equal(at(broken, 9000n), true);
 });
 
 test("a view is built only for the pinned event, from a version the pass pins", () => {
