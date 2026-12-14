@@ -239,16 +239,19 @@ class Gen {
     w.purchase(slots, owners, block, { refs, keyPart });
   }
 
-  /** What is handed over as the seat book's sales: mostly the right book's, now and then not, or fewer, or at a later block. */
-  seatOptions(): SeatsOptions | null | undefined {
+  /**
+   * What is handed over as the seat book's sales: mostly the right book's, now and then not, or fewer; and now and
+   * then the read is of a later block than its last batch or sale.
+   */
+  seatOptions(): { seats: SeatsOptions | null | undefined; atBlock?: bigint } {
     const sr = this.sr;
     const x = sr.int(100);
-    if (x < 7) return null;
-    if (x < 12) return { book: W.book2.addr };
-    if (x < 15) return { book: W.book2.addr, sales: [] };
-    if (x < 18) return { sales: [] };
-    if (x < 24) return { atBlock: this.w.block + this.lastSaleBlock + BigInt(sr.int(5)) };
-    return undefined;
+    if (x < 7) return { seats: null };
+    if (x < 12) return { seats: { book: W.book2.addr } };
+    if (x < 15) return { seats: { book: W.book2.addr, sales: [] } };
+    if (x < 18) return { seats: { sales: [] } };
+    if (x < 24) return { seats: {}, atBlock: this.w.block + this.lastSaleBlock + BigInt(sr.int(5)) };
+    return { seats: undefined };
   }
 
   tickets(): TicketV2[] {
@@ -498,9 +501,9 @@ class Gen {
       const covered = everyone.filter((k) => (posters.includes(k) ? r.chance(0.85) : r.chance(0.5))).map((k) => k.addr);
       const extra = r.chance(0.15);
       const given = (b: { poster: Bytes }) => covered.some((k) => equal(k, b.poster)) || (extra && r.chance(0.3));
-      return readInputV2ToJson(w.input({ covered, hints, claimSecret, batches: given, seats: this.seatOptions() }));
+      return readInputV2ToJson(w.input({ covered, hints, claimSecret, batches: given, ...this.seatOptions() }));
     }
-    return readInputV2ToJson(w.input({ hints, claimSecret, seats: this.seatOptions() }));
+    return readInputV2ToJson(w.input({ hints, claimSecret, ...this.seatOptions() }));
   }
 }
 
@@ -525,7 +528,7 @@ function refusedSeat(r: Rng, j: any): void {
   if (s === null) return;
   const x = r.int(12);
   if (x === 0) s.book = s.book.slice(0, -2);
-  else if (x === 1) s.atBlock = "-1";
+  else if (x === 1) j.atBlock = "-1";
   else if (x === 2) s.versionBlocks = s.versionBlocks.slice(1);
   else if (x === 3 && s.sales.length) s.sales[0].slot = -1;
   else if (x === 4 && s.sales.length >= 2) [s.sales[0], s.sales[1]] = [s.sales[1], s.sales[0]];
@@ -533,7 +536,7 @@ function refusedSeat(r: Rng, j: any): void {
   else if (x === 6 && s.sales.length) s.sales[0].owner = s.sales[0].owner.slice(0, -2);
   else if (x === 7 && j.batches.length) j.batches[0].blockNumber = "-1";
   else if (x === 8 && j.batches.length >= 2) j.batches[1].blockNumber = (BigInt(j.batches[0].blockNumber) - 1n).toString();
-  else if (x === 9 && s.sales.length) s.sales[s.sales.length - 1].block = (BigInt(s.atBlock) + 1n).toString();
+  else if (x === 9 && s.sales.length) s.sales[s.sales.length - 1].block = (BigInt(j.atBlock) + 1n).toString();
   else if (x === 10 && s.sales.length >= 2) s.sales[0].block = (BigInt(s.sales[1].block) + 1n).toString();
   else if (x === 11 && s.versionBlocks.some((v: unknown) => v !== null)) s.versionBlocks = s.versionBlocks.map((v: string | null) => (v === null ? null : (BigInt(v) + 1n).toString()));
 }

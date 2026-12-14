@@ -159,7 +159,6 @@ function buy(block: bigint, slot: number, owner: Bytes, over: Partial<SeatSale> 
 function seatsOf(event: EventSnapshot, sales: Bought[], count: number, over: Partial<SeatSalesInput> = {}): SeatSalesInput {
   return {
     book: BOOK,
-    atBlock: 10_000n,
     versionBlocks: event.versions.map((v) => (v.fromBatch < count ? blockOf(v.fromBatch) : null)),
     sales: sales.map((s, k) => ({ index: k, ...s.sale })),
     ...over,
@@ -198,6 +197,7 @@ function viewOf(s: Setup = {}): DoorViewV2 {
   const sync: DoorSyncV2 = {
     event,
     count: batches.length,
+    atBlock: 10_000n,
     batches,
     covered: s.covered ?? null,
     seats: s.sales === null ? null : seatsOf(event, s.sales ?? [], s.sync?.count ?? batches.length, s.seats),
@@ -595,7 +595,7 @@ test("a key the pass does not pin: its refusal greys, its promise greys, neither
   // A key the pass pins and the sync does not show yet is the organiser's accepted key.
   const ahead = viewOf({ batches: [batch(0, A.poster, [c.entry])] });
   const pinsAhead = { ...ahead.pins, keys: [...ahead.pins.keys, { key: A.org2, fromBatch: 5 }] };
-  const sync: DoorSyncV2 = { event: eventOf(), count: 1, batches: [batch(0, A.poster, [c.entry])], covered: null, seats: seatsOf(eventOf(), [], 1), syncTime: NOW, deviceTimeAtSync: NOW, latestBlockTime: null };
+  const sync: DoorSyncV2 = { event: eventOf(), count: 1, atBlock: 10_000n, batches: [batch(0, A.poster, [c.entry])], covered: null, seats: seatsOf(eventOf(), [], 1), syncTime: NOW, deviceTimeAtSync: NOW, latestBlockTime: null };
   const v2 = buildDoorViewV2(pinsAhead, sync, CLAIM.secret);
   assert.equal(v2.hidden, true);
   assert.equal(says(v2, qr(9, K.a), { refusals: [] }), "cannot-confirm/event-changed");
@@ -670,7 +670,7 @@ test("the notes a verdict carries: a list that is not final, a stale sync, the d
 
 test("a view is built only for the pinned event, from a version the pass pins", () => {
   const event = eventOf();
-  const sync = (e: EventSnapshot): DoorSyncV2 => ({ event: e, count: 0, batches: [], covered: null, seats: seatsOf(e, [], 0), syncTime: NOW, deviceTimeAtSync: NOW, latestBlockTime: null });
+  const sync = (e: EventSnapshot): DoorSyncV2 => ({ event: e, count: 0, atBlock: 10_000n, batches: [], covered: null, seats: seatsOf(e, [], 0), syncTime: NOW, deviceTimeAtSync: NOW, latestBlockTime: null });
   const pins = pinsOf(event);
   assert.throws(() => buildDoorViewV2(pins, sync({ ...event, chainId: 1n }), CLAIM.secret), /another event/);
   assert.throws(() => buildDoorViewV2(pins, sync({ ...event, pool: A.stranger }), CLAIM.secret), /another event/);

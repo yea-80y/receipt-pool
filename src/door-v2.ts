@@ -40,6 +40,8 @@ export interface DoorSyncV2 {
   event: EventSnapshot;
   /** stream count at that block. */
   count: number;
+  /** That block's number: the snapshot, the count and the sales were all read at it. */
+  atBlock: bigint;
   batches: PosterBatch[];
   /** As the reader takes it: null when `batches` holds every batch, else the keys whose batches are all there. */
   covered: Bytes[] | null;
@@ -123,6 +125,7 @@ function sideOf(ev: EventSnapshot, versions: RegistryVersion[], keys: AccountKey
   const read = readEventV2({
     event: { ...ev, versions, keys },
     count: sync.count,
+    atBlock: sync.atBlock,
     batches: sync.batches,
     covered: sync.covered,
     claimSecret,

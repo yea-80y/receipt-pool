@@ -23,7 +23,7 @@ import { recoverDigest } from "./sig.ts";
 import { holderTag, orgTag, type StreamContext } from "./tags.ts";
 import { MOVE_MODE, SCOPE, delegateLimit } from "./terms.ts";
 import { CLAIM_KEY_X25519, PAY_MODE, checkTermsV2, type TermsV2, type TermsV2Class, type TermsV2Verdict } from "./terms-v2.ts";
-import type { AccountKey, EventSnapshot, RegistryVersion, RuleName, SlotState } from "./reader.ts";
+import { CheckpointMismatch, versionPin, type AccountKey, type EventSnapshot, type RegistryVersion, type RuleName, type SlotState } from "./reader.ts";
 import { seatSecret } from "./seat-sale.ts";
 import type { SeatSale } from "./seatbook.ts";
 
@@ -46,12 +46,10 @@ export interface PosterBatch {
   payload: Bytes | null;
 }
 
-/** The seat book's sales of one event, read at one block. */
+/** The seat book's sales of one event, read at the read's block (`ReadInputV2.atBlock`). */
 export interface SeatSalesInput {
   /** The book the sales were read from. A version that names another book takes no sale from this one. */
   book: Bytes;
-  /** The block the sales, the snapshot and `count` were read at: every sale up to it is in `sales`. */
-  atBlock: bigint;
   /**
    * For each version of `event.versions`, in order: the block of its first batch (stream index `fromBatch`), or
    * null while the stream has not reached that index (fromBatch >= count). A version after the first governs a
@@ -62,7 +60,8 @@ export interface SeatSalesInput {
   versionBlocks: (bigint | null)[];
   /**
    * Every sale of the event in this book up to `atBlock`, in the book's own order: indexes 0, 1, 2... with none left
-   * out. At most one a slot: a book sells a seat once. Whoever fetched them checks their fold against the book's head.
+   * out (a resumed read: from the checkpoint's sale count on). At most one a slot: a book sells a seat once. Whoever
+   * fetched them checks their fold against the book's head.
    */
   sales: SeatSale[];
 }
@@ -71,12 +70,19 @@ export interface ReadInputV2 {
   event: EventSnapshot;
   /** stream.count() at the same block as the snapshot: batches 0..count-1 exist. */
   count: number;
+  /**
+   * The block the snapshot, `count` and the sales were read at. Every batch given is in it or an earlier one, and the
+   * next batch the stream takes lands in a later one: what a checkpoint of this read stands on.
+   */
+  atBlock: bigint;
   /** Batches in index order, each with an index below `count`. Ones before the event's first version are ignored. */
   batches: PosterBatch[];
   /**
-   * null: `batches` holds every batch from the event's first version to `count`. Otherwise the keys whose batches
-   * in that range are ALL in `batches` (each list checked against that key's fingerprint by whoever fetched it).
-   * A key the read turns out to need and that is not here is reported in `needPosters`.
+   * null: `batches` holds every batch from the event's first version (a resumed read: the checkpoint's count) to
+   * `count`. Otherwise the keys whose batches in that range are ALL in `batches` (each list checked against that
+   * key's fingerprint by whoever fetched it). A key the read turns out to need and that is not here is reported in
+   * `needPosters`. A resumed read needs a key only for what can still change from the checkpoint's count on, so
+   * it can need fewer keys, and later, than a full read given the same list.
    */
   covered: Bytes[] | null;
   /** The secret half of the event's claim key. */
@@ -144,6 +150,11 @@ export interface TicketV2 {
   unsupportedFrom: number | null;
   /** Last batch holding an entry at one of this ticket's awaited tags, applied or not. */
   lastTouch: number | null;
+  /**
+   * The owner's allowance used in the present state: batches of the owner read for it (rule (b)) that held no entry
+   * applied to it. At OWNER_ALLOWANCE no more are read until the state changes.
+   */
+  misses: number;
 }
 
 export interface AppliedV2 {
@@ -156,8 +167,10 @@ export interface AppliedV2 {
 }
 
 export interface ReadResultV2 {
-  /** Batches [start, evaluatedTo) were judged. */
+  /** The event's first batch: the first version's fromBatch. */
   start: number;
+  /** This read judged batches [from, evaluatedTo): from = start, or the checkpoint's count when resumed. */
+  from: number;
   evaluatedTo: number;
   eventUnsupportedFrom: number | null;
   /** The first batch that counts and whose 4,000 bytes the reader did not have (or that did not match the root). */
@@ -171,18 +184,18 @@ export interface ReadResultV2 {
   unsupportedClasses: { id: number; from: number }[];
   cancelled: boolean;
   cancelledFromBatch: number;
-  /** Every slot with a first claim, in slot order. A slot not here is unclaimed. */
+  /** Every slot with a first claim, in slot order (a resumed read: the checkpoint's too). A slot not here is unclaimed. */
   tickets: TicketV2[];
-  /** Entries of batches that applied, in stream order. A seat sale is not an entry: see `sales`. */
+  /** Entries of batches that applied, in stream order: this read's only (from `from`). A seat sale is not an entry. */
   applied: AppliedV2[];
-  /** One per sale given, in the order given. Empty when no sales were given. */
+  /** One per sale, in the book's order: a resumed read lists the checkpoint's first. Empty when no sales were given. */
   sales: SaleResult[];
   /**
    * Set when a valid version the read reached has a class sold through a seat book and that book's sales were not
    * given (no sales at all, or another book's): the book that version names. Read its sales and read again.
    */
   needSeatBook: Bytes | null;
-  /** How many entries were tried as first claims (the costly step). */
+  /** How many entries this read tried as first claims (the costly step). */
   tried: number;
   /**
    * true only when every batch that counts was read whole, every entry of the posters' batches was tried as a
@@ -190,6 +203,69 @@ export interface ReadResultV2 {
    * with hints, a missing batch, a key still to fetch or sales still to read is provisional.
    */
   settled: boolean;
+  /**
+   * What a later read can resume from, or null. Only a read that is settled, judged every batch up to `count` and
+   * every sale (none `not-read`), and has start <= count leaves one.
+   */
+  resume: ReaderStateV2 | null;
+}
+
+/**
+ * One terms version as a checkpoint holds it. `pin` binds the terms, fromBatch and time (`versionPin`). `verdict` and
+ * `block` are held for a version with fromBatch below the checkpoint's count only (null otherwise); `block` also only
+ * when the checkpoint's read was given a seat book's sales (it is the block of the version's first batch).
+ */
+export interface VersionStateV2 {
+  pin: Bytes;
+  fromBatch: number;
+  verdict: "valid" | "invalid" | null;
+  block: bigint | null;
+}
+
+/** A ticket as a checkpoint holds it: everything the result gives but `unsupportedFrom`, which every read recomputes. */
+export type TicketStateV2 = Omit<TicketV2, "unsupportedFrom">;
+
+/**
+ * A reader's state after a settled read of batches [0, count) and of every sale up to `atBlock`: enough to resume and
+ * get exactly what a full read gives. Trusted state: whoever stores it seals it (never under a key from the claim
+ * secret alone, which every door of the event holds).
+ */
+export interface ReaderStateV2 {
+  chainId: bigint;
+  pool: Bytes;
+  eventKey: Bytes;
+  N: number;
+  root: Bytes;
+  /** The X25519 public key of the claim secret the read used. */
+  claimKey: Bytes;
+  count: number;
+  atBlock: bigint;
+  /** Every version the read was given, in order. */
+  versions: VersionStateV2[];
+  /** Every account key the read was given, in order. */
+  keys: AccountKey[];
+  cancelled: boolean;
+  cancelledFromBatch: number;
+  /** The read's `unsupportedClasses` with from below count: what this reader could not read there. */
+  unsupportedClasses: { id: number; from: number }[];
+  /** The seat book the read's sales came from; null when it was given none. */
+  book: Bytes | null;
+  /** The read's sale verdicts, every sale of the book up to atBlock (none when book is null). */
+  sales: SaleResult[];
+  /** Slot order. */
+  tickets: TicketStateV2[];
+}
+
+/**
+ * The checkpoint cannot be resumed by this read, but nothing contradicts it: read from the start instead, no alarm.
+ * The reader that wrote it judged something differently (a version's verdict, a class it could not read), or the
+ * sales now come from another seat book (or from one where there was none).
+ */
+export class CheckpointNotResumable extends Error {
+  constructor(what: string) {
+    super(`checkpoint cannot be resumed: ${what}`);
+    this.name = "CheckpointNotResumable";
+  }
 }
 
 interface VersionInfo {
@@ -202,8 +278,6 @@ interface VersionInfo {
 interface Ticket extends TicketV2 {
   holderKey: string | null;
   orgKey: string | null;
-  /** Batches of the owner read for the present state that held no entry applied to it. */
-  misses: number;
 }
 
 const UINT32_MAX = 0xffffffff;
@@ -306,7 +380,12 @@ export function applyRuleV2(st: SlotState, c: Candidate, ctx: RuleContext): { st
   return null;
 }
 
-function validateInput(input: ReadInputV2): void {
+/**
+ * Refuses an input that is not what its type says, so two readers cannot differ on it. With a checkpoint (`from`,
+ * already checked by `checkStateShape`), also what the resumed read may be given: batches from its count on and
+ * sales from its sale count on, all in blocks after its block.
+ */
+function validateInput(input: ReadInputV2, from: ReaderStateV2 | null): void {
   const { event, count, batches } = input;
   assertLength(event.eventKey, 32, "eventKey");
   assertLength(event.root, 32, "root");
@@ -334,23 +413,24 @@ function validateInput(input: ReadInputV2): void {
   const blockNumber = (n: bigint, what: string) => {
     if (typeof n !== "bigint" || n < 0n) throw new Error(`${what} is not a block number`);
   };
+  blockNumber(input.atBlock, "atBlock");
   let last = -1;
   let lastBlock = 0n;
   for (const b of batches) {
     if (!Number.isInteger(b.index) || b.index <= last || b.index >= count) throw new Error(`batch ${b.index} is out of order or range`);
+    if (from !== null && b.index < from.count) throw new Error(`batch ${b.index} is before the checkpoint: a resumed read takes batches from its count on`);
     assertLength(b.root, 32, "batch root");
     assertLength(b.poster, 20, "batch poster");
     blockNumber(b.blockNumber, `batch ${b.index}'s block`);
     // A later batch is never in an earlier block: the stream numbers batches as they land.
     if (b.blockNumber < lastBlock) throw new Error(`batch ${b.index} is in an earlier block than the batch before it`);
+    if (b.blockNumber > input.atBlock) throw new Error(`batch ${b.index} is in a block after atBlock`);
     last = b.index;
     lastBlock = b.blockNumber;
   }
   const seats = input.seats;
   if (seats !== null) {
     assertLength(seats.book, 20, "seat book");
-    blockNumber(seats.atBlock, "atBlock");
-    if (lastBlock > seats.atBlock) throw new Error("a batch is in a block after atBlock");
     if (seats.versionBlocks.length !== event.versions.length) throw new Error("versionBlocks must hold one entry a version");
     let before = 0n;
     for (const [k, v] of event.versions.entries()) {
@@ -362,7 +442,7 @@ function validateInput(input: ReadInputV2): void {
       }
       if (vb === null) throw new Error(`version ${k} needs the block of its first batch`);
       blockNumber(vb, `version ${k}'s block`);
-      if (vb < before || vb > seats.atBlock) throw new Error(`version ${k}'s block is out of order or after atBlock`);
+      if (vb < before || vb > input.atBlock) throw new Error(`version ${k}'s block is out of order or after atBlock`);
       before = vb;
       // It must fit the batches given: the first batch itself exactly, earlier ones in that block or earlier, later
       // ones in it or later.
@@ -372,14 +452,16 @@ function validateInput(input: ReadInputV2): void {
         }
       }
     }
-    // The book's own order: every sale from the first, none left out. Its blocks then never go back.
+    // The book's own order: every sale from the first (a resumed read: from the checkpoint's sale count), none left
+    // out. Its blocks then never go back.
+    const first = from === null ? 0 : from.sales.length;
     let prev: SeatSale | null = null;
     const sold = new Set<number>();
     for (const [k, s] of seats.sales.entries()) {
-      if (s.index !== k) throw new Error(`sale ${k} of the list has index ${s.index}: sales are every sale from index 0, in order`);
+      if (s.index !== first + k) throw new Error(`sale ${k} of the list has index ${s.index}: sales are every sale from index ${first}, in order`);
       if (!Number.isInteger(s.slot) || s.slot < 0 || s.slot > UINT32_MAX) throw new Error("a sale's slot is not a uint32");
       blockNumber(s.block, `the block of the sale of seat ${s.slot}`);
-      if (s.block > seats.atBlock) throw new Error(`the sale of seat ${s.slot} is after atBlock`);
+      if (s.block > input.atBlock) throw new Error(`the sale of seat ${s.slot} is after atBlock`);
       assertLength(s.owner, 20, "sale owner");
       assertLength(s.ref, 32, "sale ref");
       assertLength(s.keyPart, 32, "sale key part");
@@ -390,24 +472,219 @@ function validateInput(input: ReadInputV2): void {
     }
   }
   if (input.covered === null) {
-    const start = event.versions[0]!.fromBatch;
-    const mine = batches.filter((b) => b.index >= start);
-    const want = Math.max(0, count - start);
-    if (mine.length !== want || mine.some((b, k) => b.index !== start + k)) {
-      throw new Error("with covered = null, batches must hold every batch from the first version to count");
+    const first = from === null ? event.versions[0]!.fromBatch : from.count;
+    const mine = batches.filter((b) => b.index >= first);
+    const want = Math.max(0, count - first);
+    if (mine.length !== want || mine.some((b, k) => b.index !== first + k)) {
+      throw new Error("with covered = null, batches must hold every batch from the first version (resumed: the checkpoint's count) to count");
     }
   } else {
     for (const k of input.covered) assertLength(k, 20, "covered key");
   }
 }
 
-/** Reads one schema 2 event. Pure: the same input gives the same result on every reader. */
-export function readEventV2(input: ReadInputV2): ReadResultV2 {
-  validateInput(input);
+/** The verdicts a checkpoint can hold: it is written only when every sale was judged. */
+const HELD_VERDICTS = new Set<SaleVerdict>([
+  "version-invalid",
+  "other-book",
+  "no-class",
+  "class-unsupported",
+  "not-seated",
+  "slot-claimed",
+  "bad-owner",
+  "bad-ref",
+  "no-secret",
+  "ticket",
+]);
+
+/**
+ * Refuses a checkpoint that no reader following this rule writes: a field out of range, or fields that do not fit
+ * each other. A checkpoint is trusted state, but the vectors carry checkpoints too, so two readers must refuse the
+ * same malformed ones.
+ */
+function checkStateShape(s: ReaderStateV2): void {
+  function bad(what: string): never {
+    throw new CheckpointMismatch(`a state this rule never writes: ${what}`);
+  }
+  const bytes = (b: unknown, n: number) => b instanceof Uint8Array && b.length === n;
+  const batchNo = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0;
+  const u32 = (n: unknown): n is number => batchNo(n) && n <= UINT32_MAX;
+  const blockNo = (n: unknown): n is bigint => typeof n === "bigint" && n >= 0n;
+
+  if (typeof s.chainId !== "bigint" || s.chainId < 0n) bad("chainId");
+  if (!bytes(s.pool, 20) || !bytes(s.eventKey, 32) || !bytes(s.root, 32) || !bytes(s.claimKey, 32)) bad("a binding field of the wrong size");
+  if (!u32(s.N) || !batchNo(s.count) || !blockNo(s.atBlock)) bad("N, count or atBlock");
+  const c = s.count;
+  if (s.book !== null && !bytes(s.book, 20)) bad("the seat book");
+
+  if (s.versions.length === 0) bad("no version");
+  let fromBefore = 0;
+  let blockBefore = 0n;
+  for (const [j, v] of s.versions.entries()) {
+    if (!bytes(v.pin, 32) || !batchNo(v.fromBatch) || v.fromBatch < fromBefore) bad(`version ${j}`);
+    fromBefore = v.fromBatch;
+    const below = v.fromBatch < c;
+    // A version below count was judged by the read; it was not unsupported, or the read would have stopped there.
+    if (below ? v.verdict !== "valid" && v.verdict !== "invalid" : v.verdict !== null) bad(`version ${j}'s verdict`);
+    if (s.book !== null && below) {
+      if (!blockNo(v.block) || v.block < blockBefore || v.block > s.atBlock) bad(`version ${j}'s block`);
+      blockBefore = v.block;
+    } else if (v.block !== null) bad(`version ${j}'s block`);
+  }
+  if (s.versions[0]!.fromBatch > c) bad("a count below the event's first batch");
+  let keyBefore = 0;
+  for (const [j, k] of s.keys.entries()) {
+    if (!bytes(k.key, 20) || !batchNo(k.fromBatch) || k.fromBatch < keyBefore) bad(`account key ${j}`);
+    keyBefore = k.fromBatch;
+  }
+  if (typeof s.cancelled !== "boolean" || !batchNo(s.cancelledFromBatch)) bad("the cancel");
+  let idBefore = -1;
+  for (const u of s.unsupportedClasses) {
+    if (!u32(u.id) || u.id <= idBefore || !batchNo(u.from) || u.from >= c) bad("an unsupported class");
+    idBefore = u.id;
+  }
+
+  if (s.book === null && s.sales.length > 0) bad("sales with no seat book");
+  const saleOf = new Map<number, SaleResult>();
+  let saleBlockBefore = 0n;
+  for (const x of s.sales) {
+    if (!u32(x.slot) || saleOf.has(x.slot) || !blockNo(x.block) || x.block < saleBlockBefore || x.block > s.atBlock) bad("a sale");
+    if (!HELD_VERDICTS.has(x.verdict)) bad(`the verdict of the sale of seat ${x.slot}`);
+    saleOf.set(x.slot, x);
+    saleBlockBefore = x.block;
+  }
+
+  let slotBefore = -1;
+  const ticketSlots = new Set<number>();
+  for (const t of s.tickets) {
+    if (!u32(t.slot) || t.slot <= slotBefore || t.slot >= s.N) bad("ticket slots: not ascending, or outside the event");
+    slotBefore = t.slot;
+    ticketSlots.add(t.slot);
+    const what = `ticket ${t.slot}`;
+    if (!u32(t.classId) || !bytes(t.secret, 32) || !bytes(t.claimTag, 32) || !bytes(t.ref, 32) || isZero(t.ref)) bad(what);
+    const sale = saleOf.get(t.slot);
+    if (t.saleBlock === null) {
+      // A hidden claim: found in a batch the read judged, at one of its places; its slot was not sold by the book.
+      if (!batchNo(t.claimBatch) || t.claimBatch < s.versions[0]!.fromBatch || t.claimBatch >= c) bad(`${what}'s claim batch`);
+      if (!batchNo(t.claimPlace) || t.claimPlace >= BATCH_ENTRIES) bad(`${what}'s claim place`);
+      if (sale?.verdict === "ticket") bad(`${what}: a sale made it, yet it is a hidden claim`);
+    } else if (t.claimBatch !== null || t.claimPlace !== null || sale?.verdict !== "ticket" || sale.block !== t.saleBlock) {
+      bad(`${what}: not the ticket of its sale`);
+    }
+    const st = t.state;
+    if (!u32(st.n) || !u32(st.v) || !bytes(st.owner, 20) || !Number.isInteger(st.flags) || st.flags < 0 || st.flags > 0xff) bad(`${what}'s state`);
+    const fits =
+      st.status === "owned"
+        ? !isZero(st.owner) && !equal(st.owner, RETURN_ADDRESS) && (st.flags & FLAGS_RESERVED_MASK) === 0
+        : st.status === "returned"
+          ? equal(st.owner, RETURN_ADDRESS) && (st.flags & FLAGS_RESERVED_MASK) === 0
+          : st.status === "void" && isZero(st.owner) && st.v === 0 && st.flags === 0;
+    if (!fits) bad(`${what}'s state`);
+    if (t.lastTouch !== null && (!batchNo(t.lastTouch) || t.lastTouch >= c)) bad(`${what}'s last touch`);
+    // The allowance is used only by an owner's batches, and every change of state starts it again.
+    if (!batchNo(t.misses) || t.misses > OWNER_ALLOWANCE || (t.misses > 0 && st.status !== "owned")) bad(`${what}'s allowance`);
+  }
+  for (const x of s.sales) if (x.verdict === "ticket" && !ticketSlots.has(x.slot)) bad(`the ticket of the sale of seat ${x.slot}`);
+}
+
+/**
+ * A CONTRADICTION (CheckpointMismatch): the chain as read now is not the history the checkpoint was read from. Shown,
+ * never silently replaced. Checked on a well-formed state and a well-formed input, before anything else is read.
+ */
+function checkContradictions(input: ReadInputV2, s: ReaderStateV2, claimPublic: Bytes): void {
+  const ev = input.event;
+  const c = s.count;
+  if (s.chainId !== ev.chainId || !equal(s.pool, ev.pool) || !equal(s.eventKey, ev.eventKey) || s.N !== ev.N || !equal(s.root, ev.root)) {
+    throw new CheckpointMismatch("it is of another event");
+  }
+  if (!equal(s.claimKey, claimPublic)) throw new CheckpointMismatch("it was read with another claim key");
+  if (input.count < c) throw new CheckpointMismatch("the stream holds fewer batches than it");
+  if (input.atBlock < s.atBlock) throw new CheckpointMismatch("this read is of an earlier block than it");
+  // What it holds of the registry is a prefix of what the read is given, field by field: anything after was
+  // registered after it, so starts at its count or later.
+  if (ev.versions.length < s.versions.length) throw new CheckpointMismatch("a version it holds is gone");
+  for (const [j, v] of ev.versions.entries()) {
+    const held = s.versions[j];
+    if (held !== undefined) {
+      if (v.fromBatch !== held.fromBatch || !equal(versionPin(v), held.pin)) throw new CheckpointMismatch(`version ${j} differs from the one it holds`);
+    } else if (v.fromBatch < c) throw new CheckpointMismatch(`version ${j} is not in it, yet starts before its count`);
+  }
+  if (ev.keys.length < s.keys.length) throw new CheckpointMismatch("an account key it holds is gone");
+  for (const [j, k] of ev.keys.entries()) {
+    const held = s.keys[j];
+    if (held !== undefined) {
+      if (k.fromBatch !== held.fromBatch || !equal(k.key, held.key)) throw new CheckpointMismatch(`account key ${j} differs from the one it holds`);
+    } else if (k.fromBatch < c) throw new CheckpointMismatch(`account key ${j} is not in it, yet starts before its count`);
+  }
+  if (s.cancelled ? !ev.cancelled || ev.cancelledFromBatch !== s.cancelledFromBatch : ev.cancelled && ev.cancelledFromBatch < c) {
+    throw new CheckpointMismatch("the cancel differs from what it holds");
+  }
+  // Its count and sales were read at its block: the stream's next batch, and the book's next sale, landed later.
+  for (const b of input.batches) {
+    if (b.blockNumber <= s.atBlock) throw new CheckpointMismatch(`batch ${b.index} is in a block it was read at or before`);
+  }
+  if (input.seats !== null) {
+    for (const [j, v] of ev.versions.entries()) {
+      const vb = input.seats.versionBlocks[j]!;
+      const held = s.versions[j];
+      // The block of a version's first batch is a fact of the stream: given now, it must be the one it holds; and a
+      // first batch at or after its count landed after its block.
+      if (held !== undefined && held.block !== null && vb !== held.block) throw new CheckpointMismatch(`version ${j}'s block differs from the one it holds`);
+      if (vb !== null && v.fromBatch >= c && vb <= s.atBlock) throw new CheckpointMismatch(`version ${j}'s first batch is in a block it was read at or before`);
+    }
+    // Of the book it read (another book, or none, is not resumable: checked after).
+    if (s.book !== null && equal(input.seats.book, s.book)) {
+      const heldSeats = new Set(s.sales.map((x) => x.slot));
+      for (const x of input.seats.sales) {
+        if (x.block <= s.atBlock) throw new CheckpointMismatch(`the sale of seat ${x.slot} is in a block it was read at or before`);
+        if (heldSeats.has(x.slot)) throw new CheckpointMismatch(`seat ${x.slot} is sold again`);
+      }
+    }
+  }
+}
+
+/**
+ * NOT RESUMABLE (CheckpointNotResumable: read from the start instead). Nothing contradicts the checkpoint, yet this
+ * reader would have read the batches below its count differently (a version's verdict, a class it can or cannot
+ * read), or the sales now come from another book than the one it judged (or from one where it had none).
+ */
+function checkResumable(input: ReadInputV2, s: ReaderStateV2, verdicts: TermsV2Verdict[], classUnsupportedFrom: Map<number, number>): void {
+  const c = s.count;
+  for (const [j, held] of s.versions.entries()) {
+    if (held.verdict !== null && verdicts[j]!.verdict !== held.verdict) {
+      throw new CheckpointNotResumable(`version ${j} reads ${verdicts[j]!.verdict} here, ${held.verdict} in it`);
+    }
+  }
+  const mine = [...classUnsupportedFrom.entries()].filter(([, f]) => f < c).sort((a, b) => a[0] - b[0]);
+  const theirs = s.unsupportedClasses;
+  if (mine.length !== theirs.length || mine.some(([id, f], k) => theirs[k]!.id !== id || theirs[k]!.from !== f)) {
+    throw new CheckpointNotResumable("the classes this reader cannot read before its count differ from its");
+  }
+  const book = input.seats === null ? null : input.seats.book;
+  if (book === null ? s.book !== null : s.book === null || !equal(book, s.book)) {
+    throw new CheckpointNotResumable("the sales come from another seat book than its");
+  }
+}
+
+/**
+ * Reads one schema 2 event. Pure: the same input gives the same result on every reader.
+ *
+ * With `checkpoint`, resumes from a checkpoint a settled read of an earlier block left (its `resume`): the input then
+ * holds only the batches from its count on and the sales after its sales, and the result is what a full read of the
+ * whole input gives (`applied` and `tried` cover this read only). Throws CheckpointMismatch when the checkpoint
+ * contradicts the input, CheckpointNotResumable when this read cannot resume it (read from the start instead).
+ */
+export function readEventV2(input: ReadInputV2, checkpoint?: ReaderStateV2): ReadResultV2 {
+  const cp = checkpoint ?? null;
+  if (cp !== null) checkStateShape(cp);
+  validateInput(input, cp);
   const { event, count } = input;
   const ctx: StreamContext = { chainId: event.chainId, pool: event.pool };
   const start = event.versions[0]!.fromBatch;
+  /** The first batch this read judges: batches before it are the checkpoint's. */
+  const from = cp === null ? start : cp.count;
   const claimPublic = x25519.getPublicKey(input.claimSecret);
+  if (cp !== null) checkContradictions(input, cp, claimPublic);
 
   const versions: VersionInfo[] = event.versions.map((v) => {
     const verdict = checkTermsV2(v.terms, event.N, event.eventKey, event.root);
@@ -449,14 +726,17 @@ export function readEventV2(input: ReadInputV2): ReadResultV2 {
   // The first version at which the read stops (a format or a claim key this reader does not have), as an index.
   const stopVersion = versions.findIndex((v) => v.verdict.verdict === "unsupported" || !v.claimKeyKnown);
 
-  // Coverage: which keys' batches the read needs, and from which batch a missing one leaves it open.
+  if (cp !== null) checkResumable(input, cp, versions.map((v) => v.verdict), classUnsupportedFrom);
+
+  // Coverage: which keys' batches the read needs, and from which batch a missing one leaves it open. Batches before
+  // `from` are not this read's to need.
   const coveredSet = input.covered === null ? null : new Set(input.covered.map(toHex));
   const need = new Map<string, Bytes>();
   let uncoveredFrom: number | null = null;
-  const needKey = (key: Bytes, from: number) => {
+  const needKey = (key: Bytes, b: number) => {
     if (coveredSet === null || coveredSet.has(toHex(key))) return;
     need.set(toHex(key), key);
-    const at = Math.max(from, start);
+    const at = Math.max(b, from);
     if (uncoveredFrom === null || at < uncoveredFrom) uncoveredFrom = at;
   };
   for (const k of event.keys) needKey(k.key, k.fromBatch);
@@ -501,9 +781,31 @@ export function readEventV2(input: ReadInputV2): ReadResultV2 {
     }
     refreshTags(t);
   };
+  // The checkpoint's tickets, as its read left them. An owner's batches count from the checkpoint's count on.
+  for (const held of cp === null ? [] : cp.tickets) {
+    const t: Ticket = {
+      ...held,
+      secret: held.secret.slice(),
+      claimTag: held.claimTag.slice(),
+      ref: held.ref.slice(),
+      state: { ...held.state, owner: held.state.owner.slice() },
+      unsupportedFrom: null,
+      holderKey: null,
+      orgKey: null,
+    };
+    tickets.set(t.slot, t);
+    if (t.state.status === "owned") {
+      const h = toHex(t.state.owner);
+      let set = ownedBy.get(h);
+      if (!set) ownedBy.set(h, (set = new Set()));
+      set.add(t.slot);
+      needKey(t.state.owner, from);
+    }
+    refreshTags(t);
+  }
   const classSupportedAt = (cls: TermsV2Class, b: number) => {
-    const from = classUnsupportedFrom.get(cls.id);
-    return from === undefined || from > b;
+    const f = classUnsupportedFrom.get(cls.id);
+    return f === undefined || f > b;
   };
   /** Opens the entry at `place` under the ticket's secret and applies it if exactly one rule accepts it. */
   const judge = (
@@ -599,7 +901,8 @@ export function readEventV2(input: ReadInputV2): ReadResultV2 {
   // With the event's start past the stream's end, no sale has reached its place yet.
   const salesAreRead = seats !== null && start <= count;
   let nextSale = 0;
-  let lastGiven = start - 1;
+  /** The last batch given that stands before the next sale: the checkpoint's last batch when resumed. */
+  let lastGiven = from - 1;
   /** Judges every sale not yet judged whose block is before `block` (null: every one left). */
   const judgeSalesBefore = (block: bigint | null) => {
     while (nextSale < sales.length && (block === null || sales[nextSale]!.block < block)) {
@@ -750,25 +1053,77 @@ export function readEventV2(input: ReadInputV2): ReadResultV2 {
       state: t.state,
       unsupportedFrom: classUnsupportedFrom.get(t.classId) ?? null,
       lastTouch: t.lastTouch,
+      misses: t.misses,
     }));
+
+  const evaluatedTo = missingFrom ?? stopAt;
+  const unsupportedClasses = [...classUnsupportedFrom.entries()].sort((a, b) => a[0] - b[0]).map(([id, f]) => ({ id, from: f }));
+  const saleResults: SaleResult[] = [
+    ...(cp === null ? [] : cp.sales.map((s) => ({ ...s }))),
+    ...sales.map((s, k) => ({ slot: s.slot, block: s.block, verdict: saleVerdicts[k]! })),
+  ];
+  const settled =
+    input.hints === null && missingFrom === null && claimKeyUnknownFrom === null && needPosters.length === 0 && needSeatBook === null;
+
+  // A checkpoint is the state of a read that leaves nothing open below its count: settled, every batch up to count
+  // judged, every sale judged. (A read can be settled and reach count with sales not-read: with start = count and a
+  // first version it cannot read, every sale stands under that version.)
+  const resume: ReaderStateV2 | null =
+    settled && evaluatedTo === count && start <= count && saleResults.every((s) => s.verdict !== "not-read")
+      ? {
+          chainId: event.chainId,
+          pool: event.pool.slice(),
+          eventKey: event.eventKey.slice(),
+          N: event.N,
+          root: event.root.slice(),
+          claimKey: claimPublic,
+          count,
+          atBlock: input.atBlock,
+          versions: event.versions.map((v, j): VersionStateV2 => {
+            const below = v.fromBatch < count;
+            let verdict: VersionStateV2["verdict"] = null;
+            if (below) {
+              const judged = versions[j]!.verdict.verdict;
+              // Reaching count means no version below it stopped the read.
+              if (judged === "unsupported") throw new Error("unreachable: an unsupported version below count");
+              verdict = judged;
+            }
+            return { pin: versionPin(v), fromBatch: v.fromBatch, verdict, block: below && seats !== null ? seats.versionBlocks[j]! : null };
+          }),
+          keys: event.keys.map((k) => ({ key: k.key.slice(), fromBatch: k.fromBatch })),
+          cancelled: event.cancelled,
+          cancelledFromBatch: event.cancelledFromBatch,
+          unsupportedClasses: unsupportedClasses.filter((u) => u.from < count),
+          book: seats === null ? null : seats.book.slice(),
+          sales: saleResults.map((s) => ({ ...s })),
+          tickets: out.map(({ unsupportedFrom: _, ...t }) => ({
+            ...t,
+            secret: t.secret.slice(),
+            claimTag: t.claimTag.slice(),
+            ref: t.ref.slice(),
+            state: { ...t.state, owner: t.state.owner.slice() },
+          })),
+        }
+      : null;
 
   return {
     start,
-    evaluatedTo: missingFrom ?? stopAt,
+    from,
+    evaluatedTo,
     eventUnsupportedFrom,
     missingFrom,
     claimKeyUnknownFrom,
     needPosters,
     uncoveredFrom: needPosters.length === 0 ? null : uncoveredFrom,
-    unsupportedClasses: [...classUnsupportedFrom.entries()].sort((a, b) => a[0] - b[0]).map(([id, from]) => ({ id, from })),
+    unsupportedClasses,
     cancelled: event.cancelled,
     cancelledFromBatch: event.cancelledFromBatch,
     tickets: out,
     applied,
-    sales: sales.map((s, k) => ({ slot: s.slot, block: s.block, verdict: saleVerdicts[k]! })),
+    sales: saleResults,
     needSeatBook,
     tried,
-    settled:
-      input.hints === null && missingFrom === null && claimKeyUnknownFrom === null && needPosters.length === 0 && needSeatBook === null,
+    settled,
+    resume,
   };
 }

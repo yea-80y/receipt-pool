@@ -389,7 +389,8 @@ test("seat sales: every sale from the book's logs, proven against the head both 
   const d = await syncDoorV2(ops(), await pinsOf(ev), ev.claim.secret, now);
   assert.deepEqual(d.block, r.block);
   assert.deepEqual(d.salesHead, r.head);
-  assert.deepEqual(d.sync.seats, { book: TEST_BOOK, atBlock: r.block.number, versionBlocks: [batch0], sales });
+  assert.deepEqual(d.sync.seats, { book: TEST_BOOK, versionBlocks: [batch0], sales });
+  assert.equal(d.sync.atBlock, r.block.number);
   assert.equal(d.sync.count, 2);
   assert.deepEqual(
     d.sync.batches.map((b) => b.index),
@@ -874,7 +875,8 @@ test("requests stay in scope: no seated class asks no seat book; a book with no 
     const v = watched();
     const d = await syncDoorV2(v.ops, await pinsOf(ev), ev.claim.secret, now);
     assert.deepEqual(d.salesHead, SALES_START);
-    assert.deepEqual(d.sync.seats, { book: TEST_BOOK, atBlock: d.block.number, versionBlocks: [b0], sales: [] });
+    assert.deepEqual(d.sync.seats, { book: TEST_BOOK, versionBlocks: [b0], sales: [] });
+    assert.equal(d.sync.atBlock, d.block.number);
     assert.equal(d.view.read.settled, true);
     assert.equal(says(d.view, qr(ev, 12, K.holderA), now), "refuse/no-ticket");
     for (const reqs of [v.a(), v.b()]) {
@@ -909,7 +911,8 @@ test("a book only a later version sells through is read for what the chain shows
   const now = (await a.time()) + 5n;
   for (const pinned of [1, 2]) {
     const d = await syncDoorV2(ops(), await pinsOf(later, pinned), later.claim.secret, now);
-    assert.deepEqual(d.sync.seats, { book: TEST_BOOK, atBlock: d.block.number, versionBlocks: [b0, b1], sales: salesOf([[p, sold]]) });
+    assert.deepEqual(d.sync.seats, { book: TEST_BOOK, versionBlocks: [b0, b1], sales: salesOf([[p, sold]]) });
+    assert.equal(d.sync.atBlock, d.block.number);
     assert.equal(d.view.snapshot.read.needSeatBook, null);
     assert.deepEqual(
       d.view.snapshot.read.sales.map((s) => s.verdict),

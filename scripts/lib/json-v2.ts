@@ -1,7 +1,7 @@
 // JSON forms of the schema 2 reader's input and result, in the conventions of json.ts: bytes as 0x-hex, 64-bit and
 // larger integers as decimal strings. `hints` is written as a sorted list (a set has no order of its own).
 
-import { fromHex, toHex, type ReadInputV2, type ReadResultV2 } from "../../src/index.ts";
+import { fromHex, toHex, type ReadInputV2, type ReadResultV2, type ReaderStateV2, type SlotState } from "../../src/index.ts";
 import { readInputFromJson, readInputToJson, stateToJson, type J } from "./json.ts";
 
 const h = toHex;
@@ -11,6 +11,7 @@ export function readInputV2ToJson(x: ReadInputV2): J {
   return {
     event,
     count: x.count,
+    atBlock: x.atBlock.toString(),
     batches: x.batches.map((b) => ({
       index: b.index,
       root: h(b.root),
@@ -27,7 +28,6 @@ export function readInputV2ToJson(x: ReadInputV2): J {
         ? null
         : {
             book: h(x.seats.book),
-            atBlock: x.seats.atBlock.toString(),
             versionBlocks: x.seats.versionBlocks.map((v) => (v === null ? null : v.toString())),
             sales: x.seats.sales.map((s) => ({
               index: s.index,
@@ -52,6 +52,7 @@ export function readInputV2FromJson(j: any): ReadInputV2 {
   return {
     event: base.event,
     count: j.count,
+    atBlock: big(j.atBlock, "atBlock"),
     batches: j.batches.map((b: any) => ({
       index: b.index,
       root: fromHex(b.root),
@@ -68,7 +69,6 @@ export function readInputV2FromJson(j: any): ReadInputV2 {
         ? null
         : {
             book: fromHex(j.seats.book),
-            atBlock: big(j.seats.atBlock, "atBlock"),
             versionBlocks: j.seats.versionBlocks.map((v: string | null) => (v === null ? null : big(v, "a versionBlock"))),
             sales: j.seats.sales.map((s: any) => ({
               index: s.index,
@@ -85,6 +85,7 @@ export function readInputV2FromJson(j: any): ReadInputV2 {
 export function readResultV2ToJson(r: ReadResultV2): J {
   return {
     start: r.start,
+    from: r.from,
     evaluatedTo: r.evaluatedTo,
     eventUnsupportedFrom: r.eventUnsupportedFrom,
     missingFrom: r.missingFrom,
@@ -106,6 +107,7 @@ export function readResultV2ToJson(r: ReadResultV2): J {
       state: stateToJson(t.state),
       unsupportedFrom: t.unsupportedFrom,
       lastTouch: t.lastTouch,
+      misses: t.misses,
     })),
     applied: r.applied.map((a) => ({
       batch: a.batch,
@@ -119,5 +121,86 @@ export function readResultV2ToJson(r: ReadResultV2): J {
     sales: r.sales.map((s) => ({ slot: s.slot, block: s.block.toString(), verdict: s.verdict })),
     needSeatBook: r.needSeatBook === null ? null : h(r.needSeatBook),
     settled: r.settled,
+    resume: r.resume === null ? null : readerStateV2ToJson(r.resume),
+  };
+}
+
+/** A checkpoint's content: the normative JSON form both readers read and write in the vectors. */
+export function readerStateV2ToJson(s: ReaderStateV2): J {
+  return {
+    chainId: s.chainId.toString(),
+    pool: h(s.pool),
+    eventKey: h(s.eventKey),
+    N: s.N,
+    root: h(s.root),
+    claimKey: h(s.claimKey),
+    count: s.count,
+    atBlock: s.atBlock.toString(),
+    versions: s.versions.map((v) => ({
+      pin: h(v.pin),
+      fromBatch: v.fromBatch,
+      verdict: v.verdict,
+      block: v.block === null ? null : v.block.toString(),
+    })),
+    keys: s.keys.map((k) => ({ key: h(k.key), fromBatch: k.fromBatch })),
+    cancelled: s.cancelled,
+    cancelledFromBatch: s.cancelledFromBatch,
+    unsupportedClasses: s.unsupportedClasses.map((u) => ({ id: u.id, from: u.from })),
+    book: s.book === null ? null : h(s.book),
+    sales: s.sales.map((x) => ({ slot: x.slot, block: x.block.toString(), verdict: x.verdict })),
+    tickets: s.tickets.map((t) => ({
+      slot: t.slot,
+      classId: t.classId,
+      secret: h(t.secret),
+      claimTag: h(t.claimTag),
+      claimBatch: t.claimBatch,
+      claimPlace: t.claimPlace,
+      ref: h(t.ref),
+      saleBlock: t.saleBlock === null ? null : t.saleBlock.toString(),
+      state: stateToJson(t.state),
+      lastTouch: t.lastTouch,
+      misses: t.misses,
+    })),
+  };
+}
+
+/** Faithful: a field of the wrong kind is carried as it is, so the reader's own checks refuse it. */
+export function readerStateV2FromJson(j: any): ReaderStateV2 {
+  const bigOrNull = (v: unknown, what: string) => (v === null ? null : big(v, what));
+  const state = (s: any): SlotState => ({ n: s.n, v: s.v, status: s.status, owner: fromHex(s.owner), flags: s.flags });
+  return {
+    chainId: big(j.chainId, "chainId"),
+    pool: fromHex(j.pool),
+    eventKey: fromHex(j.eventKey),
+    N: j.N,
+    root: fromHex(j.root),
+    claimKey: fromHex(j.claimKey),
+    count: j.count,
+    atBlock: big(j.atBlock, "atBlock"),
+    versions: j.versions.map((v: any) => ({
+      pin: fromHex(v.pin),
+      fromBatch: v.fromBatch,
+      verdict: v.verdict,
+      block: bigOrNull(v.block, "a version's block"),
+    })),
+    keys: j.keys.map((k: any) => ({ key: fromHex(k.key), fromBatch: k.fromBatch })),
+    cancelled: j.cancelled,
+    cancelledFromBatch: j.cancelledFromBatch,
+    unsupportedClasses: j.unsupportedClasses.map((u: any) => ({ id: u.id, from: u.from })),
+    book: j.book === null ? null : fromHex(j.book),
+    sales: j.sales.map((x: any) => ({ slot: x.slot, block: big(x.block, "a sale's block"), verdict: x.verdict })),
+    tickets: j.tickets.map((t: any) => ({
+      slot: t.slot,
+      classId: t.classId,
+      secret: fromHex(t.secret),
+      claimTag: fromHex(t.claimTag),
+      claimBatch: t.claimBatch,
+      claimPlace: t.claimPlace,
+      ref: fromHex(t.ref),
+      saleBlock: bigOrNull(t.saleBlock, "a ticket's sale block"),
+      state: state(t.state),
+      lastTouch: t.lastTouch,
+      misses: t.misses,
+    })),
   };
 }

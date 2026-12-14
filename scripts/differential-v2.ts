@@ -394,7 +394,7 @@ function prefixAt(j: any, X: bigint): any | null {
   x.event.keys = j.event.keys.filter((v: any) => v.fromBatch <= count);
   if (j.event.cancelledFromBatch > count) x.event.cancelledFromBatch = 0, (x.event.cancelled = false);
   x.seats.versionBlocks = versions.map((v: any) => (v.fromBatch >= count ? null : kept[v.fromBatch].blockNumber));
-  x.seats.atBlock = X.toString();
+  x.atBlock = X.toString();
   x.seats.sales = j.seats.sales.filter((s: any) => BigInt(s.block) <= X);
   return x;
 }

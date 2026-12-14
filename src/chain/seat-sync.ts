@@ -380,6 +380,7 @@ export async function syncDoorV2(
   let sync: DoorSyncV2 = {
     event,
     count: head.count,
+    atBlock: ab.at.number,
     batches: [],
     covered: [],
     seats: null,
@@ -422,7 +423,7 @@ export async function syncDoorV2(
       versionBlocks ??= await versionBlocksAt(ops, ab.call, pins.pool, event.versions, head.count);
       const s = await salesAt(ops, ab, book, pins.eventKey, SALES_START, seatOpts);
       salesHead = s.head;
-      seats = { book, atBlock: ab.at.number, versionBlocks, sales: s.sales };
+      seats = { book, versionBlocks, sales: s.sales };
     }
     sync = { ...sync, batches, covered, seats };
   }

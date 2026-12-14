@@ -88,8 +88,6 @@ export interface Bought {
 export interface SeatsOptions {
   /** The book the sales were read from (default: the world's). */
   book?: Bytes;
-  /** The block they were read at (default: the highest block of any batch or sale). */
-  atBlock?: bigint;
   /** The sales handed over (default: every sale this world made). */
   sales?: SeatSale[];
   /** Replace the computed versionBlocks. */
@@ -269,13 +267,16 @@ export class WorldV2 {
     return sale;
   }
 
-  /** The `seats` of a read: the book, the block it was read at, versionBlocks as the rule computes them, the sales. */
+  /** The highest block of any batch or sale of this world: a read's default block. */
+  topBlock(): bigint {
+    return [...this.batches.map((b) => b.blockNumber), ...this.sales.map((s) => s.block)].reduce((a, b) => (b > a ? b : a), 0n);
+  }
+
+  /** The `seats` of a read: the book, versionBlocks as the rule computes them, the sales. */
   seatsInput(count: number, o: SeatsOptions = {}): SeatSalesInput {
     const sales = o.sales ?? this.sales;
-    const top = [...this.batches.map((b) => b.blockNumber), ...sales.map((s) => s.block)].reduce((a, b) => (b > a ? b : a), 0n);
     return {
       book: o.book ?? this.seatBook,
-      atBlock: o.atBlock ?? top,
       versionBlocks: o.versionBlocks ?? this.versions.map((v) => (v.fromBatch >= count ? null : this.batches[v.fromBatch]!.blockNumber)),
       sales: sales.map((s) => ({ ...s })),
     };
@@ -370,10 +371,18 @@ export class WorldV2 {
 
   /**
    * The input of a read. `seats`: undefined gives the world's own sales when it has a seat book and nothing when it
-   * has none; null gives nothing; options change what is handed over.
+   * has none; null gives nothing; options change what is handed over. `atBlock` defaults to `topBlock()`.
    */
   input(
-    o: { covered?: Bytes[] | null; hints?: Set<string> | null; claimSecret?: Bytes; batches?: (b: PosterBatch) => boolean; count?: number; seats?: SeatsOptions | null } = {},
+    o: {
+      covered?: Bytes[] | null;
+      hints?: Set<string> | null;
+      claimSecret?: Bytes;
+      batches?: (b: PosterBatch) => boolean;
+      count?: number;
+      atBlock?: bigint;
+      seats?: SeatsOptions | null;
+    } = {},
   ): ReadInputV2 {
     const keep = o.batches ?? (() => true);
     const count = o.count ?? this.count;
@@ -391,6 +400,7 @@ export class WorldV2 {
         keys: this.keys.map((k) => ({ ...k })),
       },
       count,
+      atBlock: o.atBlock ?? this.topBlock(),
       batches: this.batches.filter(keep).map((b) => ({
         index: b.index,
         root: b.root,
