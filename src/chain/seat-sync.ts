@@ -293,10 +293,11 @@ export async function syncSeatSales(
 }
 
 /**
- * For each version, in order: the block of stream batch fromBatch - 1, or null when fromBatch is 0
- * (SeatSalesInput.versionBlocks). The records come from both operators byte for byte (recordsAt) at the agreed block,
- * like the registry's answers. The registry stamps a version with the stream's count, so each of those batches is
- * below the stream's count at a later block: one that is not is an operator's fault ("rpc"). Internal.
+ * For each version, in order: the block of stream batch fromBatch, the first batch the version governs, or null when
+ * that batch is not on the stream yet (fromBatch = count) (SeatSalesInput.versionBlocks). A sale is judged under the
+ * version of the last batch that stands before it. The records come from both operators byte for byte (recordsAt) at
+ * the agreed block, like the registry's answers. The registry stamps a version with the stream's count, so no
+ * version starts past the stream's count at a later block: one that does is an operator's fault ("rpc"). Internal.
  */
 async function versionBlocksAt(
   ops: [Operator, Operator],
@@ -305,15 +306,15 @@ async function versionBlocksAt(
   versions: readonly RegistryVersion[],
   count: number,
 ): Promise<(bigint | null)[]> {
-  const before = versions.filter((v) => v.fromBatch > 0).map((v) => v.fromBatch - 1);
-  for (const i of before) {
-    if (i >= count) throw new SyncError("rpc", `a version starts at batch ${i + 1}, past the stream's ${count} batches`);
+  for (const v of versions) {
+    if (v.fromBatch > count) throw new SyncError("rpc", `a version starts at batch ${v.fromBatch}, past the stream's ${count} batches`);
   }
-  if (before.length === 0) return versions.map(() => null);
-  const [r] = await agreed(ops, [call(stream, CALLS.recordsAt(before))], () => "recordsAt()");
-  const records = decoded(() => decodeRecords(DECODE.recordsAt(r!, before.length))!);
-  const blockOf = new Map(before.map((i, k) => [i, records[k]!.blockNumber]));
-  return versions.map((v) => (v.fromBatch === 0 ? null : blockOf.get(v.fromBatch - 1)!));
+  const posted = [...new Set(versions.filter((v) => v.fromBatch < count).map((v) => v.fromBatch))];
+  if (posted.length === 0) return versions.map(() => null);
+  const [r] = await agreed(ops, [call(stream, CALLS.recordsAt(posted))], () => "recordsAt()");
+  const records = decoded(() => decodeRecords(DECODE.recordsAt(r!, posted.length))!);
+  const blockOf = new Map(posted.map((i, k) => [i, records[k]!.blockNumber]));
+  return versions.map((v) => blockOf.get(v.fromBatch) ?? null);
 }
 
 export interface DoorSyncV2Options {

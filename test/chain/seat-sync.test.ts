@@ -35,6 +35,7 @@ import {
   type ClaimKey,
   type DoorPins,
   type DoorViewV2,
+  type ReadResultV2,
   type SalesHead,
   type SeatSale,
 } from "../../src/index.ts";
@@ -44,6 +45,7 @@ import {
   httpTransport,
   syncDoorV2,
   syncEvent,
+  syncPosters,
   syncSeatSales,
   type Operator,
   type SalesSource,
@@ -71,7 +73,7 @@ import {
   type SeatEvent,
   type SeatPurchase,
 } from "../../scripts/lib/anvil.ts";
-import { isCall, lying, sel, type Req } from "./operators.ts";
+import { flipLast, isCall, lying, sel, type Req } from "./operators.ts";
 
 // A fresh chain per test: the contracts, the seat book, and the account's key set before anything else.
 let a: Anvil;
@@ -163,12 +165,19 @@ interface Ev {
   at: bigint;
 }
 
-function termsOf(ev: Ev, seatPay: number = PAY_MODE.SEAT_BOOK, posters: TestKey[] = [POSTER]): Bytes {
+/**
+ * The event's terms. Seated: class 2 is paid as `seatPay` says (sold through the book by default). `posters` are the
+ * listed posters; `claimsLocked` makes class 1 a class whose tickets never move.
+ */
+function termsOf(ev: Ev, o: { seatPay?: number; posters?: TestKey[]; claimsLocked?: boolean } = {}): Bytes {
   const until = ev.at + 30n * DAY;
+  const seatPay = o.seatPay ?? PAY_MODE.SEAT_BOOK;
+  const posters = o.posters ?? [POSTER];
+  const [move1, moves1] = o.claimsLocked ? [MOVE_MODE.LOCKED, 0] : [MOVE_MODE.GIFT, 3];
   return encodeTermsV2({
     ...emptyTermsV2(),
     classes: [
-      { id: 1, moveMode: MOVE_MODE.GIFT, maxMoves: 3, payMode: PAY_MODE.HIDDEN_CLAIM, firstSlot: 0, slotCount: 10 },
+      { id: 1, moveMode: move1, maxMoves: moves1, payMode: PAY_MODE.HIDDEN_CLAIM, firstSlot: 0, slotCount: 10 },
       { id: 2, moveMode: MOVE_MODE.GIFT, maxMoves: 3, payMode: ev.seated ? seatPay : PAY_MODE.HIDDEN_CLAIM, firstSlot: 10, slotCount: 20 },
     ],
     transferCutoff: ev.at + 20n * DAY,
@@ -193,7 +202,7 @@ async function eventOn(label: string, o: { seated?: boolean; inBook?: boolean; f
   const seats = seated && (o.inBook ?? true) ? await registerSeats(a, { account: ACCOUNT.addr, salt, seats: N, pay: PAY_WITNESS }) : null;
   const ev: Ev = { label, salt, eventKey, claim: claimKeyOf(eventKey, testBytes32(`seat-sync/${label}/kE`)), seated, seats, at: await a.time() };
   const root = classRoot(eventKey, N, seated ? TEST_BOOK : ZERO20, TABLE);
-  await registryCall(a, ACCOUNT.addr, "register", [toHex(salt), N, toHex(root), toHex(termsOf(ev, o.firstPay))]);
+  await registryCall(a, ACCOUNT.addr, "register", [toHex(salt), N, toHex(root), toHex(termsOf(ev, { seatPay: o.firstPay }))]);
   return ev;
 }
 
@@ -292,7 +301,7 @@ function says(view: DoorViewV2, code: Bytes, at: bigint): string {
 async function standardSales() {
   const ev = await eventOn("main");
   const claim = claimOf(ev, 3, K.holderA.addr);
-  await postBatch(POSTER, [claim.entry]);
+  const batch0 = await postBatch(POSTER, [claim.entry]);
   const p1 = bought(ev, [12], [K.holderB]);
   const b1 = await buy(ev, p1);
   const p2 = bought(ev, [14, 15, 16], [K.holderC, K.holderC, K.holderA]);
@@ -311,13 +320,13 @@ async function standardSales() {
     [p3, group],
     [p4, b4],
   ]);
-  return { ev, claim, sales, blocks: [b1, group, b4], group, last: b4, p4 };
+  return { ev, claim, sales, blocks: [b1, group, b4], group, last: b4, p4, batch0 };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 
 test("seat sales: every sale from the book's logs, proven against the head both operators show; a door admits by them", async () => {
-  const { ev, sales, blocks } = await standardSales();
+  const { ev, sales, blocks, batch0 } = await standardSales();
   const w = watched();
   const r = await syncSeatSales(w.ops, target(ev));
   assert.deepEqual(r.sales, sales);
@@ -372,7 +381,7 @@ test("seat sales: every sale from the book's logs, proven against the head both 
   const d = await syncDoorV2(ops(), await pinsOf(ev), ev.claim.secret, now);
   assert.deepEqual(d.block, r.block);
   assert.deepEqual(d.salesHead, r.head);
-  assert.deepEqual(d.sync.seats, { book: TEST_BOOK, atBlock: r.block.number, versionBlocks: [null], sales });
+  assert.deepEqual(d.sync.seats, { book: TEST_BOOK, atBlock: r.block.number, versionBlocks: [batch0], sales });
   assert.equal(d.sync.count, 2);
   assert.deepEqual(
     d.sync.batches.map((b) => b.index),
@@ -387,6 +396,14 @@ test("seat sales: every sale from the book's logs, proven against the head both 
   assert.ok(d.sync.batches.every((b) => b.payload !== null && b.payload.length === 4000));
   assert.equal(d.sync.syncTime, r.block.time);
   assert.equal(d.sync.deviceTimeAtSync, now);
+  // Payloads from the caller's sources first: then no operator is asked for one.
+  const held = new Map(d.sync.batches.map((b) => [b.index, b.payload!]));
+  const viaSource = watched();
+  const d3 = await syncDoorV2(viaSource.ops, await pinsOf(ev), ev.claim.secret, now, { payloadSources: [async (i) => held.get(i)!] });
+  assert.deepEqual(d3.sync.batches, d.sync.batches);
+  for (const q of [...viaSource.a(), ...viaSource.b()]) {
+    assert.ok(!(q.method === "eth_getLogs" && q.params[0].address === toHex(TEST_POOL)) && q.params[1] !== true, JSON.stringify(q));
+  }
   // The latest block time is the lower of the two operators'.
   const latest = BigInt((await a.rpc("eth_getBlockByNumber", ["latest", false])).timestamp);
   assert.equal(d.sync.latestBlockTime, latest);
@@ -697,73 +714,89 @@ test("two events in one book: each event's sales are its own, also when they sha
   }
 });
 
-test("version blocks: the block of the batch before each version's first, agreed; each sale judged under the version in force at its block", async () => {
+test("version blocks: the block of the first batch each version governs, agreed; a sale is judged under the version of the last batch before it", async () => {
   await postBatch(POSTER); // batch 0, before the event
-  const b1 = await postBatch(POSTER); // batch 1: the batch before version 0's first
+  await postBatch(POSTER); // batch 1, before the event
   const ev = await eventOn("versions"); // version 0, from batch 2
   const claim = claimOf(ev, 3, K.holderA.addr);
   const p0 = bought(ev, [11], [K.holderB]);
-  await buy(ev, p0); // after batch 1, before batch 2
-  await postBatch(POSTER, [claim.entry]); // batch 2
+  await buy(ev, p0); // before batch 2: no batch of the event stands before it, so version 0
+  const b2 = await postBatch(POSTER, [claim.entry]); // batch 2: version 0's first
   const p1 = bought(ev, [12], [K.holderB]);
-  await buy(ev, p1); // a block before batch 4's
+  await buy(ev, p1);
   await postBatch(POSTER); // batch 3
+  // Version 1 (from batch 4): class 2 is no longer sold through the book, and a second poster is listed.
+  await registryCall(a, ACCOUNT.addr, "update", [toHex(ev.eventKey), toHex(termsOf(ev, { seatPay: PAY_MODE.HIDDEN_CLAIM, posters: [POSTER, POSTER2] }))]);
   const p2 = bought(ev, [13], [K.holderC]);
-  const p3 = bought(ev, [14], [K.holderC]);
-  // In one block: a sale, batch 4, a sale.
-  const rs = await inOneBlock(a, [buyTx(ev, p2), postSend(POSTER.addr, payload()), buyTx(ev, p3)]);
-  const b4 = BigInt(rs[1].blockNumber);
-  // Version 1 (from batch 5): class 2 is no longer sold through the book, and a second poster is listed.
-  await registryCall(a, ACCOUNT.addr, "update", [toHex(ev.eventKey), toHex(termsOf(ev, PAY_MODE.HIDDEN_CLAIM, [POSTER, POSTER2]))]);
-  const p4 = bought(ev, [15], [K.holderC]);
-  const b5 = await buy(ev, p4); // a later block
-  assert.ok(b5 > b4);
-  await postBatch(POSTER); // batch 5
-  await postBatch(POSTER2); // batch 6
+  await buy(ev, p2); // after version 1 was registered, with no batch since
   await a.finalise();
   const now = (await a.time()) + 5n;
+  const pins = await pinsOf(ev);
+  const verdicts = (sales: { slot: number; verdict: string }[]) => sales.map((s) => `${s.slot}:${s.verdict}`);
+  const recordsAsked = (reqs: Req[]) => reqs.filter((q) => isCall(q, "recordsAt(uint256[])")).map((q) => q.params[0].data.slice(10));
 
+  // (a) No batch since version 1: its block is not known (null), and every sale stands under version 0.
   const w = watched();
-  const r = await syncDoorV2(w.ops, await pinsOf(ev), ev.claim.secret, now);
-  assert.deepEqual(r.sync.seats!.versionBlocks, [b1, b4]);
-  assert.equal(r.sync.event.versions[1]!.fromBatch, 5);
-  // Both operators were asked for the two records, once, at the agreed block.
-  for (const reqs of [w.a(), w.b()]) {
-    const asked = reqs.filter((q) => isCall(q, "recordsAt(uint256[])"));
-    assert.equal(asked.length, 1);
-    assert.equal(asked[0]!.params[0].data.slice(10), uintWord(32) + uintWord(2) + uintWord(1) + uintWord(4));
-  }
+  const r = await syncDoorV2(w.ops, pins, ev.claim.secret, now);
+  assert.equal(r.sync.event.versions[1]!.fromBatch, 4);
+  assert.equal(r.sync.count, 4);
+  assert.deepEqual(r.sync.seats!.versionBlocks, [b2, null]);
+  // Both operators asked for the one record, once, at the agreed block.
+  for (const reqs of [w.a(), w.b()]) assert.deepEqual(recordsAsked(reqs), [uintWord(32) + uintWord(1) + uintWord(2)]);
+  assert.deepEqual(verdicts(r.view.read.sales), ["11:ticket", "12:ticket", "13:ticket"]);
+  assert.equal(says(r.view, qr(ev, 13, K.holderC), now), "admit/on-chain");
+
+  // (b) Batch 4 lands between two sales in one block; one more sale in a later block; a batch by the new poster.
+  const p3 = bought(ev, [14], [K.holderC]);
+  const p4 = bought(ev, [15], [K.holderC]);
+  const rs = await inOneBlock(a, [buyTx(ev, p3), postSend(POSTER.addr, payload()), buyTx(ev, p4)]);
+  const b4 = BigInt(rs[1].blockNumber);
+  const p5 = bought(ev, [16], [K.holderC]);
+  assert.ok((await buy(ev, p5)) > b4);
+  await postBatch(POSTER2); // batch 5
+  await a.finalise();
+  const now2 = (await a.time()) + 5n;
+  const w2 = watched();
+  const r2 = await syncDoorV2(w2.ops, pins, ev.claim.secret, now2);
+  assert.deepEqual(r2.sync.seats!.versionBlocks, [b2, b4]);
+  for (const reqs of [w2.a(), w2.b()]) assert.deepEqual(recordsAsked(reqs), [uintWord(32) + uintWord(2) + uintWord(2) + uintWord(4)]);
   // The batches before the event's first version are not read for it.
   assert.deepEqual(
-    r.sync.batches.map((b) => b.index),
-    [2, 3, 4, 5, 6],
+    r2.sync.batches.map((b) => b.index),
+    [2, 3, 4, 5],
   );
-  // Under the rule: a sale in a block before batch 4's is under version 0; one in batch 4's block (before it in the
-  // block or after it) or later is under version 1.
-  const verdicts = (sales: { slot: number; verdict: string }[]) => sales.map((s) => `${s.slot}:${s.verdict}`);
-  assert.deepEqual(verdicts(r.view.read.sales), ["11:ticket", "12:ticket", "13:not-seated", "14:not-seated", "15:not-seated"]);
-  assert.equal(says(r.view, qr(ev, 12, K.holderB), now), "admit/on-chain");
-  assert.equal(says(r.view, qr(ev, 3, K.holderA), now), "admit/on-chain");
+  // The sale made before batch 4's block keeps version 0; those in its block (before it in the block or after it)
+  // or later are under version 1.
+  assert.deepEqual(verdicts(r2.view.read.sales), ["11:ticket", "12:ticket", "13:ticket", "14:not-seated", "15:not-seated", "16:not-seated"]);
+  assert.equal(says(r2.view, qr(ev, 13, K.holderC), now2), "admit/on-chain");
+  assert.equal(says(r2.view, qr(ev, 12, K.holderB), now2), "admit/on-chain");
+  assert.equal(says(r2.view, qr(ev, 3, K.holderA), now2), "admit/on-chain");
   // A pass that pins only version 0 reads every sale under it; what the chain shows still reads them by the rule.
-  const p = await syncDoorV2(ops(), await pinsOf(ev, 1), ev.claim.secret, now);
-  assert.deepEqual(p.sync.seats!.versionBlocks, [b1, b4]);
-  assert.deepEqual(verdicts(p.view.read.sales), ["11:ticket", "12:ticket", "13:ticket", "14:ticket", "15:ticket"]);
-  assert.deepEqual(verdicts(p.view.snapshot.read.sales), verdicts(r.view.read.sales));
-  // The poster only the unpinned version lists is fetched too: neither read is left asking for it.
-  assert.ok(p.sync.covered!.some((k) => toHex(k) === toHex(POSTER2.addr)));
+  const p = await syncDoorV2(ops(), await pinsOf(ev, 1), ev.claim.secret, now2);
+  assert.deepEqual(p.sync.seats!.versionBlocks, [b2, b4]);
+  assert.deepEqual(verdicts(p.view.read.sales), ["11:ticket", "12:ticket", "13:ticket", "14:ticket", "15:ticket", "16:ticket"]);
+  assert.deepEqual(verdicts(p.view.snapshot.read.sales), verdicts(r2.view.read.sales));
+  // The poster only the unpinned version lists is fetched too, in the first round with the others (each round's keys
+  // in order): neither read is left asking for it.
+  assert.deepEqual(p.sync.covered!.slice(0, 3).map(toHex), [ORG.addr, POSTER.addr, POSTER2.addr].map(toHex).sort());
   assert.deepEqual([p.view.read.needPosters, p.view.snapshot.read.needPosters], [[], []]);
   assert.deepEqual(
     p.sync.batches.map((b) => b.index),
-    [2, 3, 4, 5, 6],
+    [2, 3, 4, 5],
   );
 
   // The records come from both operators: one that differs is a disagreement.
   const flip: Change = (req, result) => (isCall(req, "recordsAt(uint256[])") ? setWord(result, 3, uintWord(1n << 200n)) : result);
-  await fails(syncDoorV2(ops(lie(flip)), await pinsOf(ev), ev.claim.secret, now), "operators-disagree", "recordsAt()");
-  // A version said to start past the stream's end (7 batches): no batch before it can be named.
-  const past: Change = (req, result) =>
-    isCall(req, "version(bytes32,uint256)") && String(req.params[0].data).endsWith(uintWord(1)) ? setWord(result, 1, uintWord(8)) : result;
-  await fails(syncDoorV2(ops(lie(past), lie(past)), await pinsOf(ev), ev.claim.secret, now), "rpc", "batch 8, past the stream's 7 batches");
+  await fails(syncDoorV2(ops(lie(flip)), pins, ev.claim.secret, now2), "operators-disagree", "recordsAt()");
+  // Version 1 said (by both) to start at the stream's count (6): its first batch is not there yet, so null. One past
+  // it cannot be on any chain.
+  const startsAt =
+    (fromBatch: number): Change =>
+    (req, result) =>
+      isCall(req, "version(bytes32,uint256)") && String(req.params[0].data).endsWith(uintWord(1)) ? setWord(result, 1, uintWord(fromBatch)) : result;
+  const atEnd = await syncDoorV2(ops(lie(startsAt(6)), lie(startsAt(6))), pins, ev.claim.secret, now2);
+  assert.deepEqual(atEnd.sync.seats!.versionBlocks, [b2, null]);
+  await fails(syncDoorV2(ops(lie(startsAt(7)), lie(startsAt(7))), pins, ev.claim.secret, now2), "rpc", "batch 7, past the stream's 6 batches");
 });
 
 test("requests stay in scope: no seated class asks no seat book; a book with no sales gives a settled view", async () => {
@@ -773,7 +806,7 @@ test("requests stay in scope: no seated class asks no seat book; a book with no 
   const other = await eventOn("other");
   const c = claimOf(plain, 3, K.holderA.addr);
   const c2 = claimOf(empty, 4, K.holderB.addr);
-  await postBatch(POSTER, [c.entry, c2.entry]);
+  const b0 = await postBatch(POSTER, [c.entry, c2.entry]);
   await buy(other, bought(other, [12], [K.holderA]));
   await a.finalise();
   const now = (await a.time()) + 5n;
@@ -799,7 +832,7 @@ test("requests stay in scope: no seated class asks no seat book; a book with no 
     const v = watched();
     const d = await syncDoorV2(v.ops, await pinsOf(ev), ev.claim.secret, now);
     assert.deepEqual(d.salesHead, SALES_START);
-    assert.deepEqual(d.sync.seats, { book: TEST_BOOK, atBlock: d.block.number, versionBlocks: [null], sales: [] });
+    assert.deepEqual(d.sync.seats, { book: TEST_BOOK, atBlock: d.block.number, versionBlocks: [b0], sales: [] });
     assert.equal(d.view.read.settled, true);
     assert.equal(says(d.view, qr(ev, 12, K.holderA), now), "refuse/no-ticket");
     for (const reqs of [v.a(), v.b()]) {
@@ -808,10 +841,18 @@ test("requests stay in scope: no seated class asks no seat book; a book with no 
         toBook.map((q) => q.params[0].data.slice(0, 10)),
         [sel("headOf(bytes32)")],
       );
-      // Every version starts at batch 0: no record is asked for its block.
-      assert.equal(callsTo(reqs, "recordsAt(uint256[])"), 0);
+      // The one version starts at batch 0, which is on the stream: its record is asked, once.
+      assert.equal(callsTo(reqs, "recordsAt(uint256[])"), 1);
     }
   }
+  // An event registered after the stream's last batch: its first batch is not on the stream yet, so no record is
+  // asked and its block is null.
+  const early = await eventOn("early");
+  await a.finalise();
+  const e = watched();
+  const de = await syncDoorV2(e.ops, await pinsOf(early), early.claim.secret, now);
+  assert.equal(callsTo([...e.a(), ...e.b()], "recordsAt(uint256[])"), 0);
+  assert.deepEqual(de.sync.seats!.versionBlocks, [null]);
   assert.equal(says((await syncDoorV2(ops(), await pinsOf(empty), empty.claim.secret, now)).view, qr(empty, 4, K.holderB), now), "admit/on-chain");
 });
 
@@ -819,14 +860,14 @@ test("a book only a later version sells through is read for what the chain shows
   const later = await eventOn("later", { firstPay: PAY_MODE.HIDDEN_CLAIM });
   const b0 = await postBatch(POSTER); // batch 0
   await registryCall(a, ACCOUNT.addr, "update", [toHex(later.eventKey), toHex(termsOf(later))]); // version 1, from batch 1
+  const b1 = await postBatch(POSTER); // batch 1
   const p = bought(later, [12], [K.holderB]);
-  const sold = await buy(later, p);
-  await postBatch(POSTER); // batch 1
+  const sold = await buy(later, p); // after batch 1: under version 1
   await a.finalise();
   const now = (await a.time()) + 5n;
   for (const pinned of [1, 2]) {
     const d = await syncDoorV2(ops(), await pinsOf(later, pinned), later.claim.secret, now);
-    assert.deepEqual(d.sync.seats, { book: TEST_BOOK, atBlock: d.block.number, versionBlocks: [null, b0], sales: salesOf([[p, sold]]) });
+    assert.deepEqual(d.sync.seats, { book: TEST_BOOK, atBlock: d.block.number, versionBlocks: [b0, b1], sales: salesOf([[p, sold]]) });
     assert.equal(d.view.snapshot.read.needSeatBook, null);
     assert.deepEqual(
       d.view.snapshot.read.sales.map((s) => s.verdict),
@@ -836,6 +877,51 @@ test("a book only a later version sells through is read for what the chain shows
     // it either way. With both pinned, the buyer is admitted.
     assert.equal(says(d.view, qr(later, 12, K.holderB), now), pinned === 1 ? "cannot-confirm/event-changed" : "admit/on-chain");
   }
+});
+
+test("an owner only the pinned read finds is fetched too", async () => {
+  const ev = await eventOn("pinned-owner", { seated: false });
+  const claim = claimOf(ev, 3, K.holderA.addr);
+  await postBatch(POSTER, [claim.entry]); // batch 0
+  // Version 1, from batch 1: class 1's tickets no longer move.
+  await registryCall(a, ACCOUNT.addr, "update", [toHex(ev.eventKey), toHex(termsOf(ev, { claimsLocked: true }))]);
+  const gift = buildMove(CTX, ev.eventKey, claim.secret, { n: 0, v: 0 }, { newOwner: K.holderC.addr, ref: testBytes32("gift/locked") }, K.holderA.priv);
+  await postBatch(K.holderA, [gift]); // batch 1
+  await a.finalise();
+  const now = (await a.time()) + 5n;
+  // The pass pins version 0, under which A's gift moves slot 3 to C; under version 1 it cannot, so only the pinned
+  // read needs C's batches.
+  const d = await syncDoorV2(ops(), await pinsOf(ev, 1), ev.claim.secret, now);
+  const ownerOf = (read: ReadResultV2) => toHex(read.tickets.find((t) => t.slot === 3)!.state.owner);
+  assert.equal(ownerOf(d.view.read), toHex(K.holderC.addr));
+  assert.equal(ownerOf(d.view.snapshot.read), toHex(K.holderA.addr));
+  assert.ok(d.sync.covered!.some((k) => toHex(k) === toHex(K.holderC.addr)));
+  assert.deepEqual([d.view.read.needPosters, d.view.snapshot.read.needPosters], [[], []]);
+});
+
+test("the posters' read and the registry's read, now shared with the door on schema 2, behave as before", async () => {
+  const ev = await eventOn("shared", { seated: false });
+  await postBatch(POSTER);
+  await registryCall(a, ACCOUNT.addr, "cancel", [toHex(ev.eventKey)]);
+  await a.finalise();
+  const now = (await a.time()) + 5n;
+  const pins = await pinsOf(ev);
+  const stream = { chainId: TEST_CHAIN_ID, stream: TEST_POOL };
+  // Which of the two agreed answers differs is named.
+  const onCall =
+    (sig: string): Change =>
+    (req, result) =>
+      isCall(req, sig) ? flipLast(result) : result;
+  await fails(syncPosters(ops(lie(onCall("head()"))), stream, [POSTER.addr]), "operators-disagree", "head()");
+  await fails(syncPosters(ops(lie(onCall("headsOf(address[])"))), stream, [POSTER.addr]), "operators-disagree", "headsOf()");
+  // The door: the registry's record as it is, a cancelled event included.
+  const d = await syncDoorV2(ops(), pins, ev.claim.secret, now);
+  assert.equal(d.sync.event.cancelled, true);
+  assert.equal(d.sync.event.cancelledFromBatch, 1);
+  assert.equal(d.sync.event.N, N);
+  // A registered event with no version (both operators say so) is an operator's fault.
+  const noVersions: Change = (req, result) => (isCall(req, "eventOf(bytes32)") ? setWord(result, 5, uintWord(0)) : result);
+  await fails(syncDoorV2(ops(lie(noVersions), lie(noVersions)), pins, ev.claim.secret, now), "rpc", "no terms version");
 });
 
 test("rounds: each owner the read finds is fetched at the same block until nothing more is asked; a move by an owner's own key applies", async () => {
@@ -902,6 +988,15 @@ test("rounds: each owner the read finds is fetched at the same block until nothi
   await fails(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxRounds: 2 }), "too-many-rounds");
   await fails(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxRounds: 1 }), "too-many-rounds", "after 1 rounds", "2 keys");
   for (const maxRounds of [0, 1.5]) await assert.rejects(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxRounds }), /maxRounds/);
+  // The keys' limits are the posters' read's: checked before anything is asked, and a key past the limit fails.
+  for (const o of [{ ownRecordsPerCall: 0 }, { ownRecordsPerCall: 1.5 }, { maxOwnBatches: -1 }, { maxOwnBatches: 1.5 }]) {
+    const quiet = watched();
+    await assert.rejects(syncDoorV2(quiet.ops, pins, ev.claim.secret, now, o), /ownRecordsPerCall|maxOwnBatches/);
+    assert.equal(quiet.a().length + quiet.b().length, 0);
+  }
+  await fails(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxOwnBatches: 0 }), "too-many-own-batches");
+  assert.equal((await syncDoorV2(ops(), pins, ev.claim.secret, now, { maxOwnBatches: 2, ownRecordsPerCall: 1 })).view.read.settled, true);
+  await fails(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxOwnBatches: 1 }), "too-many-own-batches");
   await assert.rejects(syncDoorV2(ops(), pins, new Uint8Array(31), now), /claim secret/);
   // A pass for another event than the chain shows: the view's own refusal, as for a door on schema 1.
   await assert.rejects(syncDoorV2(ops(), { ...pins, N: N + 1 }, ev.claim.secret, now), /another event/);
