@@ -858,7 +858,10 @@ export function readEventV2(input: ReadInputV2, checkpoint?: ReaderStateV2): Rea
     const vb = seats!.versionBlocks[j]!;
     return vb !== null && vb <= B;
   };
-  /** Judges one sale, once. `after` is the last batch given that stands before it (start - 1 when none does). */
+  /**
+   * Judges one sale, once. `after` is the last batch given that stands before it (from - 1 when none does: before
+   * the start, or the checkpoint's last batch when resumed). It only says from where the buyer's batches count.
+   */
   const judgeSale = (s: SeatSale, after: number): SaleVerdict => {
     if (stopVersion !== -1 && inForceFor(stopVersion, s.block)) return "not-read";
     let j = 0;

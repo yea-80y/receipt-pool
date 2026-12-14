@@ -14,10 +14,11 @@
 
 import { assertLength, equal, toHex, type Bytes } from "../bytes.ts";
 import { decodeRecords } from "../records.ts";
-import type { RegistryVersion } from "../reader.ts";
+import { CheckpointMismatch, type RegistryVersion } from "../reader.ts";
 import type { DoorPins } from "../door.ts";
-import { buildDoorViewV2, type DoorSyncV2, type DoorViewV2 } from "../door-v2.ts";
-import type { PosterBatch } from "../reader-v2.ts";
+import { buildDoorViewV2, type DoorStatesV2, type DoorSyncV2, type DoorViewV2 } from "../door-v2.ts";
+import { CheckpointNotResumable, type PosterBatch } from "../reader-v2.ts";
+import type { CheckpointV2 } from "../checkpoint-v2.ts";
 import { SALES_FINGERPRINT_SIZE, SALES_START, type SalesHead, type SeatSale } from "../seatbook.ts";
 import { AbiError, CALLS, DECODE } from "./abi.ts";
 import { RpcError, data, hex, hexQuantity, quantity } from "./rpc.ts";
@@ -323,15 +324,21 @@ export interface DoorSyncV2Options {
    * fails ("too-many-rounds"). Each owner a ticket passes to can take a round.
    */
   maxRounds?: number;
+  /** Where to resume from: a checkpoint of this event this device kept, opened from its seal. Absent: the start. */
+  checkpoint?: CheckpointV2 | null;
 }
 
 export interface DoorSyncV2Result {
-  /** The reader's inputs as the last read took them. */
+  /** The reader's inputs as the last read took them: with a checkpoint used, only what came after it. */
   sync: DoorSyncV2;
   view: DoorViewV2;
   /** The event's head of sales in the seat book at the block read; null when no book's sales were read. */
   salesHead: SalesHead | null;
   block: { number: bigint; hash: Bytes; time: bigint };
+  /** The checkpoint to keep from this sync; null when a read left something open (keep the one you had). */
+  checkpoint: CheckpointV2 | null;
+  /** Why the checkpoint given was not used and the event read from the start; null when it was used or none given. */
+  restarted: string | null;
 }
 
 const posterBatch = (b: StreamBatchRecord): PosterBatch => ({
@@ -352,7 +359,14 @@ const posterBatch = (b: StreamBatchRecord): PosterBatch => ({
  * The rounds follow both reads the view makes (the versions and keys the pass pins, and everything the chain shows):
  * an owner one of them finds is fetched for both. Batches before the event's first version are never read for it:
  * their records are proven with the key's others and their payloads are not fetched. An event with no class sold
- * through a seat book asks no seat book anything. No checkpoint yet: every sync reads from the event's start.
+ * through a seat book asks no seat book anything.
+ *
+ * With a checkpoint (opened from its seal: it is trusted, never re-checked), both reads resume from it: a key's
+ * records are fetched from its own head there, the book's sales from the event's head of sales there, and batches
+ * before its count are never read. When it cannot be resumed (the reader that wrote it judged something otherwise,
+ * the sales now come from another book, or the pass accepts part of what it showed), the event is read from the
+ * start and `restarted` says why. When the chain contradicts it, or a key's records or the sales do not continue from
+ * its points, the sync throws: shown, never silently replaced.
  */
 export async function syncDoorV2(
   ops: [Operator, Operator],
@@ -366,6 +380,13 @@ export async function syncDoorV2(
   const seatOpts = seatLimits(opts.seatSales ?? {});
   const maxRounds = opts.maxRounds ?? 8;
   if (!Number.isSafeInteger(maxRounds) || maxRounds < 1) throw new Error("maxRounds must be a whole number above 0");
+  const cp = opts.checkpoint ?? null;
+  if (cp !== null) {
+    const s = cp.pinned;
+    if (s.chainId !== pins.chainId || !equal(s.pool, pins.pool) || !equal(s.eventKey, pins.eventKey) || s.N !== pins.N || !equal(s.root, pins.root)) {
+      throw new Error("the checkpoint is of another event than the pass pins");
+    }
+  }
 
   const ab = await agreedBlock(ops, pins.chainId, "finalized");
   const { head, event } = await snapshotAt(ops, ab.call, {
@@ -377,54 +398,96 @@ export async function syncDoorV2(
   });
   const start = event.versions[0]!.fromBatch;
   const [la, lb] = ab.latest;
-  let sync: DoorSyncV2 = {
-    event,
-    count: head.count,
-    atBlock: ab.at.number,
-    batches: [],
-    covered: [],
-    seats: null,
-    syncTime: ab.at.time,
-    deviceTimeAtSync: deviceTime,
-    latestBlockTime: la < lb ? la : lb,
-  };
-  let covered: Bytes[] = [];
-  let salesHead: SalesHead | null = null;
+  const block = { number: ab.at.number, hash: ab.at.hash, time: ab.at.time };
   let versionBlocks: (bigint | null)[] | null = null;
+  const blocksOfVersions = async () => (versionBlocks ??= await versionBlocksAt(ops, ab.call, pins.pool, event.versions, head.count));
 
-  for (let round = 0; ; round++) {
-    const view = buildDoorViewV2(pins, sync, claimSecret);
-    const reads = [view.read, view.snapshot.read];
-    const need = new Map<string, Bytes>();
-    for (const r of reads) for (const k of r.needPosters) need.set(toHex(k), k);
-    // The reader names a book only when the sales it was handed are not that book's (or none were).
-    const book = reads.map((r) => r.needSeatBook).find((b): b is Bytes => b !== null) ?? null;
-    if (need.size === 0 && book === null) {
-      return { sync, view, salesHead, block: { number: ab.at.number, hash: ab.at.hash, time: ab.at.time } };
-    }
-    if (round === maxRounds) {
-      throw new SyncError("too-many-rounds", `after ${maxRounds} rounds the read still needs the batches of ${need.size} keys`);
-    }
-
-    let batches = sync.batches;
-    if (need.size > 0) {
-      const posters = [...need.keys()].sort().map((h) => need.get(h)!);
-      const got = await postersAt(ops, ab.call, pins.pool, posters, posters.map(() => OWN_START), own, head);
-      const fresh = got.posters.flatMap((p) => p.batches).filter((b) => b.index >= start);
-      const byIndex = new Map(fresh.map((b) => [b.index, b]));
-      await fillPayloads(ops, pins.pool, fresh, (i) => byIndex.get(i)!, opts.payloadSources ?? []);
-      const all = new Map(batches.map((b) => [b.index, b]));
-      for (const b of fresh) all.set(b.index, posterBatch(b));
-      batches = [...all.values()].sort((x, y) => x.index - y.index);
-      covered = [...covered, ...posters];
-    }
-    let seats = sync.seats;
-    if (book !== null) {
-      versionBlocks ??= await versionBlocksAt(ops, ab.call, pins.pool, event.versions, head.count);
-      const s = await salesAt(ops, ab, book, pins.eventKey, SALES_START, seatOpts);
+  /** One whole read at the agreed block, from the checkpoint or (null) from the event's start. */
+  const readFrom = async (from: CheckpointV2 | null) => {
+    // Every batch below the checkpoint's count is in its state: never read again.
+    const first = Math.max(start, from === null ? 0 : from.pinned.count);
+    const heldPoint = new Map((from?.posters ?? []).map((p) => [toHex(p.key), { count: p.count, fingerprint: p.fingerprint }]));
+    /** Each key's own head as last proven: the checkpoint's, then each one this sync read. */
+    const heads = new Map((from?.posters ?? []).map((p) => [toHex(p.key), { key: p.key, count: p.count, fingerprint: p.fingerprint }]));
+    let sync: DoorSyncV2 = {
+      event,
+      count: head.count,
+      atBlock: ab.at.number,
+      batches: [],
+      covered: [],
+      seats: null,
+      syncTime: ab.at.time,
+      deviceTimeAtSync: deviceTime,
+      latestBlockTime: la < lb ? la : lb,
+    };
+    let covered: Bytes[] = [];
+    let salesHead: SalesHead | null = null;
+    const readSales = async (book: Bytes) => {
+      const held = from !== null && from.sales !== null && from.pinned.book !== null && equal(book, from.pinned.book);
+      const s = await salesAt(ops, ab, book, pins.eventKey, held ? from.sales! : SALES_START, seatOpts);
       salesHead = s.head;
-      seats = { book, versionBlocks, sales: s.sales };
+      return { book, versionBlocks: await blocksOfVersions(), sales: s.sales };
+    };
+    // A state that read a book's sales resumes only with that book's sales after it: read them before the first view.
+    if (from !== null && from.pinned.book !== null) sync = { ...sync, seats: await readSales(from.pinned.book) };
+    const states: DoorStatesV2 | null = from === null ? null : { pinned: from.pinned, shown: from.shown };
+
+    for (let round = 0; ; round++) {
+      const view = buildDoorViewV2(pins, sync, claimSecret, states);
+      const reads = [view.read, view.snapshot.read];
+      const need = new Map<string, Bytes>();
+      for (const r of reads) for (const k of r.needPosters) need.set(toHex(k), k);
+      // The reader names a book only when the sales it was handed are not that book's (or none were).
+      const book = reads.map((r) => r.needSeatBook).find((b): b is Bytes => b !== null) ?? null;
+      if (need.size === 0 && book === null) return { sync, view, salesHead: salesHead as SalesHead | null, heads };
+      if (round === maxRounds) {
+        throw new SyncError("too-many-rounds", `after ${maxRounds} rounds the read still needs the batches of ${need.size} keys`);
+      }
+
+      let batches = sync.batches;
+      if (need.size > 0) {
+        const posters = [...need.keys()].sort().map((h) => need.get(h)!);
+        const got = await postersAt(ops, ab.call, pins.pool, posters, posters.map((p) => heldPoint.get(toHex(p)) ?? OWN_START), own, head);
+        for (const p of got.posters) heads.set(toHex(p.poster), { key: p.poster, count: p.count, fingerprint: p.fingerprint });
+        const fresh = got.posters.flatMap((p) => p.batches).filter((b) => b.index >= first);
+        const byIndex = new Map(fresh.map((b) => [b.index, b]));
+        await fillPayloads(ops, pins.pool, fresh, (i) => byIndex.get(i)!, opts.payloadSources ?? []);
+        const all = new Map(batches.map((b) => [b.index, b]));
+        for (const b of fresh) all.set(b.index, posterBatch(b));
+        batches = [...all.values()].sort((x, y) => x.index - y.index);
+        covered = [...covered, ...posters];
+      }
+      const seats = book === null ? sync.seats : await readSales(book);
+      sync = { ...sync, batches, covered, seats };
     }
-    sync = { ...sync, batches, covered, seats };
+  };
+
+  let restarted: string | null = null;
+  let got: Awaited<ReturnType<typeof readFrom>>;
+  try {
+    got = await readFrom(cp);
+  } catch (e) {
+    if (cp === null) throw e;
+    if (e instanceof CheckpointMismatch) throw new SyncError("checkpoint-contradicted", e.message);
+    if (!(e instanceof CheckpointNotResumable)) throw e;
+    restarted = e.message;
+    got = await readFrom(null);
   }
+  const { sync, view, salesHead, heads } = got;
+
+  // The checkpoint to keep: both reads' states when both leave one (the read of everything shown only when it is
+  // another read than the pinned one).
+  const pinned = view.read.resume;
+  const shownRead = view.snapshot.read === view.read ? null : view.snapshot.read;
+  const shown = shownRead === null ? null : shownRead.resume;
+  const checkpoint: CheckpointV2 | null =
+    pinned !== null && (shownRead === null || shown !== null)
+      ? {
+          pinned,
+          shown,
+          posters: [...heads.keys()].sort().map((h) => heads.get(h)!),
+          sales: pinned.book === null ? null : salesHead,
+        }
+      : null;
+  return { sync, view, salesHead, block, checkpoint, restarted };
 }

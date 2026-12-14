@@ -12,7 +12,7 @@
 //   a seat once, so no entry can still land for it.
 //
 // The view is always built from a read with no hints: only the full search settles which claim of a slot is first.
-// There is no resume yet: every sync is read from the event's start (checkpoint v2 is not built).
+// A view can resume from a checkpoint (checkpoint-v2.ts): then the sync holds only what came after it.
 
 import { equal, toHex, type Bytes } from "./bytes.ts";
 import { classOfSlot, type ClassRange } from "./classes.ts";
@@ -30,7 +30,16 @@ import {
 import { recoverDoorPass, recoverDoorPassLive, recoverPromise, recoverRefuse } from "./eip712.ts";
 import { decodeTicketQr } from "./qr.ts";
 import { versionPin, type AccountKey, type EventSnapshot, type RegistryVersion, type SlotState } from "./reader.ts";
-import { readEventV2, type PosterBatch, type ReadResultV2, type SaleVerdict, type SeatSalesInput, type TicketV2 } from "./reader-v2.ts";
+import {
+  CheckpointNotResumable,
+  readEventV2,
+  type PosterBatch,
+  type ReadResultV2,
+  type ReaderStateV2,
+  type SaleVerdict,
+  type SeatSalesInput,
+  type TicketV2,
+} from "./reader-v2.ts";
 import { SCOPE, delegateLimit } from "./terms.ts";
 import { PAY_MODE, checkTermsV2, classTableOf, type TermsV2 } from "./terms-v2.ts";
 import type { StreamContext } from "./tags.ts";
@@ -121,8 +130,15 @@ function pinnedPrefix<T>(chain: T[], pins: T[], same: (a: T, b: T) => boolean): 
   return k;
 }
 
-function sideOf(ev: EventSnapshot, versions: RegistryVersion[], keys: AccountKey[], sync: DoorSyncV2, claimSecret: Bytes): DoorSide {
-  const read = readEventV2({
+function sideOf(
+  ev: EventSnapshot,
+  versions: RegistryVersion[],
+  keys: AccountKey[],
+  sync: DoorSyncV2,
+  claimSecret: Bytes,
+  from: ReaderStateV2 | null,
+): DoorSide {
+  const input = {
     event: { ...ev, versions, keys },
     count: sync.count,
     atBlock: sync.atBlock,
@@ -131,7 +147,8 @@ function sideOf(ev: EventSnapshot, versions: RegistryVersion[], keys: AccountKey
     claimSecret,
     hints: null,
     seats: sync.seats === null ? null : { ...sync.seats, versionBlocks: sync.seats.versionBlocks.slice(0, versions.length) },
-  });
+  };
+  const read = from === null ? readEventV2(input) : readEventV2(input, from);
   const valid = versions
     .map((v) => checkTermsV2(v.terms, ev.N, ev.eventKey, ev.root))
     .flatMap((verdict) => (verdict.verdict === "valid" ? [verdict.terms] : []));
@@ -174,11 +191,38 @@ function sideOf(ev: EventSnapshot, versions: RegistryVersion[], keys: AccountKey
   };
 }
 
+/** The state's versions and keys lead these lists, and every further entry starts at or after its count. */
+function listsFit(s: ReaderStateV2, versions: RegistryVersion[], keys: AccountKey[]): boolean {
+  if (versions.length < s.versions.length || keys.length < s.keys.length) return false;
+  const vs = versions.every((v, j) => {
+    const held = s.versions[j];
+    return held === undefined ? v.fromBatch >= s.count : v.fromBatch === held.fromBatch && equal(versionPin(v), held.pin);
+  });
+  const ks = keys.every((k, j) => {
+    const held = s.keys[j];
+    return held === undefined ? k.fromBatch >= s.count : k.fromBatch === held.fromBatch && equal(k.key, held.key);
+  });
+  return vs && ks;
+}
+
+/** A door's two reads at its checkpoint: under the versions and keys the pass accepted, and under everything shown. */
+export interface DoorStatesV2 {
+  pinned: ReaderStateV2;
+  /** Null when both reads were one. */
+  shown: ReaderStateV2 | null;
+}
+
 /**
  * Builds the door's view from a sync. Only pinned versions and keys are used. A registry change the pins do not
  * cover is reported (unpinnedFrom) and never used until the organiser accepts it.
+ *
+ * With `from`, both reads resume from the checkpoint's states, and the sync holds only what came after it. The read
+ * under everything shown resumes from the shown state, the read under the pins from whichever state the pins
+ * continue: the pinned one, or, when the organiser has since accepted everything the checkpoint showed, the shown one.
+ * When the pins continue neither (the organiser accepted part of it), that throws CheckpointNotResumable: read from
+ * the start. Whatever the reader refuses throws as the reader throws it.
  */
-export function buildDoorViewV2(pins: DoorPins, sync: DoorSyncV2, claimSecret: Bytes): DoorViewV2 {
+export function buildDoorViewV2(pins: DoorPins, sync: DoorSyncV2, claimSecret: Bytes, from: DoorStatesV2 | null = null): DoorViewV2 {
   const ev = sync.event;
   if (
     ev.chainId !== pins.chainId ||
@@ -199,11 +243,25 @@ export function buildDoorViewV2(pins: DoorPins, sync: DoorSyncV2, claimSecret: B
   const hidden = pins.versions.length > pv || pins.keys.length > pk;
   if (hidden) unpinned.push(0);
 
-  const pinned = sideOf(ev, ev.versions.slice(0, pv), ev.keys.slice(0, pk), sync, claimSecret);
+  const pinnedVersions = ev.versions.slice(0, pv);
+  const pinnedKeys = ev.keys.slice(0, pk);
+  const showsMore = pv < ev.versions.length || pk < ev.keys.length;
+  const shownState = from === null ? null : (from.shown ?? from.pinned);
+  // First the read of everything shown: what the chain shows is what can contradict the checkpoint, and that must
+  // surface even when the pins then send the pinned read back to the start.
+  const shownSide = showsMore ? sideOf(ev, ev.versions, ev.keys, sync, claimSecret, shownState) : null;
+  let pinnedState: ReaderStateV2 | null = null;
+  if (from !== null) {
+    pinnedState = [from.pinned, shownState!].find((s) => listsFit(s, pinnedVersions, pinnedKeys)) ?? null;
+    // Pinning everything shown, the pinned read is the read of everything shown: the reader judges the shown state
+    // against what the chain shows now.
+    if (pinnedState === null && !showsMore) pinnedState = shownState;
+    if (pinnedState === null) throw new CheckpointNotResumable("the pass accepts part of what it showed");
+  }
+  const pinned = sideOf(ev, pinnedVersions, pinnedKeys, sync, claimSecret, pinnedState);
   // A key the pass pins and the sync does not show yet is still the organiser's accepted key.
   if (pins.keys.length > pk) pinned.currentKey = pins.keys[pins.keys.length - 1]!.key;
-  const showsMore = pv < ev.versions.length || pk < ev.keys.length;
-  const snapshot = showsMore ? sideOf(ev, ev.versions, ev.keys, sync, claimSecret) : pinned;
+  const snapshot = shownSide ?? pinned;
   return {
     pins,
     ctx: { chainId: pins.chainId, pool: pins.pool },

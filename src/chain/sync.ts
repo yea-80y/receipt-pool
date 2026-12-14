@@ -94,7 +94,12 @@ export type SyncFailure =
    */
   | "sales-not-proven"
   /** A door's read still needed a key's batches or a seat book's sales after the most fetch rounds allowed. */
-  | "too-many-rounds";
+  | "too-many-rounds"
+  /**
+   * The chain as read now contradicts the checkpoint the sync resumed from (the reader rule's contradiction): shown,
+   * never silently replaced by a read from the start.
+   */
+  | "checkpoint-contradicted";
 
 export class SyncError extends Error {
   constructor(
