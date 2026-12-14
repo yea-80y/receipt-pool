@@ -129,7 +129,7 @@ A first claim's tag carries the buyer's fresh X25519 public key in a form that l
   u-coordinate.
 - Its representative r is taken for a uniformly random choice of the point's sign: r² = -u / (2(u + A)) for one
   sign, r² = -(u + A) / (2u) for the other (mod p, A = 486662), r the root in [0, (p-1)/2]. There is none when u is 0
-  or -A, or when -2u(u + A) is not a square, or the chosen quotient has no root: draw again (about two tries a tag).
+  or -A, or when -2u(u + A) is not a square: draw again (about two tries a tag).
 - `tag` = r as 32 bytes little-endian, with bits 254 and 255 set uniformly at random.
 
 **reveal(tag)** (RFC 9380 `map_to_curve_elligator2_curve25519`, Z = 2, u only): r = the 32 bytes little-endian with
