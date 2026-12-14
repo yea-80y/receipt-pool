@@ -73,7 +73,7 @@ export type SyncFailure =
   | "operators-disagree"
   /** The registry is not this stream's, the event is not registered, or another account holds it. */
   | "not-this-event"
-  /** The stream (or a poster) shows fewer batches than the checkpoint already read. */
+  /** The stream (or a poster) shows fewer batches than the checkpoint already read; or a seat book fewer sales. */
   | "head-below-checkpoint"
   /** No source gave records that continue from the starting pair to the head. */
   | "records-do-not-reach-head"
@@ -85,7 +85,16 @@ export type SyncFailure =
   /** No operator gave a poster's records that fold from its starting pair to its count and fingerprint. */
   | "own-records-do-not-reach-head"
   /** A poster has more batches past its starting point than the read allows (maxOwnBatches). */
-  | "too-many-own-batches";
+  | "too-many-own-batches"
+  /** A seat book shows more sales of the event past the starting head than the read allows (maxSales). */
+  | "too-many-sales"
+  /**
+   * No source gave Sold logs that fold from the starting head to the book's head, or (with nothing to fetch) the
+   * starting head is not the book's at its count.
+   */
+  | "sales-not-proven"
+  /** A door's read still needed a key's batches or a seat book's sales after the most fetch rounds allowed. */
+  | "too-many-rounds";
 
 export class SyncError extends Error {
   constructor(
@@ -96,6 +105,9 @@ export class SyncError extends Error {
     this.name = "SyncError";
   }
 }
+
+// The helpers below marked "internal" are exported for the seat book's reader (seat-sync.ts) only: index.ts does not
+// export them.
 
 interface Block {
   number: bigint;
@@ -120,8 +132,8 @@ async function ask(op: Operator, calls: Call[]): Promise<unknown[]> {
   }
 }
 
-/** Asks both operators the same calls; returns each answer's bytes once they agree byte for byte. */
-async function agreed(ops: [Operator, Operator], calls: Call[], what: (k: number) => string): Promise<Bytes[]> {
+/** Asks both operators the same calls; returns each answer's bytes once they agree byte for byte. Internal. */
+export async function agreed(ops: [Operator, Operator], calls: Call[], what: (k: number) => string): Promise<Bytes[]> {
   const [a, b] = await Promise.all(ops.map((op) => ask(op, calls)));
   return calls.map((_, k) => {
     let x: Bytes, y: Bytes;
@@ -136,7 +148,8 @@ async function agreed(ops: [Operator, Operator], calls: Call[], what: (k: number
   });
 }
 
-function decoded<T>(f: () => T): T {
+/** Runs a decoder of agreed bytes; a malformed answer is an "rpc" sync failure. Internal. */
+export function decoded<T>(f: () => T): T {
   try {
     return f();
   } catch (e) {
@@ -145,7 +158,8 @@ function decoded<T>(f: () => T): T {
   }
 }
 
-interface AgreedBlock {
+/** Internal. */
+export interface AgreedBlock {
   at: Block;
   latest: [bigint, bigint];
   /** An eth_call at that block, by hash, canonical only. */
@@ -154,9 +168,9 @@ interface AgreedBlock {
 
 /**
  * (1) + (2): the chain id, the tagged block and the latest block from each operator; then one block both show:
- * the lower of the two tagged blocks, which the other must show with the same hash and time.
+ * the lower of the two tagged blocks, which the other must show with the same hash and time. Internal.
  */
-async function agreedBlock(ops: [Operator, Operator], chainId: bigint, tagName: "finalized" | "latest"): Promise<AgreedBlock> {
+export async function agreedBlock(ops: [Operator, Operator], chainId: bigint, tagName: "finalized" | "latest"): Promise<AgreedBlock> {
   const tops = await Promise.all(
     ops.map((op) =>
       ask(op, [
@@ -245,9 +259,9 @@ function fits(p: Bytes | null, root: Bytes): p is Bytes {
 /**
  * (5) Payloads for the given batches: from the given sources, then either operator; kept only if they fit the root.
  * Every payload the reader keeps passes through here: given a batch's checked record, this gets its 4,000 bytes and
- * checks them against the record's root, whatever their source.
+ * checks them against the record's root, whatever their source. Internal.
  */
-async function fillPayloads(
+export async function fillPayloads(
   ops: [Operator, Operator],
   stream: Bytes,
   batches: { index: number; root: Bytes; payload: Bytes | null }[],
@@ -486,6 +500,60 @@ async function ownRecordsToHead(
   );
 }
 
+/** The limits of a read of posters' records, from the options; misuse throws before anything is asked. Internal. */
+export function ownLimits(opts: { ownRecordsPerCall?: number; maxOwnBatches?: number }): { perCall: number; max: number } {
+  const perCall = opts.ownRecordsPerCall ?? 256;
+  const max = opts.maxOwnBatches ?? 100_000;
+  if (!Number.isSafeInteger(perCall) || perCall < 1) throw new Error("ownRecordsPerCall must be a whole number above 0");
+  if (!Number.isSafeInteger(max) || max < 0) throw new Error("maxOwnBatches must be a whole number");
+  return { perCall, max };
+}
+
+/**
+ * The posters' part of a read at one agreed block, without payloads: each poster's count and fingerprint (headsOf),
+ * and the stream's head unless the caller already read it at this block (`knownHead`), byte for byte from both
+ * operators; every poster's bound checked before any record is fetched; then each poster's records from its
+ * starting pair, kept only when they fold to that poster's count and fingerprint. Internal.
+ */
+export async function postersAt(
+  ops: [Operator, Operator],
+  call: AgreedBlock["call"],
+  stream: Bytes,
+  posters: readonly Bytes[],
+  starts: readonly OwnPoint[],
+  limits: { perCall: number; max: number },
+  knownHead: StreamPoint | null,
+): Promise<{ head: StreamPoint; posters: PosterSync[] }> {
+  const first = knownHead === null ? [call(stream, CALLS.head())] : [];
+  const got = await agreed(ops, [...first, call(stream, CALLS.headsOf(posters))], (k) => (k < first.length ? "head()" : "headsOf()"));
+  const head = knownHead ?? decoded(() => DECODE.head(got[0]!));
+  const heads = decoded(() => DECODE.headsOf(got[first.length]!, posters.length));
+
+  // Every poster's bound is checked before any record is fetched.
+  posters.forEach((p, k) => {
+    const [start, to] = [starts[k]!, heads[k]!];
+    if (to.count < start.count) {
+      throw new SyncError("head-below-checkpoint", `poster ${toHex(p)} shows ${to.count} batches, the checkpoint read ${start.count}`);
+    }
+    if (to.count - start.count > limits.max) {
+      throw new SyncError("too-many-own-batches", `poster ${toHex(p)} has ${to.count - start.count} batches to read, more than ${limits.max}`);
+    }
+  });
+
+  const out: PosterSync[] = [];
+  for (const [k, p] of posters.entries()) {
+    const records = await ownRecordsToHead(ops, call, stream, p, starts[k]!, heads[k]!, head.count, limits.perCall);
+    out.push({
+      poster: p.slice(),
+      from: starts[k]!,
+      count: heads[k]!.count,
+      fingerprint: heads[k]!.fingerprint,
+      batches: records.map((r) => ({ ...r, payload: null })),
+    });
+  }
+  return { head, posters: out };
+}
+
 /**
  * Reads the batches of the given posters and of no one else, at one block both operators show: each poster's count
  * and fingerprint (headsOf) and the stream's head, byte for byte from both; then, per poster, its records from the
@@ -513,42 +581,10 @@ export async function syncPosters(
     if (!Number.isSafeInteger(f.count) || f.count < 0) throw new Error(`count ${k} is not a count`);
     return { count: f.count, fingerprint: f.fingerprint.slice() };
   });
-  const perCall = opts.ownRecordsPerCall ?? 256;
-  const max = opts.maxOwnBatches ?? 100_000;
-  if (!Number.isSafeInteger(perCall) || perCall < 1) throw new Error("ownRecordsPerCall must be a whole number above 0");
-  if (!Number.isSafeInteger(max) || max < 0) throw new Error("maxOwnBatches must be a whole number");
+  const limits = ownLimits(opts);
 
   const ab = await agreedBlock(ops, target.chainId, opts.blockTag ?? "finalized");
-  const [h, hs] = await agreed(
-    ops,
-    [ab.call(target.stream, CALLS.head()), ab.call(target.stream, CALLS.headsOf(posters))],
-    (k) => ["head()", "headsOf()"][k]!,
-  );
-  const head = decoded(() => DECODE.head(h!));
-  const heads = decoded(() => DECODE.headsOf(hs!, posters.length));
-
-  // Every poster's bound is checked before any record is fetched.
-  posters.forEach((p, k) => {
-    const [start, to] = [starts[k]!, heads[k]!];
-    if (to.count < start.count) {
-      throw new SyncError("head-below-checkpoint", `poster ${toHex(p)} shows ${to.count} batches, the checkpoint read ${start.count}`);
-    }
-    if (to.count - start.count > max) {
-      throw new SyncError("too-many-own-batches", `poster ${toHex(p)} has ${to.count - start.count} batches to read, more than ${max}`);
-    }
-  });
-
-  const out: PosterSync[] = [];
-  for (const [k, p] of posters.entries()) {
-    const records = await ownRecordsToHead(ops, ab.call, target.stream, p, starts[k]!, heads[k]!, head.count, perCall);
-    out.push({
-      poster: p.slice(),
-      from: starts[k]!,
-      count: heads[k]!.count,
-      fingerprint: heads[k]!.fingerprint,
-      batches: records.map((r) => ({ ...r, payload: null })),
-    });
-  }
+  const { head, posters: out } = await postersAt(ops, ab.call, target.stream, posters, starts, limits, null);
   if (!opts.recordsOnly) {
     const all = out.flatMap((s) => s.batches);
     const byIndex = new Map(all.map((b) => [b.index, b]));
@@ -562,23 +598,15 @@ export async function syncPosters(
   };
 }
 
-/** Reads the event at one finalised block both operators show. */
-export async function syncEvent(
+/**
+ * (3) The stream's head and the registry's record of the event (event, versions, the account's keys), from both
+ * operators byte for byte, at one agreed block. Internal.
+ */
+export async function snapshotAt(
   ops: [Operator, Operator],
+  call: AgreedBlock["call"],
   target: SyncTarget,
-  deviceTime: bigint,
-  opts: SyncOptions = {},
-): Promise<ChainSync> {
-  const from = opts.from ?? STREAM_START;
-  const perCall = opts.recordsPerCall ?? 512;
-
-  // (1) + (2)
-  const ab = await agreedBlock(ops, target.chainId, "finalized");
-  const at = ab.at;
-  const latest = ab.latest;
-  const call = ab.call;
-
-  // (3) Head and registry, both operators, byte for byte.
+): Promise<{ head: StreamPoint; event: EventSnapshot }> {
   const first = await agreed(
     ops,
     [
@@ -608,20 +636,8 @@ export async function syncEvent(
   );
   const versions: RegistryVersion[] = second.slice(0, ev.versionCount).map((b) => decoded(() => DECODE.version(b)));
   const keys: AccountKey[] = second.slice(ev.versionCount).map((b) => decoded(() => DECODE.keyAt(b)));
-
-  // (4) Records from the starting pair to the head, from whichever operator gives ones that reach it.
-  const records = await recordsToHead(ops, call, target.stream, from, head, perCall);
-
-  // (5) Payloads for this event's batches: from the given sources, then either operator; checked against the root.
-  const start = Math.max(from.count, versions[0]!.fromBatch);
-  const batches: StreamBatch[] = [];
-  for (let i = start; i < head.count; i++) {
-    const r = records[i - from.count]!;
-    batches.push({ index: i, root: r.root, time: r.time, payload: null });
-  }
-  await fillPayloads(ops, target.stream, batches, (i) => records[i - from.count]!, opts.payloadSources ?? []);
-
   return {
+    head,
     event: {
       chainId: target.chainId,
       pool: target.stream,
@@ -632,7 +648,43 @@ export async function syncEvent(
       cancelledFromBatch: ev.cancelledFromBatch,
       versions,
       keys,
-    } satisfies EventSnapshot,
+    },
+  };
+}
+
+/** Reads the event at one finalised block both operators show. */
+export async function syncEvent(
+  ops: [Operator, Operator],
+  target: SyncTarget,
+  deviceTime: bigint,
+  opts: SyncOptions = {},
+): Promise<ChainSync> {
+  const from = opts.from ?? STREAM_START;
+  const perCall = opts.recordsPerCall ?? 512;
+
+  // (1) + (2)
+  const ab = await agreedBlock(ops, target.chainId, "finalized");
+  const at = ab.at;
+  const latest = ab.latest;
+  const call = ab.call;
+
+  // (3) Head and registry, both operators, byte for byte.
+  const { head, event } = await snapshotAt(ops, call, target);
+
+  // (4) Records from the starting pair to the head, from whichever operator gives ones that reach it.
+  const records = await recordsToHead(ops, call, target.stream, from, head, perCall);
+
+  // (5) Payloads for this event's batches: from the given sources, then either operator; checked against the root.
+  const start = Math.max(from.count, event.versions[0]!.fromBatch);
+  const batches: StreamBatch[] = [];
+  for (let i = start; i < head.count; i++) {
+    const r = records[i - from.count]!;
+    batches.push({ index: i, root: r.root, time: r.time, payload: null });
+  }
+  await fillPayloads(ops, target.stream, batches, (i) => records[i - from.count]!, opts.payloadSources ?? []);
+
+  return {
+    event,
     count: head.count,
     batches,
     syncTime: at.time,
