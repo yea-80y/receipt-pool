@@ -13,7 +13,7 @@ from receipt_pool.reader_v2 import InputError, SeatInputError, read_v2
 
 def read_one(x, stats):
     try:
-        return read_v2(x, stats)
+        return read_v2(x, stats=stats)
     except (InputError, ValueError) as e:
         stats["input.refused"] = stats.get("input.refused", 0) + 1
         if isinstance(e, SeatInputError):

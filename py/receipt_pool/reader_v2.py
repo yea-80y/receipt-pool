@@ -4,12 +4,17 @@ A slot has no secret until it is claimed: its first claim is hidden (claim.py) a
 event's claim key; the claim gives the ticket its secret b, and every later entry is found by the tags b gives.
 Batches come from posters. A batch by one of the event's posters is read whole; a batch by anyone else counts only
 for the tickets that poster owns, and only their move tags in it are read.
+
+A settled read that reached the count leaves a checkpoint (`resume`), and a later read can resume from it, given only
+the batches and sales after it. Resume is part of the rule because a door may run on another implementation than the
+one that wrote its checkpoint: a resumed read gives what a full read of the whole input gives.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .batch import PAYLOAD, PLACES, entry_at, tag_at
 from .claim import try_open_claim
+from .keccak import keccak256
 from .reader import (DELEGATE_MAX_SECONDS, FLAG_LOCKED, KIND_MOVE, KIND_REISSUE, KIND_VOID, MOVE_EXCHANGE_ONLY,
                      MOVE_LOCKED, OWNED, RETURN, RETURNED, SCOPE_REISSUE, SCOPE_VOID, VOID, ZERO20, ZERO32, H,
                      addr_word, chunk_address, dom, domain_separator, entry_digest, open_entry, org_tag, parse_body, tag,
@@ -27,12 +32,35 @@ MISS_ALLOWANCE = 2
 HOLDER, ORGANISER = "holder", "organiser"
 
 
+SALE_VERDICTS = ("not-read", "version-invalid", "other-book", "no-class", "class-unsupported", "not-seated",
+                 "slot-claimed", "bad-owner", "bad-ref", "no-secret", "ticket")
+
+
 class InputError(ValueError):
     """The input is not one the rule reads: a caller's mistake, never a verdict on the stream."""
+    outcome = "refused"
 
 
 class SeatInputError(InputError):
-    """An input refused for a reason about batch block numbers or the seat sales (counted apart in the stats)."""
+    """An input refused for a reason about block numbers or the seat sales (counted apart in the stats)."""
+
+
+class Contradiction(Exception):
+    """A resume whose state the input contradicts (the chain as read now is not the history the state was read from),
+    or whose state no reader writes: a failed check to show, never silently replaced by a read from the start.
+
+    Not a ValueError, so that a caller catching refusals cannot take a contradiction for one."""
+    outcome = "contradiction"
+
+
+class BadState(Contradiction):
+    """A state no reader writes (the resume's first check): the outcome of a contradiction, counted apart."""
+
+
+class NotResumable(Exception):
+    """A state read under another reading than this reader's (a version's verdict, the classes it cannot read, the
+    book): read from the start instead. Not an alarm."""
+    outcome = "not-resumable"
 
 
 def sale_secret(chain_id: int, pool: bytes, event_key: bytes, book: bytes, claim_secret: bytes, key_part: bytes,
@@ -63,6 +91,11 @@ class Version:
     verdict: str  # "valid", "unsupported" or "invalid"
     terms: object = None  # the decoded TermsV2 when valid
     position: int = 0  # place in the list
+    terms_hash: bytes = ZERO32  # keccak256 of the terms bytes
+
+    def pin(self) -> bytes:
+        """H(keccak256(terms), fromBatch, time): what a checkpoint holds of the version."""
+        return H(self.terms_hash, u256(self.from_batch), u256(self.time))
 
 
 @dataclass
@@ -102,6 +135,36 @@ class Batch:
     block: int = 0  # blockNumber
 
 
+@dataclass(frozen=True)
+class HeldVersion:
+    pin: bytes
+    from_batch: int
+    verdict: object  # "valid" or "invalid" below the state's count, None from it on
+    block: object  # below the state's count with a book: the block of its first batch; None otherwise
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    """A state as loaded and checked. Nothing in it is shared with the JSON it came from; its tickets are copied again
+    by every read that loads them, so one checkpoint can be resumed from any number of times."""
+    chain_id: int
+    pool: bytes
+    event_key: bytes
+    n_slots: int
+    root: bytes
+    claim_key: bytes
+    count: int
+    at_block: int
+    versions: tuple  # HeldVersion
+    keys: tuple  # (fromBatch, key), as _Read.keys
+    cancelled: bool
+    cancelled_from_batch: int
+    unsupported_classes: tuple  # (id, from), ids ascending
+    book: object  # bytes or None
+    sales: tuple  # (slot, block, verdict), in the book's order
+    tickets: tuple  # Ticket, ascending slot, unsupported_from None (every read recomputes it)
+
+
 def _h(b: bytes) -> str:
     return "0x" + b.hex()
 
@@ -120,7 +183,8 @@ def _whole(x, what: str) -> int:
 
 def _uint(x, what: str) -> int:
     """A whole number >= 0 that may be too wide for a JSON number, so written as a decimal string or a number."""
-    if isinstance(x, str) and x.isdigit():
+    # ASCII only: str.isdigit also takes other scripts' digits (and int() reads some of them), which no writer emits.
+    if isinstance(x, str) and x.isascii() and x.isdigit():
         return int(x)
     return _whole(x, what)
 
@@ -151,6 +215,180 @@ def _last_from(items, g):
     return found
 
 
+# ---------------------------------------------------------------- checkpoint: check 1, a state no reader writes
+
+
+def load_checkpoint(state) -> Checkpoint:
+    """The state checked field by field as the rule's check 1 lists them; BadState (a contradiction) when no reader
+    writes it. It is checked before the input is looked at, so a bad state is never reported as a refused input."""
+    try:
+        return _load_checkpoint(state)
+    except (ValueError, KeyError, TypeError) as e:  # a malformed field (an InputError is a ValueError) or a missing one
+        raise BadState(f"a state no reader writes: {e}") from None
+
+
+def _bad(why: str):
+    raise BadState("a state no reader writes: " + why)
+
+
+def _u32(x, what: str) -> int:
+    if _whole(x, what) > U32_MAX:
+        _bad(f"{what} is above 2^32 - 1")
+    return x
+
+
+def _listed(x, what: str) -> list:
+    if not isinstance(x, list):
+        _bad(f"{what} is not a list")
+    return x
+
+
+def _load_checkpoint(st) -> Checkpoint:
+    if not isinstance(st, dict):
+        _bad("not an object")
+    chain_id = _uint(st["chainId"], "chainId")
+    pool = _sized(st["pool"], 20, "pool")
+    event_key = _sized(st["eventKey"], 32, "eventKey")
+    root = _sized(st["root"], 32, "root")
+    claim_key = _sized(st["claimKey"], 32, "claimKey")
+    n_slots = _u32(st["N"], "N")
+    count = _whole(st["count"], "count")
+    at_block = _uint(st["atBlock"], "atBlock")
+    book = None if st["book"] is None else _sized(st["book"], 20, "book")
+
+    versions = []
+    top = None  # the block of the last version that has one
+    for x in _listed(st["versions"], "versions"):
+        pin = _sized(x["pin"], 32, "a version's pin")
+        f = _whole(x["fromBatch"], "a version's fromBatch")
+        if versions and f < versions[-1].from_batch:
+            _bad("a version's fromBatch is below the one before it")
+        verdict, block = x["verdict"], x["block"]
+        # An unsupported verdict below the count would have stopped the read there: no checkpoint holds one.
+        if f < count and verdict not in ("valid", "invalid"):
+            _bad("a version below the count with no verdict valid or invalid")
+        if f >= count and verdict is not None:
+            _bad("a verdict for a version from the count on")
+        if book is not None and f < count:
+            block = _uint(block, "a version's block")
+            if top is not None and block < top:
+                _bad("a version's block is below an earlier version's")
+            if block > at_block:
+                _bad("a version's block is above atBlock")
+            top = block
+        elif block is not None:
+            _bad("a block for a version that has none")
+        versions.append(HeldVersion(pin, f, verdict, block))
+    if not versions:
+        _bad("no version")
+    if versions[0].from_batch > count:
+        _bad("the first version starts after the count")
+
+    keys = []
+    for x in _listed(st["keys"], "keys"):
+        key = _sized(x["key"], 20, "a key")
+        f = _whole(x["fromBatch"], "a key's fromBatch")
+        if keys and f < keys[-1][0]:
+            _bad("a key's fromBatch is below the one before it")
+        keys.append((f, key))
+
+    cancelled = st["cancelled"]
+    if not isinstance(cancelled, bool):
+        _bad("cancelled is not true or false")
+    cancelled_from = _whole(st["cancelledFromBatch"], "cancelledFromBatch")
+
+    unsupported = []
+    for x in _listed(st["unsupportedClasses"], "unsupportedClasses"):
+        class_id = _u32(x["id"], "an unsupported class's id")
+        f = _whole(x["from"], "an unsupported class's from")
+        if unsupported and class_id <= unsupported[-1][0]:
+            _bad("unsupported classes not in ascending id order")
+        if f >= count:
+            _bad("an unsupported class from the count on")
+        unsupported.append((class_id, f))
+
+    sales = []
+    sold = {}  # slot -> the block of its sale when the verdict is ticket, else None
+    for x in _listed(st["sales"], "sales"):
+        if book is None:
+            _bad("a sale with no book")
+        slot = _u32(x["slot"], "a sale's slot")
+        if slot in sold:
+            _bad("two sales of one slot")
+        block = _uint(x["block"], "a sale's block")
+        if sales and block < sales[-1][1]:
+            _bad("a sale in an earlier block than the sale before it")
+        if block > at_block:
+            _bad("a sale's block is above atBlock")
+        verdict = x["verdict"]
+        # A sale not read is never judged by a resume (it starts after it), so no checkpoint holds one.
+        if verdict == "not-read" or verdict not in SALE_VERDICTS:
+            _bad("a sale's verdict is not-read or no verdict")
+        sales.append((slot, block, verdict))
+        sold[slot] = block if verdict == "ticket" else None
+
+    tickets = []
+    for x in _listed(st["tickets"], "tickets"):
+        slot = _whole(x["slot"], "a ticket's slot")
+        if slot >= n_slots:
+            _bad("a ticket's slot is not below N")
+        if tickets and slot <= tickets[-1].slot:
+            _bad("tickets not in ascending slot order")
+        class_id = _u32(x["classId"], "a ticket's classId")
+        secret = _sized(x["secret"], 32, "a ticket's secret")
+        claim_tag = _sized(x["claimTag"], 32, "a ticket's claimTag")
+        ref = _sized(x["ref"], 32, "a ticket's ref")
+        if ref == ZERO32:
+            _bad("a ticket's ref is zero")
+        claim_batch, claim_place, sale_block = x["claimBatch"], x["claimPlace"], x["saleBlock"]
+        if sale_block is None:  # a hidden claim
+            if not versions[0].from_batch <= _whole(claim_batch, "a ticket's claimBatch") < count:
+                _bad("a hidden claim's batch is outside the versions' first batch .. count - 1")
+            if _whole(claim_place, "a ticket's claimPlace") >= PLACES:
+                _bad("a hidden claim's place is above 24")
+            if sold.get(slot) is not None:
+                _bad("a hidden claim of a slot sold as a ticket")
+        else:
+            if claim_batch is not None or claim_place is not None:
+                _bad("a sold ticket with a claim batch or place")
+            sale_block = _uint(sale_block, "a ticket's saleBlock")
+            if sold.get(slot) != sale_block:
+                _bad("a sold ticket with no ticket sale of its slot in its block")
+        s = x["state"]
+        n, v = _u32(s["n"], "a ticket's n"), _u32(s["v"], "a ticket's v")
+        owner = _sized(s["owner"], 20, "a ticket's owner")
+        flags = _whole(s["flags"], "a ticket's flags")
+        if flags > 0xFF:
+            _bad("a ticket's flags are above 255")
+        status = s["status"]
+        if status == OWNED:
+            fits = owner != ZERO20 and owner != RETURN and not flags & 0xFE
+        elif status == RETURNED:
+            fits = owner == RETURN and not flags & 0xFE
+        elif status == VOID:
+            fits = owner == ZERO20 and v == 0 and flags == 0
+        else:
+            fits = False
+        if not fits:
+            _bad("a ticket's state does not fit its status")
+        last_touch = x["lastTouch"]
+        if last_touch is not None and _whole(last_touch, "a ticket's lastTouch") >= count:
+            _bad("a ticket's lastTouch is not below the count")
+        misses = _whole(x["misses"], "a ticket's misses")
+        if misses > MISS_ALLOWANCE:
+            _bad("a ticket's misses are above the allowance")
+        if misses and status != OWNED:
+            _bad("misses on a ticket that is not owned")
+        tickets.append(Ticket(slot, class_id, secret, claim_tag, claim_batch, claim_place, ref,
+                              State(n, v, status, owner, flags), None, last_touch, sale_block, misses))
+    held = {t.slot for t in tickets}
+    if any(verdict == "ticket" and slot not in held for slot, _, verdict in sales):
+        _bad("a ticket sale with no ticket of its slot")
+
+    return Checkpoint(chain_id, pool, event_key, n_slots, root, claim_key, count, at_block, tuple(versions),
+                      tuple(keys), cancelled, cancelled_from, tuple(unsupported), book, tuple(sales), tuple(tickets))
+
+
 class _Read:
     def __init__(self, inp: dict):
         ev = inp["event"]
@@ -163,6 +401,11 @@ class _Read:
         self.cancelled_from_batch = _whole(ev["cancelledFromBatch"], "cancelledFromBatch")
         self.separator = domain_separator(self.chain_id, self.pool)
         self.count = _whole(inp["count"], "count")
+        # The block the snapshot, the count and any sales were read at: required with or without sales, because a
+        # checkpoint is a point on the chain whether or not the event sells through a seat book.
+        if "atBlock" not in inp:
+            raise SeatInputError("a read carries atBlock")
+        self.at_block = _seat_uint(inp["atBlock"], "atBlock")
         if not ev["versions"]:
             raise InputError("an event has at least one terms version")
 
@@ -172,7 +415,7 @@ class _Read:
             verdict = check_terms_v2(raw, self.n_slots, self.event_key, self.root)["verdict"]
             terms = decode_terms_v2_canonical(raw) if verdict == "valid" else None
             self.versions.append(Version(_whole(v["fromBatch"], "fromBatch"), _uint(v["time"], "version time"), verdict,
-                                         terms, len(self.versions)))
+                                         terms, len(self.versions), keccak256(raw)))
         self.keys = [(_whole(k["fromBatch"], "fromBatch"), _sized(k["key"], 20, "account key")) for k in ev["keys"]]
         for seq, what in ((self.versions, "versions"), (self.keys, "account keys")):
             froms = [x.from_batch if isinstance(x, Version) else x[0] for x in seq]
@@ -198,6 +441,8 @@ class _Read:
         blocks = [b.block for b in self.batches]
         if any(a > b for a, b in zip(blocks, blocks[1:])):
             raise SeatInputError("a batch has a lower blockNumber than the batch before it")
+        if any(b > self.at_block for b in blocks):
+            raise SeatInputError("a batch has a blockNumber above atBlock")
 
         covered = inp.get("covered")
         self.covered = None if covered is None else {_sized(k, 20, "covered key") for k in covered}
@@ -209,7 +454,6 @@ class _Read:
         self.hints = None if hints is None else {_sized(t, 32, "hint") for t in hints}
         self.claim_secret = _sized(inp["claimSecret"], 32, "the claim secret")
         self.book = None
-        self.at_block = None
         self.version_blocks = [None] * len(self.versions)
         self.sales = []
         if inp.get("seats") is not None:
@@ -251,16 +495,15 @@ class _Read:
         self.verdicts = [None] * len(self.sales)
         self.next_sale = 0
         self.prev_batches = []  # the batches given that have been passed, in list order
+        self.from_batch = self.start  # the first batch this read judges
 
     # ------------------------------------------------------------ seat sales: input
 
     def read_seats(self, seats: dict):
-        """Reads and checks the seat book's side of the input (the "Refused" paragraph); sets book, at_block,
-        version_blocks and sales."""
+        """Reads and checks the seat book's side of the input (the "Refused" paragraph); sets book, version_blocks and
+        sales."""
         self.book = _sized(seats["book"], 20, "seat book")
-        at = self.at_block = _seat_uint(seats["atBlock"], "atBlock")
-        if any(b.block > at for b in self.batches):
-            raise SeatInputError("a batch has a blockNumber above atBlock")
+        at = self.at_block
 
         given = seats["versionBlocks"]
         if not isinstance(given, list) or len(given) != len(self.versions):
@@ -306,7 +549,8 @@ class _Read:
                 key_part = _sized(s["keyPart"], 32, "sale keyPart")
             except InputError as e:
                 raise SeatInputError(str(e)) from None
-            if s["index"] != k or isinstance(s["index"], bool):
+            index = s["index"]
+            if isinstance(index, bool) or not isinstance(index, int) or index != k:
                 raise SeatInputError("a sale's index is not its place in the list")
             if previous is not None and block < previous:
                 raise SeatInputError("a sale is in an earlier block than the sale before it")
@@ -684,20 +928,55 @@ class _Read:
                 return v.terms.seat_book
         return None
 
+    @staticmethod
+    def ticket_json(t: Ticket, with_unsupported: bool) -> dict:
+        out = {"slot": t.slot, "classId": t.class_id, "secret": _h(t.secret), "claimTag": _h(t.claim_tag),
+               "claimBatch": t.claim_batch, "claimPlace": t.claim_place, "ref": _h(t.ref),
+               "saleBlock": None if t.sale_block is None else str(t.sale_block), "state": t.state.to_json()}
+        if with_unsupported:
+            out["unsupportedFrom"] = t.unsupported_from
+        out["lastTouch"] = t.last_touch
+        out["misses"] = t.misses
+        return out
+
+    def sales_json(self) -> list:
+        return [{"slot": s.slot, "block": str(s.block), "verdict": self.verdicts[s.index]} for s in self.sales]
+
+    def checkpoint(self) -> dict:
+        """The state this read leaves (the rule's "State." paragraph), built afresh: it shares nothing with the result."""
+        c = self.count
+        return {
+            "chainId": str(self.chain_id), "pool": _h(self.pool), "eventKey": _h(self.event_key), "N": self.n_slots,
+            "root": _h(self.root), "claimKey": _h(public_key(self.claim_secret)),
+            "count": c, "atBlock": str(self.at_block),
+            "versions": [{"pin": _h(v.pin()), "fromBatch": v.from_batch,
+                          "verdict": v.verdict if v.from_batch < c else None,
+                          "block": (str(self.version_blocks[v.position])
+                                    if v.from_batch < c and self.version_blocks[v.position] is not None else None)}
+                         for v in self.versions],
+            "keys": [{"key": _h(k), "fromBatch": f} for f, k in self.keys],
+            "cancelled": self.cancelled, "cancelledFromBatch": self.cancelled_from_batch,
+            "unsupportedClasses": [{"id": i, "from": f} for i, f in sorted(self.class_unsupported_from.items()) if f < c],
+            "book": None if self.book is None else _h(self.book),
+            "sales": self.sales_json(),
+            "tickets": [self.ticket_json(self.tickets[slot], False) for slot in sorted(self.tickets)],
+        }
+
     def result(self) -> dict:
         need_posters, uncovered_from = self.coverage()
         evaluated_to = self.missing_from if self.missing_from is not None else self.stop
-        tickets = []
-        for slot in sorted(self.tickets):
-            t = self.tickets[slot]
-            tickets.append({"slot": t.slot, "classId": t.class_id, "secret": _h(t.secret), "claimTag": _h(t.claim_tag),
-                            "claimBatch": t.claim_batch, "claimPlace": t.claim_place, "ref": _h(t.ref),
-                            "saleBlock": None if t.sale_block is None else str(t.sale_block),
-                            "state": t.state.to_json(), "unsupportedFrom": t.unsupported_from,
-                            "lastTouch": t.last_touch})
+        tickets = [self.ticket_json(self.tickets[slot], True) for slot in sorted(self.tickets)]
         need_book = self.need_seat_book()
+        sales = self.sales_json()
+        settled = (self.hints is None and self.missing_from is None and self.claim_key_unknown_from is None
+                   and not need_posters and need_book is None)
+        # Only a read with nothing left open below the count can be read on from: settled, every batch up to the
+        # count judged, and every sale judged (a sale not read would never be judged by a resume, which starts after it).
+        writes = (settled and evaluated_to == self.count and self.start <= self.count
+                  and all(s["verdict"] != "not-read" for s in sales))
         return {
             "start": self.start,
+            "from": self.from_batch,
             "evaluatedTo": evaluated_to,
             "eventUnsupportedFrom": self.event_unsupported_from,
             "missingFrom": self.missing_from,
@@ -710,10 +989,10 @@ class _Read:
             "tickets": tickets,
             "applied": self.applied,
             "tried": self.tried,
-            "sales": [{"slot": s.slot, "block": str(s.block), "verdict": self.verdicts[s.index]} for s in self.sales],
+            "sales": sales,
             "needSeatBook": None if need_book is None else _h(need_book),
-            "settled": (self.hints is None and self.missing_from is None and self.claim_key_unknown_from is None
-                        and not need_posters and need_book is None),
+            "settled": settled,
+            "resume": self.checkpoint() if writes else None,
         }
 
 
@@ -725,7 +1004,7 @@ def _first_failure(checks):
     return None
 
 
-def read_v2(inp: dict, stats: dict = None) -> dict:
+def read_v2(inp: dict, *, stats: dict = None) -> dict:
     """One schema 2 event: the registry snapshot, count, batches, claim secret, hints and covered -> its result.
 
     `stats`, when given, collects counts of which tests ran and how they ended (for coverage reports only).
