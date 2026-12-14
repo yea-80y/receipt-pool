@@ -96,6 +96,24 @@ export function bookLater(): { without: any; withSales: any } {
   return { without: readInputV2ToJson(w.input({ seats: null })), withSales: readInputV2ToJson(w.input()) };
 }
 
+/**
+ * A second version gives class 2 (slots 8-9) a pay mode no reader reads (3): the class is unsupported from that
+ * version's fromBatch, which is the stream's count at block 3. A hidden claim of slot 8 before it, one after it.
+ */
+function classLater(): any {
+  const w = new WorldV2("resume/class-later", { classes: SEAT_CLASSES, seatBook: W.book.addr });
+  w.setKey(W.issuer);
+  w.terms(w.termsV2());
+  w.post(P1, [w.claim(SEAT.hidden, A.addr, W.issuer).entry], undefined, 1n);
+  w.purchase([SEAT.seat], B.addr, 2n);
+  w.post(P1, [], undefined, 3n);
+  w.terms(w.termsV2({}, { 2: { payMode: 3 } }));
+  w.post(P1, [w.claim(SEAT.hidden + 1, B.addr, W.issuer).entry], undefined, 4n);
+  w.purchase([SEAT.seat2], C.addr, 5n);
+  w.post(P1, [], undefined, 6n);
+  return readInputV2ToJson(w.input());
+}
+
 /** A version this reader cannot read registered at the stream's count: a pending stop the checkpoint holds. */
 function pendingStop(): any {
   const w = new WorldV2("resume/pending-stop", { classes: SEAT_CLASSES, seatBook: W.book.addr });
@@ -196,6 +214,16 @@ export const resumeCases: ResumeCase[] = [
     name: "resume/pending-stop",
     about: "a version this reader cannot read starts at the state's count: held, and the resumed read stops at it as the full read does",
     build: () => at(pendingStop(), 3n),
+  },
+  {
+    name: "resume/class-unsupported-at-count",
+    about: "a class this reader cannot read from the state's count: held in the version list, not among its unsupported classes (from < count only)",
+    build: () => at(classLater(), 3n),
+  },
+  {
+    name: "resume/class-unsupported-after",
+    about: "the same class, registered after the state: this reader's unsupported classes from its count on do not stop the resume",
+    build: () => at(classLater(), 3n, true),
   },
 ];
 
@@ -339,6 +367,16 @@ export const resumeRefusals: ResumeRefusal[] = [
   { name: "resume-refuse/book-gone", about: "the state read a book's sales, this read is given none", outcome: "not-resumable", build: seated(4n, false, (s, x) => (x.seats = null)) },
   { name: "resume-refuse/book-other", about: "the sales now come from another book", outcome: "not-resumable", build: seated(4n, false, (s, x) => (x.seats.book = hex(W.book2.addr))) },
   {
+    name: "resume-refuse/book-other-old-sales",
+    about: "another book, whose sales include a block at or before the state's and a seat the state has a sale of: not resumable, never a contradiction (the state says nothing of that book)",
+    outcome: "not-resumable",
+    build: seated(4n, false, (s, x) => {
+      x.seats.book = hex(W.book2.addr);
+      x.seats.sales[0].block = "4";
+      x.seats.sales[0].slot = SEAT.seat;
+    }),
+  },
+  {
     name: "resume-refuse/book-none-to-some",
     about: "the state read no book; now a version sells through one and its sales (also ones before the state's block) are given",
     outcome: "not-resumable",
@@ -397,6 +435,9 @@ export const resumeRefusals: ResumeRefusal[] = [
   never("sale-ticket-missing", "a ticket verdict with no ticket", (s) => (s.tickets = s.tickets.filter((t: any) => t.slot !== SEAT.seat))),
   never("owned-zero", "an owned ticket with owner zero", (s) => (ticket(s, SEAT.seat).state.owner = hex(new Uint8Array(20)))),
   never("void-owned", "a void ticket with an owner", (s) => (ticket(s, SEAT.seat).state.status = "void")),
+  never("void-moved", "a void ticket with v 1", (s) => (ticket(s, SEAT.hidden4).state.v = 1), 9n),
+  never("void-flags", "a void ticket with flags 1", (s) => (ticket(s, SEAT.hidden4).state.flags = 1), 9n),
+  never("returned-owner", "a returned ticket whose owner is not RETURN", (s) => (ticket(s, SEAT.seat).state.status = "returned")),
   never("status-unknown", "a ticket status that is no status", (s) => (ticket(s, SEAT.seat).state.status = "lost")),
   never("flags-wide", "flags 256", (s) => (ticket(s, SEAT.seat).state.flags = 256)),
   never("flags-reserved", "an owned ticket with a reserved flag", (s) => (ticket(s, SEAT.seat).state.flags = 2)),
