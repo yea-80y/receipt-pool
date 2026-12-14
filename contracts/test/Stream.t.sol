@@ -29,8 +29,8 @@ contract Contract {
         s.post(p, deadline);
     }
 
-    function relayFor(Stream s, bytes calldata p, uint48 deadline, uint48 seq, bytes32 r, bytes32 vs) external {
-        s.postFor(p, deadline, seq, r, vs);
+    function relayFor(Stream s, bytes calldata p, address who, uint48 deadline, uint48 seq, bytes32 r, bytes32 vs) external {
+        s.postFor(p, who, deadline, seq, r, vs);
     }
 }
 
@@ -42,8 +42,8 @@ contract PostsWhileBeingBuilt {
 }
 
 contract PostsForWhileBeingBuilt {
-    constructor(Stream s, uint48 deadline, uint48 seq, bytes32 r, bytes32 vs) {
-        s.postFor(new bytes(4000), deadline, seq, r, vs);
+    constructor(Stream s, address who, uint48 deadline, uint48 seq, bytes32 r, bytes32 vs) {
+        s.postFor(new bytes(4000), who, deadline, seq, r, vs);
     }
 }
 
@@ -111,11 +111,26 @@ contract StreamTest is Test {
     function postForAs(address sender, uint256 key, bytes memory p, uint48 deadline, uint48 seq) internal {
         (bytes32 r, bytes32 vs) = sign(key, p, deadline, seq);
         vm.prank(sender, sender);
-        stream.postFor(p, deadline, seq, r, vs);
+        stream.postFor(p, vm.addr(key), deadline, seq, r, vs);
     }
 
     function countOf(address who) internal view returns (uint48 c) {
-        (c,) = stream.poster(who);
+        (c,) = stream.headOf(who);
+    }
+
+    function fingerprintOf(address who) internal view returns (bytes26 f) {
+        (, f) = stream.headOf(who);
+    }
+
+    /// @dev A record's second word built from its fields by concatenation, not by the shifts the stream uses.
+    function metaOf(address who, uint48 time, uint48 blockNumber) internal pure returns (bytes32) {
+        return bytes32(abi.encodePacked(who, time, blockNumber));
+    }
+
+    /// @dev One step of a poster's fingerprint: the first 26 bytes of keccak256 over the fingerprint before as a
+    /// word, the batch's stream index, and its 64-byte record.
+    function nextFingerprint(bytes26 before, uint256 index, bytes32 root, bytes32 meta) internal pure returns (bytes26) {
+        return bytes26(keccak256(abi.encode(bytes32(before), index, root, meta)));
     }
 
     function posterOf(uint256 index) internal view returns (address p) {
@@ -162,7 +177,7 @@ contract StreamTest is Test {
         postAs(poster, p);
         (bytes32 r, bytes32 vs) = sign(signerKey, p, NEVER, 0);
         vm.prank(relayer, relayer);
-        stream.postFor(p, NEVER, 0, r, vs);
+        stream.postFor(p, signer, NEVER, 0, r, vs);
         (bytes32 root,,,) = stream.batch(0);
         (bytes32 rootFor,,,) = stream.batch(1);
         assertEq(root, RefBmt.root(p));
@@ -179,7 +194,7 @@ contract StreamTest is Test {
         (bytes32 r, bytes32 vs) = sign(signerKey, new bytes(4000), NEVER, 0);
         vm.prank(poster, poster);
         vm.expectRevert(Stream.NotPlainKey.selector);
-        c.relayFor(stream, new bytes(4000), NEVER, 0, r, vs);
+        c.relayFor(stream, new bytes(4000), signer, NEVER, 0, r, vs);
     }
 
     function test_contractAsOriginRefused() public {
@@ -190,7 +205,7 @@ contract StreamTest is Test {
         (bytes32 r, bytes32 vs) = sign(signerKey, new bytes(4000), NEVER, 0);
         vm.prank(address(c), address(c));
         vm.expectRevert(Stream.NotPlainKey.selector);
-        stream.postFor(new bytes(4000), NEVER, 0, r, vs);
+        stream.postFor(new bytes(4000), signer, NEVER, 0, r, vs);
     }
 
     function test_contractUnderConstructionRefused() public {
@@ -200,7 +215,7 @@ contract StreamTest is Test {
         (bytes32 r, bytes32 vs) = sign(signerKey, new bytes(4000), NEVER, 0);
         vm.prank(poster, poster);
         vm.expectRevert(Stream.NotPlainKey.selector);
-        new PostsForWhileBeingBuilt(stream, NEVER, 0, r, vs);
+        new PostsForWhileBeingBuilt(stream, signer, NEVER, 0, r, vs);
     }
 
     function test_delegatedKeyRefused() public {
@@ -214,7 +229,7 @@ contract StreamTest is Test {
         (bytes32 r, bytes32 vs) = sign(signerKey, new bytes(4000), NEVER, 0);
         vm.prank(key, key);
         vm.expectRevert(Stream.NotPlainKey.selector);
-        stream.postFor(new bytes(4000), NEVER, 0, r, vs);
+        stream.postFor(new bytes(4000), signer, NEVER, 0, r, vs);
     }
 
     /// @dev The rule is about who sends. A signer is known by its signature alone, whatever its account holds.
@@ -235,7 +250,7 @@ contract StreamTest is Test {
             stream.post(new bytes(len), NEVER);
             vm.prank(poster, poster);
             vm.expectRevert(Stream.BadPayload.selector);
-            stream.postFor(new bytes(len), NEVER, 0, GX, bytes32(uint256(1)));
+            stream.postFor(new bytes(len), signer, NEVER, 0, GX, bytes32(uint256(1)));
         }
         assertEq(stream.count(), 0);
     }
@@ -267,13 +282,16 @@ contract StreamTest is Test {
     function test_nonCanonicalCalldataRefused_postFor() public {
         bytes memory p = new bytes(4000);
         (bytes32 r, bytes32 vs) = sign(signerKey, p, NEVER, 0);
-        bytes memory good = abi.encodeCall(Stream.postFor, (p, NEVER, 0, r, vs));
-        assertEq(good.length, 4196);
-        bytes memory head = bytes.concat(bytes32(uint256(NEVER)), bytes32(0), r, vs);
-        bytes memory moved = bytes.concat(Stream.postFor.selector, bytes32(uint256(0xc0)), head, bytes32(0), bytes32(uint256(4000)), p);
+        bytes memory good = abi.encodeCall(Stream.postFor, (p, signer, NEVER, 0, r, vs));
+        assertEq(good.length, 4228);
+        // Six head words (the offset 0xc0, then poster, deadline, seq, r, vs), the length word at byte 196 and the
+        // payload from byte 228: the layout the cases below are cut from, checked against the encoder.
+        bytes memory head = bytes.concat(bytes32(uint256(uint160(signer))), bytes32(uint256(NEVER)), bytes32(0), r, vs);
+        assertEq(bytes.concat(Stream.postFor.selector, bytes32(uint256(0xc0)), head, bytes32(uint256(4000)), p), good);
+        bytes memory moved = bytes.concat(Stream.postFor.selector, bytes32(uint256(0xe0)), head, bytes32(0), bytes32(uint256(4000)), p);
         bytes memory longer = bytes.concat(good, hex"00");
         bytes memory offsetZero = bytes.concat(Stream.postFor.selector, bytes32(0), head, bytes32(uint256(4000)), p);
-        assertEq(offsetZero.length, 4196);
+        assertEq(offsetZero.length, 4228);
         // A post's input sent to postFor's selector, and the other way round: each is the wrong size for the other.
         bytes memory asPost = bytes.concat(Stream.post.selector, slice(good, 4, good.length - 4));
         bytes memory asPostFor = bytes.concat(Stream.postFor.selector, slice(abi.encodeCall(Stream.post, (p, NEVER)), 4, 4096));
@@ -295,13 +313,13 @@ contract StreamTest is Test {
         bytes memory p = new bytes(4000);
         uint48 deadline = uint48(block.timestamp + 100);
         (bytes32 r, bytes32 vs) = sign(signerKey, p, deadline, 0);
-        bytes memory forGood = abi.encodeCall(Stream.postFor, (p, deadline, 0, r, vs));
+        bytes memory forGood = abi.encodeCall(Stream.postFor, (p, signer, deadline, 0, r, vs));
         bytes memory postGood = abi.encodeCall(Stream.post, (p, deadline));
-        // Byte 25 of a word is the first one above a uint48.
+        // Byte 25 of a word is the first one above a uint48. postFor's head words: offset, poster, deadline, seq.
         bytes memory wideDeadline = bytes.concat(forGood);
-        wideDeadline[4 + 32 + 25] = 0x01;
+        wideDeadline[4 + 64 + 25] = 0x01;
         bytes memory wideSeq = bytes.concat(forGood);
-        wideSeq[4 + 64 + 25] = 0x01;
+        wideSeq[4 + 96 + 25] = 0x01;
         bytes memory widePost = bytes.concat(postGood);
         widePost[4 + 32 + 25] = 0x01;
         bytes memory topBit = bytes.concat(postGood);
@@ -312,10 +330,23 @@ contract StreamTest is Test {
             (bool ok,) = address(stream).call(bad[i]);
             assertFalse(ok);
         }
+        // A poster word with anything in its top 12 bytes is refused, never read as the address below them, though
+        // the signature is good for that address.
+        for (uint256 i = 0; i < 12; i++) {
+            for (uint256 j = 0; j < 2; j++) {
+                bytes memory widePoster = bytes.concat(forGood);
+                assertEq(widePoster[4 + 32 + i], bytes1(0));
+                widePoster[4 + 32 + i] = j == 0 ? bytes1(0x01) : bytes1(0x80);
+                vm.prank(relayer, relayer);
+                (bool ok,) = address(stream).call(widePoster);
+                assertFalse(ok);
+            }
+        }
         assertEq(stream.count(), 0);
         vm.prank(relayer, relayer);
         (bool ok2,) = address(stream).call(forGood);
         assertTrue(ok2);
+        assertEq(posterOf(0), signer);
     }
 
     // ---- the deadline
@@ -342,17 +373,17 @@ contract StreamTest is Test {
         (bytes32 r, bytes32 vs) = sign(signerKey, p, 1_899_999_999, 0);
         vm.prank(relayer, relayer);
         vm.expectRevert(Stream.Expired.selector);
-        stream.postFor(p, 1_899_999_999, 0, r, vs);
+        stream.postFor(p, signer, 1_899_999_999, 0, r, vs);
         postForAs(relayer, signerKey, p, 1_900_000_000, 0);
         // A signed batch waits until its deadline and not a second longer.
         (r, vs) = sign(signerKey, p, 1_900_000_050, 1);
         vm.warp(1_900_000_051);
         vm.prank(relayer, relayer);
         vm.expectRevert(Stream.Expired.selector);
-        stream.postFor(p, 1_900_000_050, 1, r, vs);
+        stream.postFor(p, signer, 1_900_000_050, 1, r, vs);
         vm.warp(1_900_000_050);
         vm.prank(relayer, relayer);
-        stream.postFor(p, 1_900_000_050, 1, r, vs);
+        stream.postFor(p, signer, 1_900_000_050, 1, r, vs);
         assertEq(countOf(signer), 2);
     }
 
@@ -381,7 +412,7 @@ contract StreamTest is Test {
         assertEq(digestOf(address(stream), root, deadline, seq), vm.eip712HashTypedData(json));
     }
 
-    function test_postFor_posterIsTheSigner() public {
+    function test_postFor_recordAndEvent() public {
         vm.warp(1_900_000_000);
         vm.roll(42);
         bytes memory p = payloadOf(keccak256("for"), 0);
@@ -391,7 +422,7 @@ contract StreamTest is Test {
         vm.expectEmit(true, true, true, true, address(stream));
         emit Stream.Posted(0, signer, root, acc);
         vm.prank(relayer, relayer);
-        stream.postFor(p, NEVER, 0, r, vs);
+        stream.postFor(p, signer, NEVER, 0, r, vs);
         (bytes32 root_, address poster_, uint48 time, uint48 bn) = stream.batch(0);
         assertEq(root_, root);
         assertEq(poster_, signer);
@@ -416,36 +447,38 @@ contract StreamTest is Test {
         bytes memory p = new bytes(4000);
         (bytes32 r, bytes32 vs) = sign(signerKey, p, NEVER, 0);
         vm.prank(relayer, relayer);
-        stream.postFor(p, NEVER, 0, r, vs);
+        stream.postFor(p, signer, NEVER, 0, r, vs);
         vm.prank(relayer, relayer);
         vm.expectRevert(Stream.BadSeq.selector);
-        stream.postFor(p, NEVER, 0, r, vs);
+        stream.postFor(p, signer, NEVER, 0, r, vs);
         vm.prank(poster, poster);
         vm.expectRevert(Stream.BadSeq.selector);
-        stream.postFor(p, NEVER, 0, r, vs);
+        stream.postFor(p, signer, NEVER, 0, r, vs);
         assertEq(stream.count(), 1);
     }
 
+    /// @dev BadSeq says one thing only: the signature is the poster's, the number is not its count. Every signature
+    /// here is the signer's, so a number above the count and one below it are each refused for the number alone.
     function test_postFor_seqIsTheSignersCount() public {
         bytes memory p = new bytes(4000);
         (bytes32 r, bytes32 vs) = sign(signerKey, p, NEVER, 1);
         vm.prank(relayer, relayer);
         vm.expectRevert(Stream.BadSeq.selector);
-        stream.postFor(p, NEVER, 1, r, vs);
+        stream.postFor(p, signer, NEVER, 1, r, vs);
         // Other posters' batches do not move a signer's count.
         postAs(poster, p);
         postAs(relayer, p);
         vm.prank(relayer, relayer);
         vm.expectRevert(Stream.BadSeq.selector);
-        stream.postFor(p, NEVER, 1, r, vs);
+        stream.postFor(p, signer, NEVER, 1, r, vs);
         postForAs(relayer, signerKey, p, NEVER, 0);
         vm.prank(relayer, relayer);
-        stream.postFor(p, NEVER, 1, r, vs);
+        stream.postFor(p, signer, NEVER, 1, r, vs);
         // A freshly signed batch with a used number is refused as well.
         (r, vs) = sign(signerKey, p, NEVER, 1);
         vm.prank(relayer, relayer);
         vm.expectRevert(Stream.BadSeq.selector);
-        stream.postFor(p, NEVER, 1, r, vs);
+        stream.postFor(p, signer, NEVER, 1, r, vs);
         assertEq(countOf(signer), 2);
     }
 
@@ -456,11 +489,11 @@ contract StreamTest is Test {
         (bytes32 r1, bytes32 vs1) = sign(signerKey, p1, NEVER, 1);
         vm.prank(relayer, relayer);
         vm.expectRevert(Stream.BadSeq.selector);
-        stream.postFor(p1, NEVER, 1, r1, vs1);
+        stream.postFor(p1, signer, NEVER, 1, r1, vs1);
         vm.prank(relayer, relayer);
-        stream.postFor(p0, NEVER, 0, r0, vs0);
+        stream.postFor(p0, signer, NEVER, 0, r0, vs0);
         vm.prank(relayer, relayer);
-        stream.postFor(p1, NEVER, 1, r1, vs1);
+        stream.postFor(p1, signer, NEVER, 1, r1, vs1);
         (bytes32 a,,,) = stream.batch(0);
         (bytes32 b,,,) = stream.batch(1);
         assertEq(a, RefBmt.root(p0));
@@ -474,7 +507,7 @@ contract StreamTest is Test {
         postAs(signer, payloadOf(keccak256("own"), 0));
         vm.prank(relayer, relayer);
         vm.expectRevert(Stream.BadSeq.selector);
-        stream.postFor(p, NEVER, 0, r, vs);
+        stream.postFor(p, signer, NEVER, 0, r, vs);
         assertEq(countOf(signer), 1);
         // And the count it signs next is one count for both ways of posting.
         postForAs(relayer, signerKey, p, NEVER, 1);
@@ -493,7 +526,7 @@ contract StreamTest is Test {
             if (seen[parity]) continue;
             seen[parity] = true;
             vm.prank(relayer, relayer);
-            stream.postFor(p, NEVER - d, seq, r, vs);
+            stream.postFor(p, signer, NEVER - d, seq, r, vs);
             assertEq(posterOf(seq), signer);
         }
         assertEq(countOf(signer), 2);
@@ -511,12 +544,18 @@ contract StreamTest is Test {
             [GX, bytes32(HALF_N + 1)],
             [GX, bytes32((HALF_N + 1) | (1 << 255))]
         ];
+        // Refused whoever is named, and above all when the key named is address 0, which is what a failed recovery
+        // reads as.
+        address[2] memory named = [signer, address(0)];
         for (uint256 i = 0; i < bad.length; i++) {
-            vm.prank(relayer, relayer);
-            vm.expectRevert(Stream.BadSignature.selector);
-            stream.postFor(p, NEVER, 0, bad[i][0], bad[i][1]);
+            for (uint256 j = 0; j < 2; j++) {
+                vm.prank(relayer, relayer);
+                vm.expectRevert(Stream.BadSignature.selector);
+                stream.postFor(p, named[j], NEVER, 0, bad[i][0], bad[i][1]);
+            }
         }
         assertEq(stream.count(), 0);
+        assertEq(countOf(address(0)), 0);
     }
 
     /// @dev s at exactly half the order is the highest allowed: the batch lands, under the key those numbers give.
@@ -525,13 +564,29 @@ contract StreamTest is Test {
         address who = ecrecover(digestOf(address(stream), RefBmt.root(p), NEVER, 0), 27, GX, bytes32(HALF_N));
         assertTrue(who != address(0));
         vm.prank(relayer, relayer);
-        stream.postFor(p, NEVER, 0, GX, bytes32(HALF_N));
+        stream.postFor(p, who, NEVER, 0, GX, bytes32(HALF_N));
         assertEq(posterOf(0), who);
     }
 
+    /// @dev One above half the order is refused even for the very key plain recovery gives for it: the rule is on
+    /// s itself, not a side effect of the poster check. (This s still fits under the compact form's parity bit.)
+    function test_postFor_sAboveHalfTheOrderRefused() public {
+        bytes memory p = new bytes(4000);
+        bytes32 high = bytes32(HALF_N + 1);
+        assertLt(uint256(high), 1 << 255);
+        address who = ecrecover(digestOf(address(stream), RefBmt.root(p), NEVER, 0), 27, GX, high);
+        assertTrue(who != address(0));
+        vm.prank(relayer, relayer);
+        vm.expectRevert(Stream.BadSignature.selector);
+        stream.postFor(p, who, NEVER, 0, GX, high);
+        assertEq(stream.count(), 0);
+        assertEq(countOf(who), 0);
+    }
+
     /// @dev Every signature has a twin (n - s, the other parity) that plain recovery accepts. The compact form has no
-    /// room for it: its top bit reads as the parity, so the twin never counts for the signer.
-    function test_postFor_twinSignatureNeverCounts() public {
+    /// room for it: its top bit reads as the parity, so either way of writing the twin recovers some other key, or
+    /// none, and is refused for the signer it was meant to pass for. Nothing lands.
+    function test_postFor_twinSignatureRefused() public {
         bytes memory p = new bytes(4000);
         bytes32 digest = digestOf(address(stream), RefBmt.root(p), NEVER, 0);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, digest);
@@ -540,15 +595,22 @@ contract StreamTest is Test {
         bytes32[2] memory forms = [twin, bytes32(uint256(twin) ^ (1 << 255))];
         for (uint256 i = 0; i < 2; i++) {
             vm.prank(relayer, relayer);
-            (bool ok,) = address(stream).call(abi.encodeCall(Stream.postFor, (p, NEVER, 0, r, forms[i])));
-            ok;
-            assertEq(countOf(signer), 0);
+            vm.expectRevert(Stream.BadSignature.selector);
+            stream.postFor(p, signer, NEVER, 0, r, forms[i]);
         }
+        assertEq(stream.count(), 0);
+        assertEq(countOf(signer), 0);
+        assertEq(fingerprintOf(signer), bytes26(0));
+        // The signature as made still lands.
+        vm.prank(relayer, relayer);
+        stream.postFor(p, signer, NEVER, 0, r, compact(v, s));
+        assertEq(posterOf(0), signer);
     }
 
-    /// @dev Change anything a signature covers, or the signature, and the batch is refused or lands under some
-    /// other key: never under the signer.
-    function testFuzz_postFor_changedNeverCountsForSigner(uint8 what, uint256 at, uint48 other) public {
+    /// @dev Change anything a signature covers, or the signature, and the batch is refused for the signer it names:
+    /// BadSignature, or Expired first for a deadline moved into the past. Nothing lands, under the signer or any
+    /// other key, and the signer's head does not move.
+    function testFuzz_postFor_changedIsRefused(uint8 what, uint256 at, uint48 other) public {
         vm.warp(1_900_000_000);
         bytes memory p = payloadOf(keccak256("changed"), 0);
         uint48 deadline = 1_900_000_600;
@@ -559,12 +621,14 @@ contract StreamTest is Test {
         uint48 seq2 = seq;
         bytes32 r2 = r;
         bytes32 vs2 = vs;
+        bytes4 expected = Stream.BadSignature.selector;
         what = what % 5;
         if (what == 0) {
             q[at % 4000] = bytes1(uint8(q[at % 4000]) ^ uint8(1 << (at % 8)));
         } else if (what == 1) {
             vm.assume(other != deadline);
             deadline2 = other;
+            if (other < block.timestamp) expected = Stream.Expired.selector;
         } else if (what == 2) {
             vm.assume(other != seq);
             seq2 = other;
@@ -574,34 +638,45 @@ contract StreamTest is Test {
             vs2 = bytes32(uint256(vs) ^ (1 << (at % 256)));
         }
         vm.prank(relayer, relayer);
-        (bool ok,) = address(stream).call(abi.encodeCall(Stream.postFor, (q, deadline2, seq2, r2, vs2)));
+        vm.expectRevert(expected);
+        stream.postFor(q, signer, deadline2, seq2, r2, vs2);
+        assertEq(stream.count(), 0);
         assertEq(countOf(signer), 0);
-        if (ok) assertTrue(posterOf(0) != signer);
+        assertEq(fingerprintOf(signer), bytes26(0));
         // The batch as signed still lands.
-        uint256 before = stream.count();
         vm.prank(relayer, relayer);
-        stream.postFor(p, deadline, seq, r, vs);
-        assertEq(posterOf(before), signer);
+        stream.postFor(p, signer, deadline, seq, r, vs);
+        assertEq(posterOf(0), signer);
     }
 
-    function test_postFor_anotherStreamOrChainNeverCounts() public {
+    /// @dev A signature names its stream and its chain: made for stream B, or for this stream on chain B, it is not
+    /// the signer's signature here, and naming the signer is refused.
+    function test_postFor_anotherStreamOrChainRefused() public {
         bytes memory p = new bytes(4000);
         Stream other = new Stream();
-        (bytes32 r, bytes32 vs) = sign(signerKey, p, NEVER, 0);
+        (bytes32 r, bytes32 vs) = signFor(address(other), signerKey, p, NEVER, 0);
         vm.prank(relayer, relayer);
-        (bool ok,) = address(other).call(abi.encodeCall(Stream.postFor, (p, NEVER, 0, r, vs)));
-        ok;
-        (uint48 c,) = other.poster(signer);
-        assertEq(c, 0);
+        vm.expectRevert(Stream.BadSignature.selector);
+        stream.postFor(p, signer, NEVER, 0, r, vs);
         uint256 home = block.chainid;
         vm.chainId(home + 1);
-        vm.prank(relayer, relayer);
-        (ok,) = address(stream).call(abi.encodeCall(Stream.postFor, (p, NEVER, 0, r, vs)));
-        assertEq(countOf(signer), 0);
+        (r, vs) = sign(signerKey, p, NEVER, 0);
         vm.chainId(home);
         vm.prank(relayer, relayer);
-        stream.postFor(p, NEVER, 0, r, vs);
+        vm.expectRevert(Stream.BadSignature.selector);
+        stream.postFor(p, signer, NEVER, 0, r, vs);
+        assertEq(stream.count(), 0);
+        assertEq(countOf(signer), 0);
+        assertEq(fingerprintOf(signer), bytes26(0));
+        // Made for this stream on this chain, it lands, here and nowhere else.
+        (r, vs) = sign(signerKey, p, NEVER, 0);
+        vm.prank(relayer, relayer);
+        vm.expectRevert(Stream.BadSignature.selector);
+        other.postFor(p, signer, NEVER, 0, r, vs);
+        vm.prank(relayer, relayer);
+        stream.postFor(p, signer, NEVER, 0, r, vs);
         assertEq(countOf(signer), 1);
+        assertEq(other.count(), 0);
     }
 
     // ---- each poster's own list, against a model written plainly
@@ -658,27 +733,44 @@ contract StreamTest is Test {
             m.times[i] = uint48(time);
             m.blocks[i] = uint48(blockNumber);
             m.own[a][m.counts[a]] = uint48(i);
-            m.accOf[a] = bytes26(keccak256(abi.encode(bytes32(m.accOf[a]), i, root, uint48(time), uint48(blockNumber))));
+            m.accOf[a] = nextFingerprint(m.accOf[a], i, root, metaOf(m.who[a], uint48(time), uint48(blockNumber)));
             m.counts[a]++;
-            (uint48 c, bytes26 mine) = stream.poster(m.who[a]);
+            (uint48 c, bytes26 mine) = stream.headOf(m.who[a]);
             assertEq(c, m.counts[a], "count after a post");
             assertEq(mine, m.accOf[a], "fingerprint after a post");
         }
         bytes memory all = checkWholeStream(m, n);
-        address[] memory asked = new address[](5);
-        for (uint256 a = 0; a < 4; a++) asked[a] = m.who[a];
-        asked[4] = relayer;
-        uint48[] memory counts = stream.countsOf(asked);
-        assertEq(counts.length, 5);
-        assertEq(counts[4], 0);
+        checkHeads(m);
         uint256 sum;
         for (uint256 a = 0; a < 4; a++) {
             sum += m.counts[a];
-            assertEq(counts[a], m.counts[a]);
             checkOwnList(m, a, all);
             checkOwnPage(m, a, all, seed);
         }
         assertEq(sum, n);
+    }
+
+    /// @dev headsOf is headOf for many keys at once, each as the poster's word: fingerprint (26 bytes) || count.
+    function checkHeads(Model memory m) internal view {
+        address[] memory asked = new address[](6);
+        for (uint256 a = 0; a < 4; a++) asked[a] = m.who[a];
+        // A key with no batches, between the others and at the end, and a key asked twice.
+        asked[4] = relayer;
+        asked[5] = m.who[0];
+        (asked[3], asked[4]) = (asked[4], asked[3]);
+        bytes32[] memory heads = stream.headsOf(asked);
+        assertEq(heads.length, 6);
+        for (uint256 k = 0; k < 6; k++) {
+            (uint48 c, bytes26 f) = stream.headOf(asked[k]);
+            assertEq(heads[k], bytes32(uint256(bytes32(f)) | uint256(c)));
+        }
+        assertEq(heads[3], bytes32(0));
+        for (uint256 a = 0; a < 3; a++) {
+            assertEq(heads[a], bytes32(uint256(bytes32(m.accOf[a])) | uint256(m.counts[a])));
+        }
+        assertEq(heads[4], bytes32(uint256(bytes32(m.accOf[3])) | uint256(m.counts[3])));
+        assertEq(heads[5], heads[0]);
+        assertEq(stream.headsOf(new address[](0)).length, 0);
     }
 
     function checkWholeStream(Model memory m, uint256 n) internal view returns (bytes memory all) {
@@ -698,7 +790,7 @@ contract StreamTest is Test {
 
     function checkOwnList(Model memory m, uint256 a, bytes memory all) internal view {
         uint48 c = m.counts[a];
-        (uint48 c2, bytes26 mine) = stream.poster(m.who[a]);
+        (uint48 c2, bytes26 mine) = stream.headOf(m.who[a]);
         assertEq(c2, c);
         assertEq(mine, m.accOf[a]);
         uint48[] memory whole = stream.indexesOf(m.who[a], 0, c);
@@ -711,10 +803,21 @@ contract StreamTest is Test {
             wanted[k] = whole[k];
             expected = bytes.concat(expected, slice(all, 64 * uint256(whole[k]), 64));
         }
-        assertEq(stream.batches(wanted), expected);
+        assertEq(stream.recordsAt(wanted), expected);
         (uint48[] memory again, bytes memory wholeRecs) = stream.ownRecords(m.who[a], 0, c);
         assertEq(again.length, c);
         assertEq(wholeRecs, expected);
+        assertEq(readerFingerprint(again, wholeRecs), mine);
+    }
+
+    /// @dev What a reader does with ownRecords alone: fold each 64-byte record as it was given, after the fingerprint
+    /// before as a word and the batch's index. The 128 bytes hashed are the fingerprint word, the index word and the
+    /// record, laid end to end.
+    function readerFingerprint(uint48[] memory indexes, bytes memory recs) internal pure returns (bytes26 f) {
+        assertEq(recs.length, 64 * indexes.length);
+        for (uint256 k = 0; k < indexes.length; k++) {
+            f = bytes26(keccak256(bytes.concat(bytes32(f), bytes32(uint256(indexes[k])), slice(recs, 64 * k, 64))));
+        }
     }
 
     /// @dev Any page of the list, and the records beside it, are the same answers cut differently.
@@ -787,7 +890,7 @@ contract StreamTest is Test {
         }
     }
 
-    function test_batchesInTheOrderAsked() public {
+    function test_recordsAtInTheOrderAsked() public {
         for (uint256 k = 0; k < 3; k++) postAs(poster, payloadOf(keccak256("asked"), k));
         bytes memory all = stream.records(0, 3);
         uint256[] memory asked = new uint256[](4);
@@ -795,12 +898,12 @@ contract StreamTest is Test {
         asked[1] = 0;
         asked[2] = 2;
         asked[3] = 1;
-        bytes memory got = stream.batches(asked);
+        bytes memory got = stream.recordsAt(asked);
         assertEq(got, bytes.concat(slice(all, 128, 64), slice(all, 0, 64), slice(all, 128, 64), slice(all, 64, 64)));
-        assertEq(stream.batches(new uint256[](0)).length, 0);
+        assertEq(stream.recordsAt(new uint256[](0)).length, 0);
         asked[3] = 3;
         vm.expectRevert(Stream.OutOfRange.selector);
-        stream.batches(asked);
+        stream.recordsAt(asked);
     }
 
     function test_recordsBounds() public {
@@ -854,9 +957,11 @@ contract StreamTest is Test {
         assertEq(time, 1_900_000_000);
         assertEq(bn, 42);
         assertEq(bytes32(slice(r, 32, 32)), bytes32((uint256(uint160(poster)) << 96) | (uint256(time) << 48) | bn));
-        (uint48 c, bytes26 mine) = stream.poster(poster);
+        (uint48 c, bytes26 mine) = stream.headOf(poster);
         assertEq(c, 1);
-        assertEq(mine, bytes26(keccak256(abi.encode(bytes32(0), uint256(0), root, time, bn))));
+        // The fingerprint covers the record whole: its second word as the poster, second and block written end to end.
+        bytes32 meta = bytes32(abi.encodePacked(poster, uint48(1_900_000_000), uint48(42)));
+        assertEq(mine, bytes26(keccak256(abi.encode(bytes32(0), uint256(0), root, meta))));
     }
 
     // ---- gas: never depends on content; measured against the calldata floor
@@ -878,7 +983,7 @@ contract StreamTest is Test {
     function postForData(bytes memory p) internal view returns (bytes memory) {
         uint48 seq = countOf(signer);
         (bytes32 r, bytes32 vs) = sign(signerKey, p, 1_900_000_600, seq);
-        return abi.encodeCall(Stream.postFor, (p, 1_900_000_600, seq, r, vs));
+        return abi.encodeCall(Stream.postFor, (p, signer, 1_900_000_600, seq, r, vs));
     }
 
     function testFuzz_executionGasIndependentOfContent(bytes32 a, bytes32 b) public {
@@ -910,7 +1015,7 @@ contract StreamTest is Test {
 
     /// @dev What a transaction pays for this call, and how far that is over the floor (0 = the floor alone). Only
     /// under `isolate`, where each call is a transaction of its own and the figure is the whole transaction's gas
-    /// (it matched Base Sepolia's receipts to within the input's zero bytes, 12-14). Without it, a word this test
+    /// (it matched Base Sepolia's receipts to within the input's zero bytes). Without it, a word this test
     /// wrote earlier counts as already changed and each update reads 2,800 gas cheaper than a real one.
     function paid(string memory what, address sender, bytes memory data) internal returns (uint256 over) {
         (, uint256 floor_) = floorOf(data);
@@ -943,6 +1048,482 @@ contract StreamTest is Test {
             if (k % 5 != 0) assertEq(over, 0);
             else if (k != 0) assertLt(over, 9_500);
             else assertLt(over, 27_500);
+        }
+    }
+
+    /// @dev What a refused transaction with this input pays, and how far that is over the floor (0 = the floor
+    /// alone). Only under `isolate`, as for `paid`.
+    function paidRefused(string memory what, address sender, bytes memory data, bytes4 err) internal returns (uint256 over) {
+        (, uint256 floor_) = floorOf(data);
+        vm.prank(sender, sender);
+        (bool ok, bytes memory ret) = address(stream).call(data);
+        assertFalse(ok);
+        assertEq(ret, abi.encodeWithSelector(err));
+        uint256 total = vm.lastCallGas().gasTotalUsed;
+        assertGe(total, floor_, "run this test under isolate");
+        over = total - floor_;
+        console.log(what);
+        console.log("  input bytes", data.length, "floor", floor_);
+        console.log("  pays", total, "over the floor by", over);
+    }
+
+    /// @dev A refused batch costs its sender what its input costs and no more: the checks that refuse it run inside
+    /// the gas the floor already charges, so nobody pays extra for a batch that is too late or already overtaken.
+    /// forge-config: default.isolate = true
+    function test_refusedPostsPayTheFloor() public {
+        vm.warp(1_900_000_000);
+        bytes32 seed = keccak256("refused");
+        bytes memory late = abi.encodeCall(Stream.post, (payloadOf(seed, 0), uint48(1_899_999_999)));
+        assertEq(paidRefused("post, past its deadline", poster, late, Stream.Expired.selector), 0);
+        // Signed with number 0, then overtaken by the signer's own batch.
+        bytes memory overtaken = postForData(payloadOf(seed, 1));
+        postAs(signer, payloadOf(seed, 2));
+        assertEq(paidRefused("postFor, its number already taken", relayer, overtaken, Stream.BadSeq.selector), 0);
+    }
+
+    // ---- the key named is the key that signed
+
+    /// @dev A good signature by the signer, naming another key as the poster, is refused, both when that key has no
+    /// batches (so the number would fit it) and when it has some: nobody posts under a key that did not sign.
+    /// Naming the signer, the same signature lands under the signer.
+    function test_postFor_posterMustBeTheSigner() public {
+        address b = makeAddr("named but never signed");
+        bytes memory p = payloadOf(keccak256("named"), 0);
+        (bytes32 r, bytes32 vs) = sign(signerKey, p, NEVER, 0);
+        vm.prank(relayer, relayer);
+        vm.expectRevert(Stream.BadSignature.selector);
+        stream.postFor(p, b, NEVER, 0, r, vs);
+        assertEq(stream.count(), 0);
+        assertEq(countOf(b), 0);
+        assertEq(fingerprintOf(b), bytes26(0));
+        postAs(b, payloadOf(keccak256("named"), 1));
+        postAs(b, payloadOf(keccak256("named"), 2));
+        (uint48 cb, bytes26 fb) = stream.headOf(b);
+        assertEq(cb, 2);
+        // The signer's signature for b's next number, and the one for number 0, both refused for b.
+        (bytes32 r2, bytes32 vs2) = sign(signerKey, p, NEVER, 2);
+        vm.prank(relayer, relayer);
+        vm.expectRevert(Stream.BadSignature.selector);
+        stream.postFor(p, b, NEVER, 2, r2, vs2);
+        vm.prank(relayer, relayer);
+        vm.expectRevert(Stream.BadSignature.selector);
+        stream.postFor(p, b, NEVER, 0, r, vs);
+        (uint48 cb2, bytes26 fb2) = stream.headOf(b);
+        assertEq(cb2, 2);
+        assertEq(fb2, fb);
+        assertEq(stream.count(), 2);
+        assertEq(countOf(signer), 0);
+        vm.prank(relayer, relayer);
+        stream.postFor(p, signer, NEVER, 0, r, vs);
+        assertEq(posterOf(2), signer);
+        assertEq(countOf(signer), 1);
+        assertEq(countOf(b), 2);
+        checkUnrecoverableRefusedForAddressZero();
+    }
+
+    /// @dev Signatures that recover no key, which recovery reports as address 0: naming address 0 never lets them
+    /// in, with either parity.
+    function checkUnrecoverableRefusedForAddressZero() internal {
+        bytes memory p = payloadOf(keccak256("named"), 3);
+        bytes32 digest = digestOf(address(stream), RefBmt.root(p), NEVER, 0);
+        uint256 before = stream.count();
+        // r = 0, an r that is no point's x coordinate, r at and above the group order, and s = 0.
+        bytes32[2][5] memory sigs = [
+            [bytes32(0), bytes32(uint256(1))],
+            [bytes32(uint256(5)), bytes32(uint256(1))],
+            [bytes32(N), bytes32(uint256(1))],
+            [bytes32(type(uint256).max), bytes32(uint256(1))],
+            [GX, bytes32(0)]
+        ];
+        for (uint256 i = 0; i < 5; i++) {
+            for (uint256 parity = 0; parity < 2; parity++) {
+                assertEq(ecrecover(digest, uint8(27 + parity), sigs[i][0], sigs[i][1]), address(0), "recovers no key");
+                bytes32 vs = bytes32(uint256(sigs[i][1]) | (parity << 255));
+                vm.prank(relayer, relayer);
+                vm.expectRevert(Stream.BadSignature.selector);
+                stream.postFor(p, address(0), NEVER, 0, sigs[i][0], vs);
+            }
+        }
+        assertEq(stream.count(), before);
+        assertEq(countOf(address(0)), 0);
+        assertEq(fingerprintOf(address(0)), bytes26(0));
+    }
+
+    // ---- the poster's own batches and its signed ones
+
+    /// @dev A batch the poster sends itself takes the next number when it lands. It stops a signed batch with that
+    /// number only by landing first; landing after it, it is just the poster's next batch, and a signed batch with
+    /// a later number still lands after it.
+    function test_postFor_ownPostStopsOnlyASignedBatchItLandsBefore() public {
+        bytes memory x = payloadOf(keccak256("signed"), 0);
+        bytes memory y = payloadOf(keccak256("signed"), 1);
+        bytes memory own = payloadOf(keccak256("own"), 0);
+        (bytes32 rx, bytes32 vsx) = sign(signerKey, x, NEVER, 0);
+        (bytes32 ry, bytes32 vsy) = sign(signerKey, y, NEVER, 1);
+        uint256 fresh = vm.snapshotState();
+
+        // The own batch lands first: the signed one with number 0 is refused.
+        postAs(signer, own);
+        vm.prank(relayer, relayer);
+        vm.expectRevert(Stream.BadSeq.selector);
+        stream.postFor(x, signer, NEVER, 0, rx, vsx);
+        assertEq(stream.count(), 1);
+        assertEq(countOf(signer), 1);
+
+        // The signed one lands first: the own batch of the same bytes lands after it, and the bytes are in twice.
+        vm.revertToState(fresh);
+        vm.prank(relayer, relayer);
+        stream.postFor(x, signer, NEVER, 0, rx, vsx);
+        postAs(signer, x);
+        assertEq(stream.count(), 2);
+        assertEq(countOf(signer), 2);
+        (bytes32 a,,,) = stream.batch(0);
+        (bytes32 b,,,) = stream.batch(1);
+        assertEq(a, RefBmt.root(x));
+        assertEq(b, a);
+        assertEq(posterOf(0), signer);
+        assertEq(posterOf(1), signer);
+
+        // Signed 0 and 1, the own batch first: it takes number 0, so 0 is refused and 1 lands after it.
+        vm.revertToState(fresh);
+        postAs(signer, own);
+        vm.prank(relayer, relayer);
+        vm.expectRevert(Stream.BadSeq.selector);
+        stream.postFor(x, signer, NEVER, 0, rx, vsx);
+        vm.prank(relayer, relayer);
+        stream.postFor(y, signer, NEVER, 1, ry, vsy);
+        assertEq(countOf(signer), 2);
+        uint48[] memory mine = stream.indexesOf(signer, 0, 2);
+        assertEq(mine[0], 0);
+        assertEq(mine[1], 1);
+        (a,,,) = stream.batch(0);
+        (b,,,) = stream.batch(1);
+        assertEq(a, RefBmt.root(own));
+        assertEq(b, RefBmt.root(y));
+    }
+
+    /// @dev Two different signed batches with one number: whichever lands first is the poster's batch with that
+    /// number, and the other is refused for good, in either order.
+    function test_postFor_sameNumberEitherNeverBoth() public {
+        bytes memory a = payloadOf(keccak256("same number"), 0);
+        bytes memory b = payloadOf(keccak256("same number"), 1);
+        (bytes32 ra, bytes32 vsa) = sign(signerKey, a, NEVER, 0);
+        (bytes32 rb, bytes32 vsb) = sign(signerKey, b, NEVER, 0);
+        uint256 fresh = vm.snapshotState();
+        firstLandsSecondNever(a, ra, vsa, b, rb, vsb);
+        vm.revertToState(fresh);
+        firstLandsSecondNever(b, rb, vsb, a, ra, vsa);
+    }
+
+    function firstLandsSecondNever(bytes memory first, bytes32 r1, bytes32 vs1, bytes memory second, bytes32 r2, bytes32 vs2)
+        internal
+    {
+        vm.prank(relayer, relayer);
+        stream.postFor(first, signer, NEVER, 0, r1, vs1);
+        vm.prank(relayer, relayer);
+        vm.expectRevert(Stream.BadSeq.selector);
+        stream.postFor(second, signer, NEVER, 0, r2, vs2);
+        assertEq(stream.count(), 1);
+        assertEq(countOf(signer), 1);
+        (bytes32 root,,,) = stream.batch(0);
+        assertEq(root, RefBmt.root(first));
+        // The signer's count only grows, so the refused one never fits again.
+        postAs(signer, payloadOf(keccak256("later"), 0));
+        vm.prank(relayer, relayer);
+        vm.expectRevert(Stream.BadSeq.selector);
+        stream.postFor(second, signer, NEVER, 0, r2, vs2);
+        assertEq(countOf(signer), 2);
+    }
+
+    // ---- value, unknown calls
+
+    /// @dev The stream takes no ether and has no fallback: value with either post, a bare transfer, empty input and
+    /// an unknown selector are all refused, and it never holds a wei.
+    function test_refusesValueAndUnknownCalls() public {
+        vm.deal(poster, 1 ether);
+        vm.deal(relayer, 1 ether);
+        bytes memory p = new bytes(4000);
+        bytes memory postInput = abi.encodeCall(Stream.post, (p, NEVER));
+        (bytes32 r, bytes32 vs) = sign(signerKey, p, NEVER, 0);
+        bytes memory forInput = abi.encodeCall(Stream.postFor, (p, signer, NEVER, 0, r, vs));
+        // The senders can pay: a wei to a plain address goes through.
+        vm.prank(poster, poster);
+        (bool ok,) = payable(makeAddr("anyone")).call{value: 1}("");
+        assertTrue(ok);
+        vm.prank(poster, poster);
+        (ok,) = address(stream).call{value: 1}(postInput);
+        assertFalse(ok);
+        vm.prank(relayer, relayer);
+        (ok,) = address(stream).call{value: 1}(forInput);
+        assertFalse(ok);
+        vm.prank(poster, poster);
+        (ok,) = address(stream).call{value: 1}("");
+        assertFalse(ok);
+        vm.prank(poster, poster);
+        (ok,) = address(stream).call("");
+        assertFalse(ok);
+        vm.prank(poster, poster);
+        (ok,) = address(stream).call(hex"deadbeef");
+        assertFalse(ok);
+        vm.prank(poster, poster);
+        (ok,) = address(stream).call{value: 1}(hex"deadbeef");
+        assertFalse(ok);
+        // An unknown selector in front of a post's whole input.
+        vm.prank(poster, poster);
+        (ok,) = address(stream).call(bytes.concat(bytes4(0xdeadbeef), slice(postInput, 4, postInput.length - 4)));
+        assertFalse(ok);
+        assertEq(address(stream).balance, 0);
+        assertEq(stream.count(), 0);
+        // The same two inputs without value land: the value alone refused them.
+        vm.prank(poster, poster);
+        (ok,) = address(stream).call(postInput);
+        assertTrue(ok);
+        vm.prank(relayer, relayer);
+        (ok,) = address(stream).call(forInput);
+        assertTrue(ok);
+        assertEq(stream.count(), 2);
+        assertEq(address(stream).balance, 0);
+    }
+
+    // ---- any one bit of the input flipped
+
+    /// @dev Flips one bit of `good`, chosen by `seed`: half the runs anywhere in it, half in its first `headBytes`
+    /// (selector, head words and length word), which a pick over the whole input would rarely reach.
+    function flipOne(bytes memory good, uint256 headBytes, uint256 seed) internal pure returns (bytes memory bad, uint256 at) {
+        uint256 bit = seed % (8 * ((seed >> 255) == 1 ? headBytes : good.length));
+        at = bit / 8;
+        bad = bytes.concat(good);
+        bad[at] = bytes1(uint8(bad[at]) ^ uint8(1 << (bit % 8)));
+    }
+
+    /// @dev One bit of a valid post's input flipped, sent by a plain key. Only two places can still land:
+    /// - the payload (bytes 100 to 4,099): it lands, under the sender, with the root of the payload as changed;
+    /// - the deadline's low 6 bytes (62 to 67): still a clean uint48, so it lands with the root unchanged, unless the
+    ///   new deadline has passed (Expired).
+    /// Everything else is refused: the selector (0 to 3), since no function is one bit from post's (the nearest is
+    /// 12 bits away) and there is no fallback, and the deadline's top 26 bytes (36 to 61), refused by the decoder,
+    /// both with no data; the offset word (4 to 35) and the length word (68 to 99).
+    /// forge-config: default.fuzz.runs = 512
+    function testFuzz_anyBitOfTheInputFlipped_post(uint256 seed) public {
+        vm.warp(1_900_000_000);
+        bytes memory good = abi.encodeCall(Stream.post, (payloadOf(keccak256("flip"), 0), uint48(1_900_000_600)));
+        assertEq(good.length, 4100);
+        (bytes memory bad, uint256 at) = flipOne(good, 100, seed);
+        bool lateDeadline = uint48(uint256(bytes32(slice(bad, 36, 32)))) < block.timestamp;
+        vm.prank(poster, poster);
+        (bool ok, bytes memory ret) = address(stream).call(bad);
+        if (at >= 100 || (at >= 62 && at < 68 && !lateDeadline)) {
+            assertTrue(ok, "should land");
+            (bytes32 root, address who,,) = stream.batch(0);
+            assertEq(root, RefBmt.root(slice(bad, 100, 4000)));
+            assertEq(who, poster);
+            assertEq(stream.count(), 1);
+            assertEq(countOf(poster), 1);
+        } else {
+            assertFalse(ok, "should be refused");
+            if (at < 4 || (at >= 36 && at < 62)) assertEq(ret.length, 0);
+            if (at >= 62 && at < 68) assertEq(ret, abi.encodeWithSelector(Stream.Expired.selector));
+            assertEq(stream.count(), 0);
+        }
+    }
+
+    /// @dev One bit of a valid postFor's input flipped, sent by a plain key: refused wherever it is, so no bit lands.
+    /// The selector (0 to 3): no function is one bit from postFor's (the nearest is 12 bits away), no fallback, no
+    /// data. The offset word (4 to 35) and the length word (196 to 227): refused. Above the poster's 20 bytes (36 to
+    /// 47), above the deadline's 48 bits (68 to 93) and above seq's (100 to 125): refused by the decoder, no data.
+    /// Every other bit is under the signature, so the key it recovers is no longer the key named: the poster's
+    /// address (48 to 67), seq (126 to 131), r (132 to 163), vs with its parity bit (164 to 195) and the payload (228
+    /// to 4,227) are BadSignature, and the deadline's low 6 bytes (94 to 99) BadSignature, or Expired first when the
+    /// new deadline has passed.
+    /// forge-config: default.fuzz.runs = 512
+    function testFuzz_anyBitOfTheInputFlipped_postFor(uint256 seed) public {
+        vm.warp(1_900_000_000);
+        bytes memory p = payloadOf(keccak256("flip"), 1);
+        (bytes32 r, bytes32 vs) = sign(signerKey, p, 1_900_000_600, 0);
+        bytes memory good = abi.encodeCall(Stream.postFor, (p, signer, uint48(1_900_000_600), uint48(0), r, vs));
+        assertEq(good.length, 4228);
+        (bytes memory bad, uint256 at) = flipOne(good, 228, seed);
+        vm.prank(relayer, relayer);
+        (bool ok, bytes memory ret) = address(stream).call(bad);
+        assertFalse(ok, "a flipped bit landed");
+        checkPostForRefusal(at, bad, ret);
+        assertEq(stream.count(), 0);
+        assertEq(countOf(signer), 0);
+        assertEq(fingerprintOf(signer), bytes26(0));
+        // The input as signed still lands.
+        vm.prank(relayer, relayer);
+        (ok,) = address(stream).call(good);
+        assertTrue(ok);
+        assertEq(posterOf(0), signer);
+    }
+
+    function checkPostForRefusal(uint256 at, bytes memory bad, bytes memory ret) internal view {
+        bool noData = at < 4 || (at >= 36 && at < 48) || (at >= 68 && at < 94) || (at >= 100 && at < 126);
+        bool anyRefusal = (at >= 4 && at < 36) || (at >= 196 && at < 228);
+        if (noData) {
+            assertEq(ret.length, 0, "refused before the stream's own checks");
+        } else if (!anyRefusal) {
+            bool late = at >= 94 && at < 100 && uint48(uint256(bytes32(slice(bad, 68, 32)))) < block.timestamp;
+            assertEq(ret, abi.encodeWithSelector(late ? Stream.Expired.selector : Stream.BadSignature.selector));
+        }
+    }
+
+    // ---- fresh posters, and indexes near the top of 48 bits
+
+    /// @dev A key with no batches reads as nothing: count 0, fingerprint 0, a zero word, an empty list and no first
+    /// entry, on an empty stream and among other posters' batches alike.
+    function test_headOf_freshPosterIsZero() public {
+        address nobody = makeAddr("nobody");
+        checkFresh(nobody);
+        postAs(poster, new bytes(4000));
+        postForAs(relayer, signerKey, new bytes(4000), NEVER, 0);
+        checkFresh(nobody);
+        // The relayer sent a batch, but for the signer: it has none of its own.
+        checkFresh(relayer);
+    }
+
+    function checkFresh(address who) internal {
+        (uint48 c, bytes26 f) = stream.headOf(who);
+        assertEq(c, 0);
+        assertEq(f, bytes26(0));
+        address[] memory one = new address[](1);
+        one[0] = who;
+        bytes32[] memory heads = stream.headsOf(one);
+        assertEq(heads.length, 1);
+        assertEq(heads[0], bytes32(0));
+        assertEq(stream.indexesOf(who, 0, 0).length, 0);
+        (uint48[] memory none, bytes memory noRecs) = stream.ownRecords(who, 0, 0);
+        assertEq(none.length, 0);
+        assertEq(noRecs.length, 0);
+        vm.expectRevert(Stream.OutOfRange.selector);
+        stream.indexesOf(who, 0, 1);
+        vm.expectRevert(Stream.OutOfRange.selector);
+        stream.ownRecords(who, 0, 1);
+    }
+
+    struct Big {
+        uint256 start;
+        uint256 time;
+        uint256 blockNumber;
+        address[2] who;
+        bytes32[12] roots;
+        address[12] posters;
+        uint48[12] times;
+        uint48[12] blocks;
+        bytes32 acc;
+        uint256[8][2] own;
+        uint48[2] counts;
+        bytes26[2] fps;
+    }
+
+    /// @dev A poster's list keeps 48-bit indexes five to a storage word. Every other test's indexes are small, so a
+    /// mask, shift or cast narrowed below 48 bits would pass them; here the stream's count is set near the top of 48
+    /// bits by hand (no test could post 2^48 batches), and every view is checked against a model.
+    function test_listAndViewsAtLargeIndexes() public {
+        Big memory m;
+        m.start = (uint256(1) << 48) - 12;
+        // slot 0 = _count (checked by forge inspect)
+        vm.store(address(stream), bytes32(uint256(0)), bytes32(m.start));
+        assertEq(stream.count(), m.start);
+        m.who[0] = signer;
+        m.who[1] = makeAddr("other poster");
+        m.time = 1_900_000_000;
+        m.blockNumber = 30_000_000;
+        for (uint256 i = 0; i < 12; i++) bigStep(m, i);
+        checkBigWhole(m);
+        for (uint256 a = 0; a < 2; a++) checkBigOwn(m, a);
+        address[] memory both = new address[](2);
+        both[0] = m.who[0];
+        both[1] = m.who[1];
+        bytes32[] memory heads = stream.headsOf(both);
+        for (uint256 a = 0; a < 2; a++) assertEq(heads[a], bytes32(uint256(bytes32(m.fps[a])) | uint256(m.counts[a])));
+    }
+
+    /// @dev Batch i of 12. The other poster takes batches 2, 5, 9 and 11, the signer the other eight (sent itself
+    /// and signed, in turn), so the signer's list runs into a second storage word and the last batch has the highest
+    /// index a list holds, 2^48 - 1.
+    function bigStep(Big memory m, uint256 i) internal {
+        uint256 a = (i == 2 || i == 5 || i == 9 || i == 11) ? 1 : 0;
+        m.time += 1 + 7 * i;
+        m.blockNumber += 1 + (i % 3);
+        vm.warp(m.time);
+        vm.roll(m.blockNumber);
+        bytes memory p = payloadOf(keccak256("large"), i);
+        bytes32 root = RefBmt.root(p);
+        uint256 index = m.start + i;
+        m.acc = keccak256(abi.encode(m.acc, root, m.who[a], uint48(m.time), uint48(m.blockNumber)));
+        vm.expectEmit(true, true, true, true, address(stream));
+        emit Stream.Posted(index, m.who[a], root, m.acc);
+        if (a == 0 && i % 2 == 1) postForAs(relayer, signerKey, p, NEVER, m.counts[0]);
+        else postAs(m.who[a], p);
+        m.roots[i] = root;
+        m.posters[i] = m.who[a];
+        m.times[i] = uint48(m.time);
+        m.blocks[i] = uint48(m.blockNumber);
+        m.own[a][m.counts[a]] = index;
+        m.fps[a] = nextFingerprint(m.fps[a], index, root, metaOf(m.who[a], uint48(m.time), uint48(m.blockNumber)));
+        m.counts[a]++;
+    }
+
+    function bigRecord(Big memory m, uint256 i) internal pure returns (bytes memory) {
+        return abi.encodePacked(m.roots[i], metaOf(m.posters[i], m.times[i], m.blocks[i]));
+    }
+
+    function checkBigWhole(Big memory m) internal {
+        (uint256 total, bytes32 acc) = stream.head();
+        assertEq(total, uint256(1) << 48);
+        assertEq(acc, m.acc);
+        bytes memory all = stream.records(m.start, 12);
+        assertEq(all.length, 12 * 64);
+        for (uint256 i = 0; i < 12; i++) {
+            (bytes32 root, address who, uint48 t, uint48 b) = stream.batch(m.start + i);
+            assertEq(root, m.roots[i]);
+            assertEq(who, m.posters[i]);
+            assertEq(t, m.times[i]);
+            assertEq(b, m.blocks[i]);
+            assertEq(slice(all, 64 * i, 64), bigRecord(m, i));
+        }
+        assertEq(stream.records(m.start + 5, 7), slice(all, 5 * 64, 7 * 64));
+        vm.expectRevert(Stream.OutOfRange.selector);
+        stream.batch(uint256(1) << 48);
+    }
+
+    function checkBigOwn(Big memory m, uint256 a) internal view {
+        address who = m.who[a];
+        uint48 c = m.counts[a];
+        (uint48 c2, bytes26 f) = stream.headOf(who);
+        assertEq(c2, c);
+        assertEq(f, m.fps[a]);
+        uint48[] memory idx = stream.indexesOf(who, 0, c);
+        (uint48[] memory idx2, bytes memory recs) = stream.ownRecords(who, 0, c);
+        assertEq(idx.length, c);
+        assertEq(idx2.length, c);
+        uint256[] memory asked = new uint256[](c);
+        bytes memory expected;
+        for (uint256 k = 0; k < c; k++) {
+            assertEq(uint256(idx[k]), m.own[a][k]);
+            assertEq(uint256(idx2[k]), m.own[a][k]);
+            asked[k] = idx[k];
+            expected = bytes.concat(expected, bigRecord(m, m.own[a][k] - m.start));
+        }
+        assertEq(recs, expected);
+        assertEq(stream.recordsAt(asked), expected);
+        assertEq(readerFingerprint(idx2, recs), f);
+        for (uint48 from = 0; from <= c; from++) {
+            for (uint48 len = 0; from + len <= c; len++) checkBigPage(m, a, from, len, expected);
+        }
+    }
+
+    /// @dev One page of a poster's list, and the records beside it, against the model.
+    function checkBigPage(Big memory m, uint256 a, uint48 from, uint48 len, bytes memory expected) internal view {
+        uint48[] memory page = stream.indexesOf(m.who[a], from, len);
+        (uint48[] memory page2, bytes memory pageRecs) = stream.ownRecords(m.who[a], from, len);
+        assertEq(page.length, len);
+        assertEq(page2.length, len);
+        assertEq(pageRecs, slice(expected, 64 * uint256(from), 64 * uint256(len)));
+        for (uint256 k = 0; k < len; k++) {
+            assertEq(uint256(page[k]), m.own[a][from + k]);
+            assertEq(uint256(page2[k]), m.own[a][from + k]);
         }
     }
 
