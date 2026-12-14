@@ -390,7 +390,9 @@ def _load_checkpoint(st) -> Checkpoint:
 
 
 class _Read:
-    def __init__(self, inp: dict):
+    def __init__(self, inp: dict, cp: Checkpoint = None):
+        """Reads and checks the input (refusing what the rule refuses). With a checkpoint `cp`, the input is the one a
+        resume takes: batches from the state's count, sales after the state's (the resume's check 2)."""
         ev = inp["event"]
         self.chain_id = _uint(ev["chainId"], "chainId")
         self.pool = _sized(ev["pool"], 20, "pool")
@@ -422,6 +424,8 @@ class _Read:
             if any(a > b for a, b in zip(froms, froms[1:])):
                 raise InputError(f"{what} not in non-decreasing fromBatch order")
         self.start = self.versions[0].from_batch
+        self.from_batch = self.start if cp is None else cp.count  # the first batch this read judges
+        self.k0 = 0 if cp is None else len(cp.sales)  # the book index of the first sale given
 
         self.batches = []
         for b in inp["batches"]:
@@ -438,6 +442,8 @@ class _Read:
             raise InputError("batches not strictly ascending by index")
         if any(i >= self.count for i in indexes):
             raise InputError("a batch index is not below count")
+        if cp is not None and any(i < cp.count for i in indexes):
+            raise InputError("a resumed read is given a batch below the state's count")
         blocks = [b.block for b in self.batches]
         if any(a > b for a, b in zip(blocks, blocks[1:])):
             raise SeatInputError("a batch has a lower blockNumber than the batch before it")
@@ -447,9 +453,9 @@ class _Read:
         covered = inp.get("covered")
         self.covered = None if covered is None else {_sized(k, 20, "covered key") for k in covered}
         if self.covered is None:
-            from_start = [i for i in indexes if i >= self.start]
-            if from_start != list(range(self.start, self.count)):
-                raise InputError(f"need every batch {self.start}..{self.count - 1}")
+            first = self.from_batch
+            if [i for i in indexes if i >= first] != list(range(first, self.count)):
+                raise InputError(f"need every batch {first}..{self.count - 1}")
         hints = inp.get("hints")
         self.hints = None if hints is None else {_sized(t, 32, "hint") for t in hints}
         self.claim_secret = _sized(inp["claimSecret"], 32, "the claim secret")
@@ -492,10 +498,12 @@ class _Read:
         self.stats = None
         self.missing_from = None
         self.needed = []  # (key, from)
-        self.verdicts = [None] * len(self.sales)
+        self.verdicts = [None] * len(self.sales)  # by place in self.sales (book index - k0)
         self.next_sale = 0
         self.prev_batches = []  # the batches given that have been passed, in list order
-        self.from_batch = self.start  # the first batch this read judges
+        self.before_first = None  # the batch before the first one judged, when it is not among the batches given
+        self.held_sales = ()  # a resume's sales of the state: (slot, block, verdict)
+        self.held_owners = []  # a resume's owners of tickets owned in the state
 
     # ------------------------------------------------------------ seat sales: input
 
@@ -549,16 +557,104 @@ class _Read:
                 key_part = _sized(s["keyPart"], 32, "sale keyPart")
             except InputError as e:
                 raise SeatInputError(str(e)) from None
+            # A resumed read is given the sales after the state's: the book's indexes go on from k0.
             index = s["index"]
-            if isinstance(index, bool) or not isinstance(index, int) or index != k:
-                raise SeatInputError("a sale's index is not its place in the list")
+            if isinstance(index, bool) or not isinstance(index, int) or index != self.k0 + k:
+                raise SeatInputError("a sale's index is not its place in the book")
             if previous is not None and block < previous:
                 raise SeatInputError("a sale is in an earlier block than the sale before it")
             if slot in slots:
                 raise SeatInputError("a slot is in two sales")
             previous = block
             slots.add(slot)
-            self.sales.append(Sale(k, slot, block, owner, ref, key_part))
+            self.sales.append(Sale(index, slot, block, owner, ref, key_part))
+
+    # ------------------------------------------------------------ resume: checks 3 and 4, then the state loaded
+
+    def contradiction(self, name: str, why: str):
+        self.note("resume.contradiction." + name)
+        raise Contradiction(why)
+
+    def check_contradiction(self, cp: Checkpoint):
+        """Check 3: the chain as read now must be the history the state was read from, grown only at its end. Anything
+        the registry or the book records is stamped with the count or block it was recorded at, so a fact from before
+        the state's point that the state does not hold means another chain or a lying source: shown, never merged."""
+        if (self.chain_id, self.pool, self.event_key, self.n_slots, self.root) != (
+                cp.chain_id, cp.pool, cp.event_key, cp.n_slots, cp.root):
+            self.contradiction("event", "the state is of another event")
+        if public_key(self.claim_secret) != cp.claim_key:
+            self.contradiction("claimKey", "the claim secret's public key is not the state's")
+        if self.count < cp.count:
+            self.contradiction("count", "count is below the state's")
+        if self.at_block < cp.at_block:
+            self.contradiction("atBlock", "atBlock is below the state's")
+
+        if len(self.versions) < len(cp.versions):
+            self.contradiction("versions", "a version the state holds is not in the input")
+        for held, ver in zip(cp.versions, self.versions):
+            if held.from_batch != ver.from_batch or held.pin != ver.pin():
+                self.contradiction("versions", "a version the state holds differs from the input's")
+        if any(v.from_batch < cp.count for v in self.versions[len(cp.versions):]):
+            self.contradiction("versions", "a version the state does not hold, from below its count")
+        if len(self.keys) < len(cp.keys) or any(held != key for held, key in zip(cp.keys, self.keys)):
+            self.contradiction("keys", "a key the state holds is not the input's")
+        if any(f < cp.count for f, _ in self.keys[len(cp.keys):]):
+            self.contradiction("keys", "a key the state does not hold, from below its count")
+
+        if cp.cancelled:
+            if not self.cancelled or self.cancelled_from_batch != cp.cancelled_from_batch:
+                self.contradiction("cancel", "the state's cancel is not the input's")
+        elif self.cancelled and self.cancelled_from_batch < cp.count:
+            self.contradiction("cancel", "a cancel from below the state's count that the state does not hold")
+
+        if any(b.block <= cp.at_block for b in self.batches):
+            self.contradiction("batchBlock", "a batch after the state's count in a block at or before its atBlock")
+        if self.book is None:  # no seats given
+            return
+        for held, block in zip(cp.versions, self.version_blocks):
+            if held.block is not None and block != held.block:
+                self.contradiction("versionBlock", "a version's block the state holds, given otherwise")
+        for ver in self.versions:
+            block = self.version_blocks[ver.position]
+            if ver.from_batch >= cp.count and block is not None and block <= cp.at_block:
+                self.contradiction("versionBlock", "a version's first batch after the state's count, in a block at "
+                                                   "or before its atBlock")
+        # Another book's sales say nothing of what the state read: that is check 4's (not resumable), not this one.
+        if cp.book == self.book:
+            if any(s.block <= cp.at_block for s in self.sales):
+                self.contradiction("saleBlock", "a sale after the state's in a block at or before its atBlock")
+            held_slots = {slot for slot, _, _ in cp.sales}
+            if any(s.slot in held_slots for s in self.sales):
+                self.contradiction("saleSlot", "a seat the state has a sale of, sold again")
+
+    def check_resumable(self, cp: Checkpoint):
+        """Check 4: the state must have been read under the readings this reader makes. What a reader can read (a
+        terms schema, a pay mode) decided which entries the state's reader judged and which sales it could judge, and
+        the state does not say what a reader that reads more would have found: read from the start instead."""
+        for held, ver in zip(cp.versions, self.versions):
+            if held.from_batch < cp.count and ver.verdict != held.verdict:
+                self.note("resume.notResumable.verdict")
+                raise NotResumable("a version below the state's count has another verdict on this reader")
+        mine = tuple((i, f) for i, f in sorted(self.class_unsupported_from.items()) if f < cp.count)
+        if mine != cp.unsupported_classes:
+            self.note("resume.notResumable.classes")
+            raise NotResumable("the classes this reader cannot read below the state's count are not the state's")
+        if cp.book != self.book:
+            self.note("resume.notResumable.book")
+            raise NotResumable("the sales are not from the book the state read (or one of the two read none)")
+
+    def load(self, cp: Checkpoint):
+        """The rule's "Then.": the state's tickets and sales come first, as a full read would have left them at the
+        state's count; batches are judged from there."""
+        self.before_first = cp.count - 1
+        self.held_sales = cp.sales
+        for held in cp.tickets:
+            # A copy: the checkpoint stays as it was loaded. unsupportedFrom is never held: the versions give it.
+            t = replace(held, unsupported_from=self.class_unsupported_from.get(held.class_id), awaited={})
+            self.tickets[t.slot] = t
+            self.refresh(t)
+            if t.state.status == OWNED:
+                self.held_owners.append(t.state.owner)
 
     # ------------------------------------------------------------ seat sales: judging
 
@@ -607,13 +703,14 @@ class _Read:
         """Judges, in the book's order, every sale not yet judged whose block is below `block` (all when none)."""
         while self.next_sale < len(self.sales) and (block is None or self.sales[self.next_sale].block < block):
             s = self.sales[self.next_sale]
+            verdict = self.verdicts[self.next_sale] = self.judge_sale(s)
             self.next_sale += 1
-            verdict = self.judge_sale(s)
-            self.verdicts[s.index] = verdict
             self.note("sale." + verdict)
             self.note_placement(s)
             if verdict == "ticket":
-                last = self.prev_batches[-1].index if self.prev_batches else None
+                # A resume has passed no batch of its own yet when its first sales are judged: the batch before them
+                # is the last one of the state (its count - 1), not "none".
+                last = self.prev_batches[-1].index if self.prev_batches else self.before_first
                 self.needed.append((s.owner, max(self.start, 0 if last is None else last + 1)))
 
     def note_placement(self, s: "Sale"):
@@ -858,9 +955,9 @@ class _Read:
             self.note("sale.noneJudged")  # nothing is read, so no sale is judged
         elif self.missing_from is None:
             self.judge_sales_before(None)  # the sales after the last batch (or all, when the read stopped at a version)
-        for s in self.sales:
-            if self.verdicts[s.index] is None:
-                self.verdicts[s.index] = "not-read"
+        for k, verdict in enumerate(self.verdicts):
+            if verdict is None:
+                self.verdicts[k] = "not-read"
                 self.note("sale.not-read")
                 self.note("place.notJudged")
 
@@ -912,11 +1009,16 @@ class _Read:
         for v in self.versions:
             if v.verdict == "valid":
                 needed += [(k, v.from_batch) for _, k in v.terms.posters]
+        # A resume needs each held ticket's owner from the state's count: its batches from there may move the ticket.
+        # A former owner's batches count for nothing, so a resume needs fewer keys than a full read.
+        needed += [(k, self.from_batch) for k in self.held_owners]
         needed += self.needed
         missing = [(k, f) for k, f in needed if k not in self.covered]
         if not missing:
             return [], None
-        return sorted({k for k, _ in missing}), min(max(f, self.start) for _, f in missing)
+        # Nothing below the first batch judged is read: a key is needed from there at the earliest (a full read: start;
+        # a resume: the state's count, whose batches below it are in the state).
+        return sorted({k for k, _ in missing}), min(max(f, self.from_batch) for _, f in missing)
 
     def need_seat_book(self):
         """The seat book of the first version before the stop, valid, with a seat-book class, that is not the book given."""
@@ -940,7 +1042,10 @@ class _Read:
         return out
 
     def sales_json(self) -> list:
-        return [{"slot": s.slot, "block": str(s.block), "verdict": self.verdicts[s.index]} for s in self.sales]
+        """Every sale of the event: a resume's held ones first (they are the book's first k0), then those given."""
+        held = [{"slot": slot, "block": str(block), "verdict": verdict} for slot, block, verdict in self.held_sales]
+        return held + [{"slot": s.slot, "block": str(s.block), "verdict": verdict}
+                       for s, verdict in zip(self.sales, self.verdicts)]
 
     def checkpoint(self) -> dict:
         """The state this read leaves (the rule's "State." paragraph), built afresh: it shares nothing with the result."""
@@ -1004,12 +1109,30 @@ def _first_failure(checks):
     return None
 
 
-def read_v2(inp: dict, *, stats: dict = None) -> dict:
-    """One schema 2 event: the registry snapshot, count, batches, claim secret, hints and covered -> its result.
+_FULL_READ = object()  # no state given: None is not this, it is a state no reader writes
+
+
+def read_v2(inp: dict, state=_FULL_READ, *, stats: dict = None) -> dict:
+    """One schema 2 event: the registry snapshot, count, atBlock, batches, claim secret, hints, covered and seats ->
+    its result.
+
+    With `state` (a checkpoint as a result's `resume` gives it), the read resumes from it: `inp` holds only the
+    batches from the state's count and the sales after its sales. The checks run in the rule's order and the first
+    that fails decides: BadState (a Contradiction) for a state no reader writes, InputError for an input the rule
+    refuses, Contradiction when the input contradicts the state, NotResumable when this reader must read from the
+    start. The state is not changed, and the result shares nothing with it.
 
     `stats`, when given, collects counts of which tests ran and how they ended (for coverage reports only).
     """
-    r = _Read(inp)
-    r.stats = stats
+    if state is _FULL_READ:
+        r = _Read(inp)
+        r.stats = stats
+    else:
+        cp = load_checkpoint(state)
+        r = _Read(inp, cp)
+        r.stats = stats
+        r.check_contradiction(cp)
+        r.check_resumable(cp)
+        r.load(cp)
     r.run()
     return r.result()

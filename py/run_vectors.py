@@ -13,7 +13,7 @@ from receipt_pool.eip712 import paid_digest, paid_struct_hash, post_digest, post
 from receipt_pool.elligator import (ed_decode, ed_encode, ed_order_dividing_8, hidden_key_pair, reveal_public,
                                     torsion)
 from receipt_pool.reader import domain_separator
-from receipt_pool.reader_v2 import read_v2, sale_secret
+from receipt_pool.reader_v2 import Contradiction, NotResumable, read_v2, sale_secret
 from receipt_pool.secp256k1 import address_of
 from receipt_pool.x25519 import public_key, shared_secret, x25519
 from receipt_pool.classes import (check_class_table, class_of_slot, class_root, decode_class_table,
@@ -54,6 +54,27 @@ def first_difference(path, got, want):
             return f"{path}: length {len(got)}, want {len(want)}"
         return None
     return None if got == want else f"{path}: got {json.dumps(got)}, want {json.dumps(want)}"
+
+
+def containers(x, found=None):
+    """The ids of every list and dict in a JSON value (to show that two values share none)."""
+    found = set() if found is None else found
+    if isinstance(x, (list, dict)):
+        found.add(id(x))
+        for y in (x.values() if isinstance(x, dict) else x):
+            containers(y, found)
+    return found
+
+
+def resume_outcome(inp, state):
+    """What resuming gives when it does not read: its outcome, or "read" when it reads."""
+    try:
+        read_v2(inp, state)
+    except (Contradiction, NotResumable) as e:
+        return e.outcome
+    except ValueError:  # an InputError, or a malformed field: the input is refused
+        return "refused"
+    return "read"
 
 
 class Tally:
@@ -306,6 +327,19 @@ def main():
         except ValueError:  # InputError is a ValueError, and so is a malformed field
             refused = True
         tally.check("reader-v2.json", case["name"], refused, "accepted an input the rule refuses")
+    for case in v2["resumed"]:
+        state = case["state"]
+        before = json.dumps(state, sort_keys=True)
+        got = read_v2(case["input"], state)
+        diff = first_difference("output", got, case["output"])
+        if diff is None and json.dumps(state, sort_keys=True) != before:
+            diff = "the state given was changed"
+        if diff is None and containers(got) & containers(state):
+            diff = "the result shares a list or object with the state"
+        tally.check("reader-v2.json", case["name"], diff is None, diff)
+    for case in v2["resumeRefused"]:
+        got = resume_outcome(case["input"], case["state"])
+        tally.check("reader-v2.json", case["name"], got == case["outcome"], f"got {got}, want {case['outcome']}")
 
     for c in load("seat-secret.json")["cases"]:
         got = sale_secret(int(c["chainId"]), hexb(c["pool"]), hexb(c["eventKey"]), hexb(c["book"]), hexb(c["claimSecret"]),
