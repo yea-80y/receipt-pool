@@ -28,7 +28,7 @@ import { DAY, T0, WINDOW, testBytes32, type TestKey } from "./fixtures.ts";
 import { readInputV2ToJson } from "./json-v2.ts";
 import type { J } from "./json.ts";
 import { Rng } from "./random-streams.ts";
-import { CUTOFF, W, WITNESS2_UNTIL, WITNESS_UNTIL, WorldV2, type Sealed } from "./world-v2.ts";
+import { CUTOFF, SEAT_CLASSES, W, WITNESS2_UNTIL, WITNESS_UNTIL, WorldV2, type Sealed, type SeatsOptions } from "./world-v2.ts";
 
 const HOLDERS = [W.holderA, W.holderB, W.holderC];
 const POSTERS = [W.poster1, W.poster2, W.poster3];
@@ -52,6 +52,17 @@ class Gen {
   readonly r: Rng;
   readonly w: WorldV2;
   readonly alt: boolean;
+  /** Draws for everything about seat sales, apart from the main generator so the old streams keep their shape. */
+  readonly sr: Rng;
+  /** A class sold through the book in this stream (the SEAT_CLASSES table), else a table of hidden claims. */
+  readonly seatMode: boolean;
+  /** Whether this stream makes sales at all. */
+  readonly selling: boolean;
+  /** In a seat stream, now and then the first version sells the book's classes by hidden claim: a later one moves them. */
+  readonly firstHidden: boolean;
+  private versionsMade = 0;
+  private lastSaleBlock = 0n;
+  private sold = new Set<number>();
   readonly claims: Sealed[] = [];
   key: TestKey | null = null;
   lastOwner: TestKey | null = null;
@@ -60,7 +71,14 @@ class Gen {
   constructor(seed: number) {
     this.r = new Rng(seed);
     this.alt = this.r.chance(0.2);
-    this.w = new WorldV2(`random/${seed}`, this.alt ? { N: ALT_N, classes: ALT_CLASSES, seatBook: W.stranger.addr } : { seatBook: W.stranger.addr });
+    this.sr = new Rng(seed * 7919 + 13);
+    this.seatMode = !this.alt && this.sr.chance(0.7);
+    this.selling = this.seatMode || this.sr.chance(0.2);
+    this.firstHidden = this.seatMode && this.sr.chance(0.6);
+    this.w = new WorldV2(
+      `random/${seed}`,
+      this.alt ? { N: ALT_N, classes: ALT_CLASSES, seatBook: W.stranger.addr } : this.seatMode ? { classes: SEAT_CLASSES, seatBook: W.book.addr } : { seatBook: W.stranger.addr },
+    );
   }
 
   /** A time a little after `t`, or the same second, or just either side of a boundary that matters. */
@@ -94,8 +112,20 @@ class Gen {
       else if (r.chance(0.04)) ch.payMode = PAY_MODE.SEAT_BOOK;
       classes[c.id] = ch;
     }
-    if (Object.values(classes).some((c) => c.payMode === PAY_MODE.SEAT_BOOK)) over.seatBook = W.stranger.addr;
-    if (r.chance(0.25)) over.transferCutoff = w.time + BigInt(r.int(6)) * WINDOW;
+    if (this.seatMode) {
+      // Classes 1, 3 and 5 are the book's, 2 and 4 are hidden claims; now and then a class changes its pay mode.
+      const sr = this.sr;
+      for (const c of w.classes) {
+        const seated = c.id % 2 === 1;
+        const x = this.versionsMade === 0 && this.firstHidden && seated ? 85 : sr.int(100);
+        classes[c.id] = {
+          ...classes[c.id],
+          payMode: seated ? (x < 82 ? PAY_MODE.SEAT_BOOK : x < 89 ? PAY_MODE.HIDDEN_CLAIM : x < 95 ? 3 : 0) : x < 92 ? PAY_MODE.HIDDEN_CLAIM : x < 96 ? PAY_MODE.SEAT_BOOK : 3,
+        };
+      }
+    }
+    if (Object.values(classes).some((c) => c.payMode === PAY_MODE.SEAT_BOOK) || this.seatMode) over.seatBook = this.sr.chance(0.03) ? W.book2.addr : w.seatBook;
+    if (r.chance(this.seatMode ? 0.08 : 0.25)) over.transferCutoff = w.time + BigInt(r.int(6)) * WINDOW;
     const witnessUntil = r.chance(0.2) ? w.time + BigInt(r.int(5)) * WINDOW : WITNESS_UNTIL;
     over.witnesses = [
       { key: W.witness.addr, notAfter: witnessUntil, firstSlot: 0, slotCount: this.alt ? 12 : 18 },
@@ -108,10 +138,11 @@ class Gen {
         { key: W.delegate2.addr, scopes: 1 + r.int(3), notAfter: T0 + 900n * DAY },
       ];
     }
-    if (r.chance(0.35)) {
+    if (r.chance(this.seatMode ? 0.12 : 0.35)) {
       const pool = [...POSTERS, W.holderA];
       over.posters = pool.filter(() => r.chance(0.4)).map((k) => ({ kind: 0, key: k.addr }));
     }
+    this.versionsMade++;
     return w.termsV2(over, classes);
   }
 
@@ -133,6 +164,91 @@ class Gen {
     }
     if (x < 97) return { ...t, claimKey: new Uint8Array(0), classes: t.classes.map((c) => ({ ...c, payMode: 0 })) };
     return { ...t, claimKey: new Uint8Array([2, ...this.w.claimKey.public]) };
+  }
+
+  /** The block of the next batch: the same as the last, the next, or a gap. */
+  nextBlock(): bigint {
+    const g = this.sr.int(100);
+    return this.w.block + BigInt(g < 25 ? 0 : g < 72 ? 1 : 2 + this.sr.int(4));
+  }
+
+  /** Purchases through the book before the batch at block `nb`: at the last batch's block, between, at nb, or later. */
+  sell(nb: bigint, atEnd = false): void {
+    const sr = this.sr;
+    const w = this.w;
+    if (!this.selling) return;
+    const n = atEnd ? (sr.chance(0.3) ? 1 : 0) : sr.int(100) < (this.seatMode ? (w.batches.length < 5 ? 80 : 30) : 12) ? 1 + sr.int(2) : 0;
+    for (let k = 0; k < n; k++) {
+      const last = w.block;
+      const y = sr.int(100);
+      let b: bigint;
+      if (atEnd) b = last + BigInt(sr.int(3));
+      else if (y < 28) b = last;
+      else if (y < 58 && nb - last >= 2n) b = last + 1n + BigInt(sr.int(Number(nb - last - 1n)));
+      else if (y < 78) b = nb;
+      else b = last + BigInt(sr.int(2));
+      if (b < this.lastSaleBlock) b = this.lastSaleBlock;
+      this.lastSaleBlock = b;
+      this.purchaseOne(b);
+    }
+  }
+
+  private freeSlot(from: number[]): number | null {
+    const open = from.filter((s) => !this.sold.has(s));
+    return open.length ? this.sr.pick(open) : null;
+  }
+
+  private purchaseOne(block: bigint): void {
+    const sr = this.sr;
+    const w = this.w;
+    const range = (id: number) => w.classes.filter((c) => c.id === id).flatMap((c) => Array.from({ length: c.slotCount }, (_, k) => c.firstSlot + k));
+    const seatSlots = this.seatMode ? [1, 3, 5].flatMap(range) : w.classes.flatMap((c) => range(c.id));
+    const hiddenSlots = this.seatMode ? [2, 4].flatMap(range) : [];
+    const claimed = this.tickets().filter((t) => t.saleBlock === null).map((t) => t.slot);
+    const pickSlot = (): number | null => {
+      const z = sr.int(100);
+      if (claimed.length && this.versionsMade >= 2 && z < 50) return this.freeSlot(claimed) ?? this.freeSlot(seatSlots);
+      if (z < 70) return this.freeSlot(seatSlots);
+      if (z < 76) return this.freeSlot(hiddenSlots) ?? this.freeSlot(seatSlots);
+      if (z < 80) return this.freeSlot([...Array.from({ length: Math.max(0, 24 - w.N) + 3 }, (_, k) => w.N + k), 0xffffffff]);
+      if (z < 91) return this.freeSlot(claimed) ?? this.freeSlot(seatSlots);
+      return this.freeSlot(Array.from({ length: w.N }, (_, k) => k));
+    };
+    const slots: number[] = [];
+    const size = sr.chance(0.25) ? 2 + sr.int(2) : 1;
+    for (let k = 0; k < size; k++) {
+      const s = pickSlot();
+      if (s !== null && !slots.includes(s)) slots.push(s);
+    }
+    if (!slots.length) return;
+    slots.forEach((s) => this.sold.add(s));
+    const owners = slots.map(() => {
+      const x = sr.int(100);
+      return x < 4 ? ZERO20 : x < 10 ? RETURN_ADDRESS : sr.pick(HOLDERS).addr;
+    });
+    const refs = slots.map(() => (sr.chance(0.13) ? ZERO32 : w.ref(`sale/${w.sales.length}/${sr.int(1000)}`)));
+    const x = sr.int(100);
+    let keyPart: Uint8Array | undefined;
+    if (x < 6) keyPart = sr.pick([ZERO32, Uint8Array.from([1, ...new Uint8Array(31)])]);
+    else if (x < 14) {
+      const kp = w.purchase([0], ZERO20, 0n).keyPart.slice();
+      w.sales.pop();
+      kp[31] = kp[31]! | 0x80;
+      keyPart = kp;
+    }
+    w.purchase(slots, owners, block, { refs, keyPart });
+  }
+
+  /** What is handed over as the seat book's sales: mostly the right book's, now and then not, or fewer, or at a later block. */
+  seatOptions(): SeatsOptions | null | undefined {
+    const sr = this.sr;
+    const x = sr.int(100);
+    if (x < 7) return null;
+    if (x < 12) return { book: W.book2.addr };
+    if (x < 15) return { book: W.book2.addr, sales: [] };
+    if (x < 18) return { sales: [] };
+    if (x < 24) return { atBlock: this.w.block + this.lastSaleBlock + BigInt(sr.int(5)) };
+    return undefined;
   }
 
   tickets(): TicketV2[] {
@@ -182,8 +298,9 @@ class Gen {
     const limited = w.classes.filter((c) => c.moveMode !== MOVE_MODE.GIFT || c.maxMoves === 0).flatMap((c) => Array.from({ length: c.slotCount }, (_, k) => c.firstSlot + k));
     const openLimited = limited.filter((k) => !taken.has(k));
     const x = r.int(100);
+    const seatedOpen = open.filter((k) => k < 8 || (k >= 10 && k < 12) || (k >= 14 && k < 18));
     const slot =
-      x < 20 && openLimited.length ? r.pick(openLimited) : x < 75 && open.length ? r.pick(open) : x < 88 ? r.int(w.N) : r.pick([w.N, w.N + 1, 0xffffffff]);
+      this.firstHidden && seatedOpen.length && this.sr.chance(0.5) ? this.sr.pick(seatedOpen) : x < 20 && openLimited.length ? r.pick(openLimited) : x < 75 && open.length ? r.pick(open) : x < 88 ? r.int(w.N) : r.pick([w.N, w.N + 1, 0xffffffff]);
     const y = r.int(100);
     const signer =
       y < 45 ? W.witness : y < 60 ? W.witness2 : y < 75 ? (this.key ?? W.issuer) : y < 80 ? W.issuer2 : r.pick([W.stranger, W.delegate, W.holderA]);
@@ -289,6 +406,14 @@ class Gen {
         put(r.pick(Object.values(placed)));
       }
     }
+    // In a seat stream, a batch often carries something for a ticket the book sold: its life is what is under test.
+    const soldNow = tickets.filter((t) => t.saleBlock !== null);
+    for (let k = 0; k < 4; k++) {
+      if (!this.seatMode || !soldNow.length || !this.sr.chance(0.85)) continue;
+      const t = this.sr.pick(soldNow);
+      const owner = this.ownerOf(t);
+      put(this.sr.chance(0.9) ? this.moveEntry(t, owner && this.sr.chance(0.97) ? owner : undefined) : this.orgEntry([t]));
+    }
     return placed;
   }
 
@@ -314,24 +439,34 @@ class Gen {
   build(): void {
     const r = this.r;
     const w = this.w;
+    const seed7 = this.sr.int(1000);
     if (r.chance(0.8)) this.setKey(W.issuer);
     const before = r.chance(0.15) ? 1 + r.int(2) : 0;
-    for (let k = 0; k < before; k++) w.post(W.poster1, [this.claimEntry().entry], this.nextTime());
+    for (let k = 0; k < before; k++) {
+      const nb = this.nextBlock();
+      this.sell(nb);
+      w.post(W.poster1, [this.claimEntry().entry], this.nextTime(), nb);
+    }
     if (r.chance(0.1) && !this.key) this.setKey(W.issuer);
-    w.terms(r.chance(0.9) ? this.validTerms() : this.anyTerms());
+    w.terms(r.chance(this.seatMode ? 0.96 : 0.9) ? this.validTerms() : this.anyTerms());
     if (r.chance(0.05)) w.terms(this.anyTerms());
-    const batches = 3 + r.int(9);
+    const batches = this.seatMode ? 6 + r.int(10) : 3 + r.int(9);
     for (let k = 0; k < batches; k++) {
-      if (r.chance(0.12)) w.terms(this.anyTerms(), w.time);
+      if (this.firstHidden && k === 2 + (seed7 % 3)) w.terms(this.validTerms(), w.time);
+      if (r.chance(this.seatMode ? 0.03 : 0.12)) w.terms(this.anyTerms(), w.time);
+      if (this.seatMode && r.chance(0.05)) w.terms(this.validTerms(), w.time);
       if (r.chance(0.03)) w.terms(this.anyTerms(), w.time);
       if (r.chance(0.06)) this.setKey(this.key === W.issuer ? W.issuer2 : W.issuer);
       if (r.chance(0.03)) w.cancel();
+      const nb = this.nextBlock();
+      this.sell(nb);
       this.readSoFar();
       const p = this.poster();
       const time = this.nextTime();
-      w.post(p.who, this.entries(p.who, p.owner), time);
+      w.post(p.who, this.entries(p.who, p.owner), time, nb);
     }
-    if (r.chance(0.06)) w.terms(this.anyTerms(), w.time);
+    if (r.chance(this.seatMode ? 0.15 : 0.06)) w.terms(this.anyTerms(), w.time);
+    this.sell(w.block, true);
     for (const b of w.batches) {
       const x = r.int(1000);
       if (x < 40) w.markMissing(b.index);
@@ -363,9 +498,9 @@ class Gen {
       const covered = everyone.filter((k) => (posters.includes(k) ? r.chance(0.85) : r.chance(0.5))).map((k) => k.addr);
       const extra = r.chance(0.15);
       const given = (b: { poster: Bytes }) => covered.some((k) => equal(k, b.poster)) || (extra && r.chance(0.3));
-      return readInputV2ToJson(w.input({ covered, hints, claimSecret, batches: given }));
+      return readInputV2ToJson(w.input({ covered, hints, claimSecret, batches: given, seats: this.seatOptions() }));
     }
-    return readInputV2ToJson(w.input({ hints, claimSecret }));
+    return readInputV2ToJson(w.input({ hints, claimSecret, seats: this.seatOptions() }));
   }
 }
 
@@ -384,10 +519,46 @@ function refused(r: Rng, j: any): void {
   else if (j.event.versions.length) j.event.versions = [{ ...j.event.versions[0], fromBatch: j.event.versions[0].fromBatch + 1 }, ...j.event.versions];
 }
 
+/** A refusal about the seat book's side of an input: one change to a whole one. */
+function refusedSeat(r: Rng, j: any): void {
+  const s = j.seats;
+  if (s === null) return;
+  const x = r.int(12);
+  if (x === 0) s.book = s.book.slice(0, -2);
+  else if (x === 1) s.atBlock = "-1";
+  else if (x === 2) s.versionBlocks = s.versionBlocks.slice(1);
+  else if (x === 3 && s.sales.length) s.sales[0].slot = -1;
+  else if (x === 4 && s.sales.length >= 2) [s.sales[0], s.sales[1]] = [s.sales[1], s.sales[0]];
+  else if (x === 5 && s.sales.length >= 2) s.sales[1].slot = s.sales[0].slot;
+  else if (x === 6 && s.sales.length) s.sales[0].owner = s.sales[0].owner.slice(0, -2);
+  else if (x === 7 && j.batches.length) j.batches[0].blockNumber = "-1";
+  else if (x === 8 && j.batches.length >= 2) j.batches[1].blockNumber = (BigInt(j.batches[0].blockNumber) - 1n).toString();
+  else if (x === 9 && s.sales.length) s.sales[s.sales.length - 1].block = (BigInt(s.atBlock) + 1n).toString();
+  else if (x === 10 && s.sales.length >= 2) s.sales[0].block = (BigInt(s.sales[1].block) + 1n).toString();
+  else if (x === 11 && s.versionBlocks.some((v: unknown) => v !== null)) s.versionBlocks = s.versionBlocks.map((v: string | null) => (v === null ? null : (BigInt(v) + 1n).toString()));
+}
+
+/** The stream cut after k batches, as a reader asked at an earlier count would be given it; the sales stay. A version whose
+ * first batch is now past the end has no versionBlock. */
+function truncate(j: any, k: number): void {
+  const keep = j.event.versions.map((v: any) => v.fromBatch <= k);
+  j.count = k;
+  j.batches = j.batches.filter((b: any) => b.index < k);
+  j.event.keys = j.event.keys.filter((x: any) => x.fromBatch <= k);
+  if (j.seats) {
+    const blocks = j.event.versions.map((v: any, i: number) => (v.fromBatch >= k ? null : j.seats.versionBlocks[i]));
+    j.seats.versionBlocks = keep.some(Boolean) ? blocks.filter((_: unknown, i: number) => keep[i]) : blocks;
+  }
+  if (keep.some(Boolean)) j.event.versions = j.event.versions.filter((_: unknown, i: number) => keep[i]);
+}
+
 export function randomStreamV2(seed: number): RandomStreamV2 {
   const g = new Gen(seed);
   g.build();
   const input = g.input();
   if (g.r.chance(0.03)) refused(g.r, input);
+  else if (g.sr.chance(0.05)) refusedSeat(g.sr, input);
+  else if (g.sr.chance(0.06) && (input as any).count > 0) truncate(input, g.sr.int((input as any).count));
+  else if (g.sr.chance(0.05) && (input as any).event.versions[0].fromBatch > 0) truncate(input, (input as any).event.versions[0].fromBatch - 1);
   return { name: g.w.name, input };
 }

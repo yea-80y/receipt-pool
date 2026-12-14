@@ -2,6 +2,7 @@
 // with its poster. Deterministic: every hidden key is drawn from keccak256 over a public label and a counter, and
 // every filler entry is derived from a label. Every key here is a TEST key: never use one for anything real.
 
+import { x25519 } from "@noble/curves/ed25519.js";
 import {
   BATCH_ENTRIES,
   BATCH_SIZE,
@@ -16,7 +17,11 @@ import {
   chunkAddress,
   claimKeyOf,
   classRoot,
+  H,
+  addr,
+  b32,
   concat,
+  domain,
   emptyTermsV2,
   encodeTermsV2,
   entryDigest,
@@ -35,6 +40,8 @@ import {
   type PosterBatch,
   type ReadInputV2,
   type RegistryVersion,
+  type SeatSale,
+  type SeatSalesInput,
   type TermsV2,
   type TermsV2Class,
 } from "../../src/index.ts";
@@ -49,7 +56,45 @@ export const W = {
   poster3: testKey("v2/poster-3"),
   witness: testKey("v2/witness-1"),
   witness2: testKey("v2/witness-2"),
+  /** The address of a seat book (a test one) and of another one. */
+  book: testKey("v2/seat-book"),
+  book2: testKey("v2/seat-book-2"),
 };
+
+/**
+ * The class table of a world with a seat book: seats 0-7 (class 1), 10-11 (class 3) and 14-17 (class 5) are sold
+ * through the book, 8-9 (class 2) and 12-13 (class 4) by hidden claim. Slots 18-23 are in no class.
+ */
+export const SEAT_CLASSES: TermsV2Class[] = [
+  { id: 1, moveMode: MOVE_MODE.GIFT, maxMoves: 2, payMode: PAY_MODE.SEAT_BOOK, firstSlot: 0, slotCount: 8 },
+  { id: 2, moveMode: MOVE_MODE.EXCHANGE_ONLY, maxMoves: 3, payMode: PAY_MODE.HIDDEN_CLAIM, firstSlot: 8, slotCount: 2 },
+  { id: 3, moveMode: MOVE_MODE.LOCKED, maxMoves: 0, payMode: PAY_MODE.SEAT_BOOK, firstSlot: 10, slotCount: 2 },
+  { id: 4, moveMode: MOVE_MODE.GIFT, maxMoves: 0, payMode: PAY_MODE.HIDDEN_CLAIM, firstSlot: 12, slotCount: 2 },
+  { id: 5, moveMode: MOVE_MODE.GIFT, maxMoves: 3, payMode: PAY_MODE.SEAT_BOOK, firstSlot: 14, slotCount: 4 },
+];
+/** First slots of the seat classes: seat (class 1), hidden (class 2), lockedSeat (3), hidden4 (4), five (5). */
+export const SEAT = { seat: 0, seat2: 1, hidden: 8, lockedSeat: 10, hidden4: 12, five: 14, noClass: 18 };
+
+/** A purchase as the buyer's device holds it: the key part it sent, its private half, the ticket secret per seat. */
+export interface Bought {
+  keyPart: Bytes;
+  scalar: Bytes;
+  secrets: Map<number, Bytes>;
+  sales: SeatSale[];
+  /** What a move or a void needs of a ticket (`{ secret }`) for a seat of this purchase. */
+  ticket(slot: number): { slot: number; secret: Bytes; tag: Bytes };
+}
+
+export interface SeatsOptions {
+  /** The book the sales were read from (default: the world's). */
+  book?: Bytes;
+  /** The block they were read at (default: the highest block of any batch or sale). */
+  atBlock?: bigint;
+  /** The sales handed over (default: every sale this world made). */
+  sales?: SeatSale[];
+  /** Replace the computed versionBlocks. */
+  versionBlocks?: (bigint | null)[];
+}
 
 /** The class table every case and stream uses unless it says otherwise. Slots 18-23 are in no class. */
 export const N_DEFAULT = 24;
@@ -106,6 +151,9 @@ export class WorldV2 {
   cancelled = false;
   cancelledFromBatch = 0;
   time = T0;
+  /** Every sale this world's book recorded, in the book's order. */
+  sales: SeatSale[] = [];
+  private lastBlock = 0n;
   private counter = 0;
   private missing = new Set<number>();
   private replaced = new Map<number, Bytes>();
@@ -174,7 +222,7 @@ export class WorldV2 {
   }
 
   /** Posts one batch by `poster`. A list puts its entries at places 1, 2, ...; a record names the places. */
-  post(poster: TestKey | Bytes, placed: Record<number, Bytes> | Bytes[] = [], time?: bigint): number {
+  post(poster: TestKey | Bytes, placed: Record<number, Bytes> | Bytes[] = [], time?: bigint, block?: bigint): number {
     const index = this.count;
     this.time = time ?? this.time + WINDOW;
     const map: Record<number, Bytes> = Array.isArray(placed) ? Object.fromEntries(placed.map((e, k) => [k + 1, e])) : placed;
@@ -182,8 +230,55 @@ export class WorldV2 {
     for (let k = 0; k < BATCH_ENTRIES; k++) entries.push(map[k] ?? fillerFor(`v2/${this.name}/${index}/${k}`));
     const payload = buildBatch(entries);
     const who = poster instanceof Uint8Array ? poster : poster.addr;
-    this.batches.push({ index, root: chunkAddress(payload), poster: who, time: this.time, blockNumber: BigInt(index + 1), payload });
+    this.lastBlock = block ?? this.lastBlock + 1n;
+    this.batches.push({ index, root: chunkAddress(payload), poster: who, time: this.time, blockNumber: this.lastBlock, payload });
     return index;
+  }
+
+  /** The block of the batch posted last (0 before any): the next post lands one block later unless it names its own. */
+  get block(): bigint {
+    return this.lastBlock;
+  }
+
+  /**
+   * One purchase through the seat book at `block`: `slots` bought together under one key part, each for the owner
+   * given (one owner for all, or one per seat). The buyer's device keeps the private half and so can work out each
+   * seat's ticket secret itself; this is written here from the rule's text, not taken from the library.
+   */
+  purchase(slots: number[], owners: Bytes | Bytes[], block: bigint, o: { refs?: Bytes[]; keyPart?: Bytes; scalar?: Bytes } = {}): Bought {
+    const scalar = o.scalar ?? testBytes32(`v2/${this.name}/buyer/${this.counter++}`);
+    const clean = x25519.getPublicKey(scalar);
+    const keyPart = o.keyPart ?? clean;
+    const s = x25519.getSharedSecret(scalar, this.claimKey.public);
+    const secrets = new Map<number, Bytes>();
+    const made: SeatSale[] = [];
+    slots.forEach((slot, k) => {
+      const owner = owners instanceof Uint8Array ? owners : owners[k]!;
+      const sale: SeatSale = { index: this.sales.length, slot, block, owner, ref: o.refs?.[k] ?? this.ref(`sale/${this.sales.length}`), keyPart };
+      this.sales.push(sale);
+      made.push(sale);
+      secrets.set(slot, H(domain("sb-secret"), u256w(CTX.chainId), addr(CTX.pool), b32(this.eventKey), addr(this.seatBook), b32(s), b32(keyPart), u32w(slot)));
+    });
+    return { keyPart, scalar, secrets, sales: made, ticket: (slot) => ({ slot, secret: secrets.get(slot)!, tag: keyPart }) };
+  }
+
+  /** A sale as written (no key, no secret): any field of it may be wrong. */
+  rawSale(slot: number, owner: Bytes, ref: Bytes, keyPart: Bytes, block: bigint): SeatSale {
+    const sale = { index: this.sales.length, slot, block, owner, ref, keyPart };
+    this.sales.push(sale);
+    return sale;
+  }
+
+  /** The `seats` of a read: the book, the block it was read at, versionBlocks as the rule computes them, the sales. */
+  seatsInput(count: number, o: SeatsOptions = {}): SeatSalesInput {
+    const sales = o.sales ?? this.sales;
+    const top = [...this.batches.map((b) => b.blockNumber), ...sales.map((s) => s.block)].reduce((a, b) => (b > a ? b : a), 0n);
+    return {
+      book: o.book ?? this.seatBook,
+      atBlock: o.atBlock ?? top,
+      versionBlocks: o.versionBlocks ?? this.versions.map((v) => (v.fromBatch >= count ? null : this.batches[v.fromBatch]!.blockNumber)),
+      sales: sales.map((s) => ({ ...s })),
+    };
   }
 
   /** The reader cannot get this batch's bytes. */
@@ -273,8 +368,16 @@ export class WorldV2 {
     return fillerFor(`v2/${this.name}/extra/${label}`);
   }
 
-  input(o: { covered?: Bytes[] | null; hints?: Set<string> | null; claimSecret?: Bytes; batches?: (b: PosterBatch) => boolean; count?: number } = {}): ReadInputV2 {
+  /**
+   * The input of a read. `seats`: undefined gives the world's own sales when it has a seat book and nothing when it
+   * has none; null gives nothing; options change what is handed over.
+   */
+  input(
+    o: { covered?: Bytes[] | null; hints?: Set<string> | null; claimSecret?: Bytes; batches?: (b: PosterBatch) => boolean; count?: number; seats?: SeatsOptions | null } = {},
+  ): ReadInputV2 {
     const keep = o.batches ?? (() => true);
+    const count = o.count ?? this.count;
+    const hasBook = this.seatBook.some((x) => x !== 0);
     return {
       event: {
         chainId: CTX.chainId,
@@ -287,7 +390,7 @@ export class WorldV2 {
         versions: this.versions.map((v) => ({ ...v })),
         keys: this.keys.map((k) => ({ ...k })),
       },
-      count: o.count ?? this.count,
+      count,
       batches: this.batches.filter(keep).map((b) => ({
         index: b.index,
         root: b.root,
@@ -299,7 +402,15 @@ export class WorldV2 {
       covered: o.covered === undefined ? null : o.covered,
       claimSecret: o.claimSecret ?? this.claimKey.secret,
       hints: o.hints === undefined ? null : o.hints,
-      seats: null,
+      seats: o.seats === null || (o.seats === undefined && !hasBook) ? null : this.seatsInput(count, o.seats ?? {}),
     };
   }
+}
+
+const u256w = (v: bigint) => uintBEword(v);
+const u32w = (v: number) => uintBEword(BigInt(v));
+function uintBEword(v: bigint): Bytes {
+  const out = new Uint8Array(32);
+  for (let k = 31; k >= 0 && v > 0n; k--, v >>= 8n) out[k] = Number(v & 0xffn);
+  return out;
 }

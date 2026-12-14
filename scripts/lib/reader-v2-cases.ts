@@ -21,6 +21,7 @@ import {
 import { DAY, T0, WINDOW, testBytes32 } from "./fixtures.ts";
 import { readInputV2FromJson, readInputV2ToJson, readResultV2ToJson } from "./json-v2.ts";
 import type { J } from "./json.ts";
+import { CaseFailure, expect, seatCases, seatThrowCases, type Built, type Case, type ThrowCase } from "./reader-v2-seat-cases.ts";
 import { CUTOFF, SLOT, W, WITNESS2_UNTIL, WorldV2, type Sealed } from "./world-v2.ts";
 
 const ZERO20 = new Uint8Array(20);
@@ -28,29 +29,6 @@ const ZERO32 = new Uint8Array(32);
 const A = W.holderA;
 const B = W.holderB;
 const C = W.holderC;
-
-interface Built {
-  input: ReadInputV2;
-  check: (r: ReadResultV2) => void;
-}
-
-interface Case {
-  name: string;
-  about: string;
-  run: () => Built;
-}
-
-interface ThrowCase {
-  name: string;
-  about: string;
-  input: () => J;
-}
-
-class CaseFailure extends Error {}
-
-function expect(ok: boolean, what: string): void {
-  if (!ok) throw new CaseFailure(what);
-}
 
 const ticket = (r: ReadResultV2, slot: number): TicketV2 | undefined => r.tickets.find((t) => t.slot === slot);
 
@@ -91,7 +69,7 @@ function withTicket(name: string, slot: number = SLOT.gift, owner: Bytes = A.add
 const P1 = W.poster1;
 const hex = (b: Bytes) => toHex(b);
 
-export const readerV2Cases: Case[] = [
+const baseCases: Case[] = [
   // ------------------------------------------------------------------ the first claim
   {
     name: "claim/by-witness",
@@ -263,15 +241,36 @@ export const readerV2Cases: Case[] = [
   },
   {
     name: "claim/seat-book-class",
-    about: "payMode 2 (the seat book) is not read by this build: the class is unsupported from that version, its ticket is no longer judged",
+    about: "payMode 2 (the seat book) is read: a class turned to it is not unsupported, its ticket is still judged, and a hidden claim of one of its slots fails",
     run: () => {
-      // The world's class root pins the seat book from the start; the second version only turns a class to it.
+      // The world's class root pins the seat book from the start; the second version turns a class to it.
       const w = new WorldV2("claim/seat-book-class", { seatBook: W.stranger.addr });
       w.setKey(W.issuer);
       w.terms(w.termsV2());
       const c = w.claim(0, A.addr, W.witness);
       w.post(P1, [c.entry]);
       w.terms(w.termsV2({}, { 1: { payMode: PAY_MODE.SEAT_BOOK } }));
+      w.post(P1, [w.claim(1, A.addr, W.witness).entry, w.move(c, { n: 0, v: 0 }, B.addr, A), w.voidE(c, 0, W.issuer)]);
+      w.post(A, [w.move(c, { n: 0, v: 0 }, B.addr, A)]);
+      return {
+        input: w.input({ seats: null }),
+        check: (r) => {
+          expect(r.unsupportedClasses.length === 0 && same(slots(r), [0]), "no unsupported class, the claim of slot 1 fails");
+          expect(same(rules(r), ["0:1:0:claim", "1:2:0:move", "1:3:0:void"]), `rules ${rules(r)}`);
+          status(r, 0, "void", { n: 1, v: 0 });
+          expect(r.missingFrom === null && r.needSeatBook !== null && !r.settled, "the book is asked for: no sales were handed over");
+        },
+      };
+    },
+  },
+  {
+    name: "claim/pay-mode-3",
+    about: "a class given a pay mode the reader does not read (3) is unsupported from that version: its ticket is no longer judged, a claim of its slots fails",
+    run: () => {
+      const w = std("claim/pay-mode-3");
+      const c = w.claim(0, A.addr, W.witness);
+      w.post(P1, [c.entry]);
+      w.terms(w.termsV2({}, { 1: { payMode: 3 } }));
       w.post(P1, [w.claim(1, A.addr, W.witness).entry, w.move(c, { n: 0, v: 0 }, B.addr, A), w.voidE(c, 0, W.issuer)]);
       w.post(A, [w.move(c, { n: 0, v: 0 }, B.addr, A)]);
       w.markMissing(2);
@@ -1153,6 +1152,8 @@ export const readerV2Cases: Case[] = [
   },
 ];
 
+export const readerV2Cases: Case[] = [...baseCases, ...seatCases];
+
 /** Inputs the rule refuses, in both languages. Each is the JSON form, so a case can hold what the types cannot. */
 function baseJson(name: string, covered: boolean): any {
   const w = std(name);
@@ -1162,7 +1163,7 @@ function baseJson(name: string, covered: boolean): any {
   return readInputV2ToJson(w.input(covered ? { covered: [] } : {}));
 }
 
-export const readerV2ThrowCases: ThrowCase[] = [
+const baseThrowCases: ThrowCase[] = [
   { name: "refuse/count-negative", about: "count -1", input: () => ({ ...baseJson("refuse/1", true), count: -1, batches: [] }) },
   { name: "refuse/count-fraction", about: "count 2.5", input: () => ({ ...baseJson("refuse/2", true), count: 2.5, batches: [] }) },
   { name: "refuse/no-version", about: "no terms version", input: () => { const j = baseJson("refuse/3", false); j.event.versions = []; return j; } },
@@ -1195,6 +1196,8 @@ export const readerV2ThrowCases: ThrowCase[] = [
   { name: "refuse/gap", about: "covered null and batch 1 not given", input: () => { const j = baseJson("refuse/9", false); j.batches = [j.batches[0], j.batches[2]]; return j; } },
   { name: "refuse/short", about: "covered null and the last batch not given", input: () => { const j = baseJson("refuse/10", false); j.batches = j.batches.slice(0, 2); return j; } },
 ];
+
+export const readerV2ThrowCases: ThrowCase[] = [...baseThrowCases, ...seatThrowCases];
 
 const NOTE =
   "Receipt Pool schema 2 reader-rule test vectors. Every key here is a TEST key derived from a public label; never use one for anything real.";

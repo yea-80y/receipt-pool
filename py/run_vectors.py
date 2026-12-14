@@ -13,7 +13,7 @@ from receipt_pool.eip712 import paid_digest, paid_struct_hash, post_digest, post
 from receipt_pool.elligator import (ed_decode, ed_encode, ed_order_dividing_8, hidden_key_pair, reveal_public,
                                     torsion)
 from receipt_pool.reader import domain_separator
-from receipt_pool.reader_v2 import read_v2
+from receipt_pool.reader_v2 import read_v2, sale_secret
 from receipt_pool.secp256k1 import address_of
 from receipt_pool.x25519 import public_key, shared_secret, x25519
 from receipt_pool.classes import (check_class_table, class_of_slot, class_root, decode_class_table,
@@ -306,6 +306,13 @@ def main():
         except ValueError:  # InputError is a ValueError, and so is a malformed field
             refused = True
         tally.check("reader-v2.json", case["name"], refused, "accepted an input the rule refuses")
+
+    for c in load("seat-secret.json")["cases"]:
+        got = sale_secret(int(c["chainId"]), hexb(c["pool"]), hexb(c["eventKey"]), hexb(c["book"]), hexb(c["claimSecret"]),
+                          hexb(c["keyPart"]), c["slot"])
+        want = c["secret"]
+        tally.check("seat-secret.json", c["name"], (got is None and want is None) or (got is not None and "0x" + got.hex() == want),
+                    "got " + ("none" if got is None else "0x" + got.hex()))
 
     for case in load("reader.json")["cases"]:
         got = read(case["input"])
