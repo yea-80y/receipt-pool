@@ -6,6 +6,10 @@
 // the ticket's secret comes out of that claim. And a reader no longer reads the whole stream: a batch counts for an
 // event only by who posted it, so a reader fetches the batches of the event's posters and of the keys that own its
 // tickets, and nothing else.
+//
+// A class sold through a seat book (pay mode 2) has no hidden claims: the book's record of a sale is the first claim
+// of that slot. A sale recorded in block B takes its place in the stream after every batch of block B or earlier
+// and before any later batch, and is judged once, under the terms version in force at that place.
 
 import { x25519 } from "@noble/curves/ed25519.js";
 import { assertLength, equal, isZero, toHex, type Bytes } from "./bytes.ts";
@@ -19,6 +23,7 @@ import { holderTag, orgTag, type StreamContext } from "./tags.ts";
 import { MOVE_MODE, SCOPE, delegateLimit } from "./terms.ts";
 import { CLAIM_KEY_X25519, PAY_MODE, checkTermsV2, type TermsV2, type TermsV2Class, type TermsV2Verdict } from "./terms-v2.ts";
 import type { AccountKey, EventSnapshot, RegistryVersion, RuleName, SlotState } from "./reader.ts";
+import { seatSecret, type SeatSale } from "./seat-sale.ts";
 
 /**
  * How many batches of a ticket's owner are read for one state of that ticket without finding an entry that applies
@@ -33,8 +38,26 @@ export interface PosterBatch {
   root: Bytes;
   poster: Bytes;
   time: bigint;
+  /** The block the batch landed in, from its record. Seat sales are placed among batches by it and by nothing else. */
+  blockNumber: bigint;
   /** The 4,000 bytes, or null when the reader does not have them. Needed only when the batch counts. */
   payload: Bytes | null;
+}
+
+/** The seat book's sales of one event, read at one block. */
+export interface SeatSalesInput {
+  /** The book the sales were read from. A version that names another book takes no sale from this one. */
+  book: Bytes;
+  /** The block the sales, the snapshot and `count` were read at: every sale up to it is in `sales`. */
+  atBlock: bigint;
+  /**
+   * For each version of `event.versions`, in order: the block of the batch just before its `fromBatch` (stream
+   * index fromBatch - 1), or null when fromBatch is 0. A version is in force for a sale exactly when that batch is
+   * in the sale's block or an earlier one.
+   */
+  versionBlocks: (bigint | null)[];
+  /** In (block, slot) order, at most one a slot: a book sells a seat once. */
+  sales: SeatSale[];
 }
 
 export interface ReadInputV2 {
@@ -53,6 +76,46 @@ export interface ReadInputV2 {
   claimSecret: Bytes;
   /** Hex tags to try as first claims; null = try every entry of every batch of a poster (the settling search). */
   hints: Set<string> | null;
+  /**
+   * The seat book's sales, or null when they were not read. An event with a seat-book class needs them: without,
+   * the read says which book to ask (`needSeatBook`) and is not settled.
+   */
+  seats: SeatSalesInput | null;
+}
+
+/**
+ * What became of one sale, the first reason that holds, in this order:
+ * not-read          at or past the place where the read stops; a later read may judge it
+ * version-invalid   the version in force at its place is not VALID
+ * other-book        that version names another seat book
+ * no-class          the slot is in no class
+ * class-unsupported the slot's class is unsupported by this reader at its place
+ * not-seated        the slot's class is not sold through a seat book in that version
+ * slot-claimed      the slot already has a first claim
+ * bad-owner         the owner is zero or the return address
+ * bad-ref           the ref is zero
+ * no-secret         the key part and the claim key give no shared secret
+ * ticket            it is the first claim of its slot
+ * Every verdict but `ticket` and `not-read` is final: the book will not sell the seat again, so the slot stays
+ * unclaimed for good.
+ */
+export type SaleVerdict =
+  | "not-read"
+  | "version-invalid"
+  | "other-book"
+  | "no-class"
+  | "class-unsupported"
+  | "not-seated"
+  | "slot-claimed"
+  | "bad-owner"
+  | "bad-ref"
+  | "no-secret"
+  | "ticket";
+
+export interface SaleResult {
+  slot: number;
+  block: bigint;
+  verdict: SaleVerdict;
 }
 
 export interface TicketV2 {
@@ -60,10 +123,14 @@ export interface TicketV2 {
   classId: number;
   /** The ticket's secret: every later tag and entry of the slot is made under it. */
   secret: Bytes;
-  /** The tag of the first claim, and the batch and place it was found at. */
+  /**
+   * A hidden claim: its tag, and the batch and place it was found at (`saleBlock` null). A seat sale: the sale's key
+   * part and its block (`claimBatch` and `claimPlace` null).
+   */
   claimTag: Bytes;
-  claimBatch: number;
-  claimPlace: number;
+  claimBatch: number | null;
+  claimPlace: number | null;
+  saleBlock: bigint | null;
   ref: Bytes;
   state: SlotState;
   /** Set when the slot's class has a pay mode this reader does not read, from that batch on: the state is not judged. */
@@ -99,12 +166,21 @@ export interface ReadResultV2 {
   cancelledFromBatch: number;
   /** Every slot with a first claim, in slot order. A slot not here is unclaimed. */
   tickets: TicketV2[];
+  /** Entries of batches that applied, in stream order. A seat sale is not an entry: see `sales`. */
   applied: AppliedV2[];
+  /** One per sale given, in the order given. Empty when no sales were given. */
+  sales: SaleResult[];
+  /**
+   * Set when no sales were given and a valid version the read reached has a class sold through a seat book: the book
+   * that version names. Read its sales and read again.
+   */
+  needSeatBook: Bytes | null;
   /** How many entries were tried as first claims (the costly step). */
   tried: number;
   /**
-   * true only when every batch that counts was read whole and every entry of the posters' batches was tried as a
-   * claim: each slot's first claim is known. A read with hints, a missing batch or a key still to fetch is provisional.
+   * true only when every batch that counts was read whole, every entry of the posters' batches was tried as a
+   * claim and the seat book's sales (if the event has one) were given: each slot's first claim is known. A read
+   * with hints, a missing batch, a key still to fetch or sales still to read is provisional.
    */
   settled: boolean;
 }
@@ -140,8 +216,8 @@ function keyAt(keys: AccountKey[], b: number): Bytes | null {
 const classOf = (t: TermsV2, slot: number): TermsV2Class | undefined =>
   t.classes.find((c) => c.firstSlot <= slot && slot < c.firstSlot + c.slotCount);
 
-/** The pay modes whose first claims this reader finds. A seat book's sale records are not read by it. */
-const readsPayMode = (m: number) => m === PAY_MODE.HIDDEN_CLAIM;
+/** The pay modes whose first claims this reader finds: a hidden claim in a batch, and a seat book's sale record. */
+const readsPayMode = (m: number) => m === PAY_MODE.HIDDEN_CLAIM || m === PAY_MODE.SEAT_BOOK;
 
 function witnessAuthorises(t: TermsV2, signer: Bytes, time: bigint, slot: number): boolean {
   return t.witnesses.some(
@@ -248,12 +324,62 @@ function validateInput(input: ReadInputV2): void {
   if (input.hints !== null) {
     for (const h of input.hints) if (!/^0x[0-9a-f]{64}$/.test(h)) throw new Error("a hint is not a 32-byte tag in lower-case hex");
   }
+  const blockNumber = (n: bigint, what: string) => {
+    if (typeof n !== "bigint" || n < 0n) throw new Error(`${what} is not a block number`);
+  };
   let last = -1;
+  let lastBlock = 0n;
   for (const b of batches) {
     if (!Number.isInteger(b.index) || b.index <= last || b.index >= count) throw new Error(`batch ${b.index} is out of order or range`);
     assertLength(b.root, 32, "batch root");
     assertLength(b.poster, 20, "batch poster");
+    blockNumber(b.blockNumber, `batch ${b.index}'s block`);
+    // A later batch is never in an earlier block: the stream numbers batches as they land.
+    if (b.blockNumber < lastBlock) throw new Error(`batch ${b.index} is in an earlier block than the batch before it`);
     last = b.index;
+    lastBlock = b.blockNumber;
+  }
+  const seats = input.seats;
+  if (seats !== null) {
+    assertLength(seats.book, 20, "seat book");
+    blockNumber(seats.atBlock, "atBlock");
+    if (lastBlock > seats.atBlock) throw new Error("a batch is in a block after atBlock");
+    if (seats.versionBlocks.length !== event.versions.length) throw new Error("versionBlocks must hold one entry a version");
+    let before = 0n;
+    for (const [k, v] of event.versions.entries()) {
+      const vb = seats.versionBlocks[k]!;
+      // The batch before fromBatch does not exist at fromBatch 0, nor past the stream's end.
+      if (v.fromBatch === 0 || v.fromBatch > count) {
+        if (vb !== null) throw new Error(`version ${k} has no batch before it: its block must be null`);
+        continue;
+      }
+      if (vb === null) throw new Error(`version ${k} needs the block of the batch before it`);
+      blockNumber(vb, `version ${k}'s block`);
+      if (vb < before || vb > seats.atBlock) throw new Error(`version ${k}'s block is out of order or after atBlock`);
+      before = vb;
+      // It must fit the batches given: those before fromBatch are in that block or earlier, the rest in it or later.
+      for (const b of batches) {
+        if (b.index === v.fromBatch - 1 ? b.blockNumber !== vb : b.index < v.fromBatch ? b.blockNumber > vb : b.blockNumber < vb) {
+          throw new Error(`version ${k}'s block does not fit batch ${b.index}`);
+        }
+      }
+    }
+    let prev: SeatSale | null = null;
+    const sold = new Set<number>();
+    for (const s of seats.sales) {
+      if (!Number.isInteger(s.slot) || s.slot < 0 || s.slot > UINT32_MAX) throw new Error("a sale's slot is not a uint32");
+      blockNumber(s.block, `the block of the sale of seat ${s.slot}`);
+      if (s.block > seats.atBlock) throw new Error(`the sale of seat ${s.slot} is after atBlock`);
+      assertLength(s.owner, 20, "sale owner");
+      assertLength(s.ref, 32, "sale ref");
+      assertLength(s.keyPart, 32, "sale key part");
+      if (prev !== null && (s.block < prev.block || (s.block === prev.block && s.slot <= prev.slot))) {
+        throw new Error("sales are not in (block, slot) order");
+      }
+      if (sold.has(s.slot)) throw new Error(`seat ${s.slot} is sold twice`);
+      sold.add(s.slot);
+      prev = s;
+    }
   }
   if (input.covered === null) {
     const start = event.versions[0]!.fromBatch;
@@ -301,12 +427,19 @@ export function readEventV2(input: ReadInputV2): ReadResultV2 {
   }
   // A class is unsupported from the first VALID version in which its pay mode is one this reader does not read.
   const classUnsupportedFrom = new Map<number, number>();
-  for (const v of versions) {
+  /** The same, as the index of that version: a sale is placed among versions, not among batch numbers. */
+  const classUnsupportedVersion = new Map<number, number>();
+  for (const [j, v] of versions.entries()) {
     if (v.verdict.verdict !== "valid") continue;
     for (const cl of v.verdict.terms.classes) {
-      if (!readsPayMode(cl.payMode) && !classUnsupportedFrom.has(cl.id)) classUnsupportedFrom.set(cl.id, v.version.fromBatch);
+      if (!readsPayMode(cl.payMode) && !classUnsupportedFrom.has(cl.id)) {
+        classUnsupportedFrom.set(cl.id, v.version.fromBatch);
+        classUnsupportedVersion.set(cl.id, j);
+      }
     }
   }
+  // The first version at which the read stops (a format or a claim key this reader does not have), as an index.
+  const stopVersion = versions.findIndex((v) => v.verdict.verdict === "unsupported" || !v.claimKeyKnown);
 
   // Coverage: which keys' batches the read needs, and from which batch a missing one leaves it open.
   const coveredSet = input.covered === null ? null : new Set(input.covered.map(toHex));
@@ -400,7 +533,73 @@ export function readEventV2(input: ReadInputV2): ReadResultV2 {
   if (claimKeyUnknownFrom !== null) stopAt = Math.min(stopAt, claimKeyUnknownFrom);
   let missingFrom: number | null = null;
 
+  // Seat sales. A sale of block B stands after every batch of block B or earlier and before any later batch; one
+  // made before the event's first version stands at the event's start.
+  const seats = input.seats;
+  const sales = seats === null ? [] : seats.sales;
+  const saleVerdicts: SaleVerdict[] = sales.map(() => "not-read");
+  /** Version j is in force for a sale of block B when the batch before its fromBatch is in block B or earlier. */
+  const inForceFor = (j: number, B: bigint): boolean => {
+    if (event.versions[j]!.fromBatch <= start) return true;
+    const vb = seats!.versionBlocks[j]!;
+    return vb !== null && vb <= B;
+  };
+  /** Judges one sale, once. `after` is the last batch given that stands before it (start - 1 when none does). */
+  const judgeSale = (s: SeatSale, after: number): SaleVerdict => {
+    if (stopVersion !== -1 && inForceFor(stopVersion, s.block)) return "not-read";
+    let j = 0;
+    for (let k = 1; k < versions.length; k++) if (inForceFor(k, s.block)) j = k;
+    const vinfo = versions[j]!;
+    if (vinfo.verdict.verdict !== "valid") return "version-invalid";
+    const terms = vinfo.verdict.terms;
+    if (!equal(terms.seatBook, seats!.book)) return "other-book";
+    const cls = classOf(terms, s.slot);
+    if (!cls) return "no-class";
+    const unsupported = classUnsupportedVersion.get(cls.id);
+    if (unsupported !== undefined && inForceFor(unsupported, s.block)) return "class-unsupported";
+    if (cls.payMode !== PAY_MODE.SEAT_BOOK) return "not-seated";
+    if (tickets.has(s.slot)) return "slot-claimed";
+    if (isZero(s.owner) || equal(s.owner, RETURN_ADDRESS)) return "bad-owner";
+    if (isZero(s.ref)) return "bad-ref";
+    const secret = seatSecret(ctx, event.eventKey, seats!.book, s.slot, s.keyPart, input.claimSecret, s.keyPart);
+    if (!secret) return "no-secret";
+    const t: Ticket = {
+      slot: s.slot,
+      classId: cls.id,
+      secret,
+      claimTag: s.keyPart,
+      claimBatch: null,
+      claimPlace: null,
+      saleBlock: s.block,
+      ref: s.ref,
+      state: { n: 0, v: 0, status: "unclaimed", owner: ZERO_ADDRESS, flags: 0 },
+      unsupportedFrom: null,
+      lastTouch: null,
+      holderKey: null,
+      orgKey: null,
+      misses: 0,
+    };
+    tickets.set(s.slot, t);
+    // The buyer's own batches count from the batch after the last one that stands before the sale.
+    setState(t, { n: 0, v: 0, status: "owned", owner: s.owner, flags: 0 }, after);
+    return "ticket";
+  };
+  // With the event's start past the stream's end, no sale has reached its place yet.
+  const salesAreRead = seats !== null && start <= count;
+  let nextSale = 0;
+  let lastGiven = start - 1;
+  /** Judges every sale not yet judged whose block is before `block` (null: every one left). */
+  const judgeSalesBefore = (block: bigint | null) => {
+    while (nextSale < sales.length && (block === null || sales[nextSale]!.block < block)) {
+      saleVerdicts[nextSale] = judgeSale(sales[nextSale]!, lastGiven);
+      nextSale++;
+    }
+  };
+
   for (const batch of input.batches) {
+    // Before anything is decided about this batch: whether it counts as an owner's batch depends on who owns what.
+    if (salesAreRead) judgeSalesBefore(batch.blockNumber);
+    lastGiven = Math.max(lastGiven, batch.index);
     if (batch.index < start) continue;
     if (batch.index >= stopAt) break;
     const vinfo = versions[versionAt(event.versions, batch.index)]!;
@@ -490,6 +689,7 @@ export function readEventV2(input: ReadInputV2): ReadResultV2 {
         claimTag: c.tag,
         claimBatch: batch.index,
         claimPlace: place,
+        saleBlock: null,
         ref: c.ref,
         state: { n: 0, v: 0, status: "unclaimed", owner: ZERO_ADDRESS, flags: 0 },
         unsupportedFrom: null,
@@ -505,6 +705,23 @@ export function readEventV2(input: ReadInputV2): ReadResultV2 {
     }
   }
 
+  // The sales after the last batch given: in force at once, with no batch to wait for. After a missing batch
+  // nothing more is judged: the sales left stay "not-read".
+  if (salesAreRead && missingFrom === null) judgeSalesBefore(null);
+
+  // No sales given: does the event have a class sold through a seat book, in a version the read reached?
+  let needSeatBook: Bytes | null = null;
+  if (seats === null) {
+    for (const [j, v] of versions.entries()) {
+      if (stopVersion !== -1 && j >= stopVersion) break;
+      if (v.verdict.verdict !== "valid") continue;
+      if (v.verdict.terms.classes.some((c) => c.payMode === PAY_MODE.SEAT_BOOK)) {
+        needSeatBook = v.verdict.terms.seatBook;
+        break;
+      }
+    }
+  }
+
   const needPosters = [...need.keys()].sort().map((h) => need.get(h)!);
   const out: TicketV2[] = [...tickets.values()]
     .sort((a, b) => a.slot - b.slot)
@@ -515,6 +732,7 @@ export function readEventV2(input: ReadInputV2): ReadResultV2 {
       claimTag: t.claimTag,
       claimBatch: t.claimBatch,
       claimPlace: t.claimPlace,
+      saleBlock: t.saleBlock,
       ref: t.ref,
       state: t.state,
       unsupportedFrom: classUnsupportedFrom.get(t.classId) ?? null,
@@ -534,7 +752,10 @@ export function readEventV2(input: ReadInputV2): ReadResultV2 {
     cancelledFromBatch: event.cancelledFromBatch,
     tickets: out,
     applied,
+    sales: sales.map((s, k) => ({ slot: s.slot, block: s.block, verdict: saleVerdicts[k]! })),
+    needSeatBook,
     tried,
-    settled: input.hints === null && missingFrom === null && claimKeyUnknownFrom === null && needPosters.length === 0,
+    settled:
+      input.hints === null && missingFrom === null && claimKeyUnknownFrom === null && needPosters.length === 0 && needSeatBook === null,
   };
 }

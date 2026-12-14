@@ -32,6 +32,8 @@ export const DOM = {
   hcKs: domain("hc-ks"),
   hcMac: domain("hc-mac"),
   hcSecret: domain("hc-secret"),
+  // The ticket secret of a seat sold through a seat book.
+  sbSecret: domain("sb-secret"),
 } as const;
 
 /**

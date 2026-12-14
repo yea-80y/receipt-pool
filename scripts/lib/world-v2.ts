@@ -177,7 +177,7 @@ export class WorldV2 {
     for (let k = 0; k < BATCH_ENTRIES; k++) entries.push(map[k] ?? fillerFor(`v2/${this.name}/${index}/${k}`));
     const payload = buildBatch(entries);
     const who = poster instanceof Uint8Array ? poster : poster.addr;
-    this.batches.push({ index, root: chunkAddress(payload), poster: who, time: this.time, payload });
+    this.batches.push({ index, root: chunkAddress(payload), poster: who, time: this.time, blockNumber: BigInt(index + 1), payload });
     return index;
   }
 
@@ -288,11 +288,13 @@ export class WorldV2 {
         root: b.root,
         poster: b.poster,
         time: b.time,
+        blockNumber: b.blockNumber,
         payload: this.missing.has(b.index) ? null : (this.replaced.get(b.index) ?? b.payload),
       })),
       covered: o.covered === undefined ? null : o.covered,
       claimSecret: o.claimSecret ?? this.claimKey.secret,
       hints: o.hints === undefined ? null : o.hints,
+      seats: null,
     };
   }
 }

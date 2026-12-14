@@ -34,11 +34,13 @@ export function readInputV2FromJson(j: any): ReadInputV2 {
       root: fromHex(b.root),
       poster: fromHex(b.poster),
       time: BigInt(b.time),
+      blockNumber: BigInt(b.blockNumber ?? 0),
       payload: b.payload === null ? null : fromHex(b.payload),
     })),
     covered: j.covered === null ? null : j.covered.map((k: string) => fromHex(k)),
     claimSecret: fromHex(j.claimSecret),
     hints: j.hints === null ? null : new Set<string>(j.hints),
+    seats: null,
   };
 }
 
