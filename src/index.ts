@@ -20,6 +20,7 @@ export * from "./reader.ts";
 export * from "./reader-v2.ts";
 export * from "./checkpoint.ts";
 export * from "./door.ts";
+export * from "./door-v2.ts";
 export * from "./claim.ts";
 export * from "./seat-sale.ts";
 export * from "./seatbook.ts";
