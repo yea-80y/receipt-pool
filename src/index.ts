@@ -17,6 +17,7 @@ export * from "./base45.ts";
 export * from "./qr.ts";
 export * from "./records.ts";
 export * from "./reader.ts";
+export * from "./reader-v2.ts";
 export * from "./checkpoint.ts";
 export * from "./door.ts";
 export * from "./claim.ts";
