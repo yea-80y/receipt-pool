@@ -150,6 +150,16 @@ test("records and payloads: from either operator or another source, checked; wha
   };
   const other = await syncEvent(ops(noRecords), target, now);
   assert.deepEqual(strip(buildDoorView(pins, other, sc.openings).read), strip(full.read));
+  // An operator whose transport itself fails on the records (a network error, not an RPC error): passed over too.
+  const offline: Transport = {
+    send: async (body) => {
+      if ((body as Req[]).some((q) => isCall(q, "records(uint256,uint256)"))) throw new TypeError("fetch failed");
+      return inner.send(body);
+    },
+  };
+  const afterNetworkError = await syncEvent(ops(offline), target, now);
+  assert.deepEqual(strip(buildDoorView(pins, afterNetworkError, sc.openings).read), strip(full.read));
+  await expectFailure(syncEvent(ops(offline, offline), target, now), "records-do-not-reach-head");
   await expectFailure(syncEvent(ops(badRecords, badRecords), target, now), "records-do-not-reach-head");
 
   // Payloads: no logs (refused or limited), the batch's block is read instead.

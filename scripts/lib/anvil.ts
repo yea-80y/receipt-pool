@@ -9,14 +9,33 @@ import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { decodeFunctionResult, encodeAbiParameters, encodeFunctionData, keccak256, toHex, toRlp, type Abi, type Hex } from "viem";
-import { batchRoot, fromHex, signPost, toHex as bytesHex, type Bytes } from "../../src/index.ts";
-import { CTX, K, TEST_POOL, TEST_REGISTRY, testAddress, type Scenario, type TestKey } from "./fixtures.ts";
+import { p256 } from "@noble/curves/nist.js";
+import { secp256k1 } from "@noble/curves/secp256k1.js";
+import {
+  batchRoot,
+  bytesToBigInt,
+  concat,
+  eventKey as deriveEventKey,
+  fromHex,
+  keccakString,
+  seatBuyDigest,
+  seatKeyId,
+  seatPaidDigest,
+  seatPassDigest,
+  seatReserveDigest,
+  signPost,
+  toHex as bytesHex,
+  uintBE,
+  type Bytes,
+} from "../../src/index.ts";
+import { CTX, K, TEST_CHAIN_ID, TEST_POOL, TEST_REGISTRY, testAddress, testKey, type Scenario, type TestKey } from "./fixtures.ts";
 
 const OUT = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "contracts", "out");
 const artifact = (name: string) => JSON.parse(readFileSync(join(OUT, `${name}.sol`, `${name}.json`), "utf8")) as { abi: Abi; bytecode: { object: Hex } };
 
 export const STREAM = artifact("Stream");
 export const REGISTRY = artifact("Registry");
+export const SEAT_BOOK = artifact("SeatBook");
 
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -136,6 +155,12 @@ export async function installContracts(a: Anvil): Promise<void> {
   await a.rpc("anvil_setCode", [bytesHex(TEST_REGISTRY), await a.rpc("eth_getCode", [r.contractAddress, "latest"])]);
 }
 
+/** Sends one registry call (setKey, register, update, cancel) as `account`, funded and impersonated here. */
+export async function registryCall(a: Anvil, account: Bytes, functionName: string, args: unknown[]): Promise<any> {
+  await a.fund(account);
+  return a.send(account, TEST_REGISTRY, encodeFunctionData({ abi: REGISTRY.abi, functionName, args } as never), functionName);
+}
+
 /** The largest deadline: a batch that never expires. */
 export const NEVER = (1n << 48n) - 1n;
 /** How long after its scenario time a replayed batch may still land. */
@@ -239,6 +264,177 @@ export async function replay(a: Anvil, sc: Scenario, o: { deposits?: number[] } 
   if (d.keys !== sc.keys.length || d.versions !== sc.versions.length || sc.cancelled !== d.cancelled) {
     throw new Error("the scenario recorded a change before a batch already on the chain");
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The seat book. Its code is placed at a test address like the stream's and the registry's (the class root of a
+// seated event names the book, so the address is known before deploying). The witnesses' keys and the buyers' P-256
+// keys are TEST keys from public labels; the calls carry real signatures, which the book checks (the P-256 one with
+// the precompile at 0x100, which anvil started with --optimism has).
+
+/** Where installSeatBook puts the book unless told otherwise (the address the contract fixtures name). */
+export const TEST_BOOK = testAddress("seat-book");
+
+/** Deploys a seat book built with the test registry's address and places its code at `at`. */
+export async function installSeatBook(a: Anvil, at: Bytes = TEST_BOOK): Promise<Bytes> {
+  const deployer = testAddress("deployer");
+  await a.fund(deployer);
+  const init = (SEAT_BOOK.bytecode.object + encodeAbiParameters([{ type: "address" }], [bytesHex(TEST_REGISTRY) as Hex]).slice(2)) as Hex;
+  const r = await a.send(deployer, null, init, "deploy SeatBook");
+  await a.rpc("anvil_setCode", [bytesHex(at), await a.rpc("eth_getCode", [r.contractAddress, "latest"])]);
+  return at;
+}
+
+/** A seat event in a book: its key (the registry's key for the same account and salt) and its two witnesses. */
+export interface SeatEvent {
+  book: Bytes;
+  eventKey: Bytes;
+  /** Signs payments: the key that can sell. */
+  pay: TestKey;
+  /** Signs reservation passes. */
+  pass: TestKey;
+}
+
+/**
+ * Registers the seat event of `account`'s pool event `salt` in the book. The account sends it, so the book's key is
+ * the registry's for the same salt. No controller; a reservation lasts 600 seconds.
+ */
+export async function registerSeats(
+  a: Anvil,
+  o: { account: Bytes; salt: Bytes; seats: number; book?: Bytes; pay?: TestKey; pass?: TestKey; maxGroup?: number },
+): Promise<SeatEvent> {
+  const book = o.book ?? TEST_BOOK;
+  const pay = o.pay ?? testKey("seat-book/pay-witness");
+  const pass = o.pass ?? testKey("seat-book/pass-witness");
+  await a.fund(o.account);
+  const data = encodeFunctionData({
+    abi: SEAT_BOOK.abi,
+    functionName: "register",
+    args: [bytesHex(o.salt), bytesHex(pay.addr), bytesHex(pass.addr), bytesHex(new Uint8Array(20)), o.seats, 600, 600 + 900, o.maxGroup ?? 8],
+  });
+  await a.send(o.account, book, data, "register seats");
+  return { book, eventKey: deriveEventKey(TEST_CHAIN_ID, TEST_REGISTRY, o.account, o.salt), pay, pass };
+}
+
+/** A buyer's fresh P-256 key: a TEST key from a public label, made as the contract fixtures make theirs. */
+export interface P256Key {
+  d: Bytes;
+  x: Bytes;
+  y: Bytes;
+  keyId: Bytes;
+}
+
+export function p256Key(label: string): P256Key {
+  const n = p256.Point.Fn.ORDER;
+  const d = uintBE((bytesToBigInt(keccakString(`receipt-pool/test-p256/${label}`)) % (n - 1n)) + 1n, 32);
+  const pub = p256.getPublicKey(d, false);
+  const x = pub.slice(1, 33);
+  const y = pub.slice(33, 65);
+  return { d, x, y, keyId: seatKeyId(x, y) };
+}
+
+/** A witness's signature as the book takes it: 65 bytes, r || s || v (27 or 28), over the raw digest. */
+function witnessSig(signer: TestKey, digest: Bytes): Hex {
+  const sig = secp256k1.sign(digest, signer.priv, { prehash: false, format: "recovered", lowS: true });
+  return bytesHex(concat(sig.slice(1, 65), new Uint8Array([27 + sig[0]!]))) as Hex;
+}
+
+/** The buyer's key and its P-256 signature over a digest (the book checks it with the precompile). */
+function signedKey(buyer: P256Key, digest: Bytes) {
+  const sig = p256.sign(digest, buyer.d, { prehash: false });
+  return { x: bytesHex(buyer.x), y: bytesHex(buyer.y), r: bytesHex(sig.slice(0, 32)), s: bytesHex(sig.slice(32, 64)) };
+}
+
+/** The book's reserve call for `seats` (ascending), one pass a place, signed by the buyer's key. */
+export function reserveCalldata(ev: SeatEvent, seats: number[], buyer: P256Key, passesUntil: bigint = NEVER): Hex {
+  const passes = seats.map((_, place) => witnessSig(ev.pass, seatPassDigest(ev.book, ev.eventKey, buyer.keyId, place, passesUntil)));
+  const key = signedKey(buyer, seatReserveDigest(TEST_CHAIN_ID, ev.book, ev.eventKey, seats));
+  return encodeFunctionData({ abi: SEAT_BOOK.abi, functionName: "reserve", args: [bytesHex(ev.eventKey), seats, key, passes, passesUntil] });
+}
+
+/** One purchase: seats strictly ascending, an owner and a ref for each, and the buyer's one-time X25519 key part. */
+export interface SeatPurchase {
+  seats: number[];
+  owners: Bytes[];
+  refs: Bytes[];
+  keyPart: Bytes;
+}
+
+/** The book's buy call for `p`, with the pay witness's payment for each seat, signed by the buyer's key. */
+export function buyCalldata(ev: SeatEvent, p: SeatPurchase, buyer: P256Key, paidUntil: bigint = NEVER): Hex {
+  const paid = p.seats.map((q) => witnessSig(ev.pay, seatPaidDigest(ev.book, ev.eventKey, buyer.keyId, q, paidUntil)));
+  const key = signedKey(buyer, seatBuyDigest(TEST_CHAIN_ID, ev.book, ev.eventKey, p.seats, p.owners, p.refs, p.keyPart));
+  const purchase = {
+    seats: p.seats,
+    paid,
+    owners: p.owners.map((o) => bytesHex(o) as Hex),
+    refs: p.refs.map((r) => bytesHex(r) as Hex),
+    keyPart: bytesHex(p.keyPart) as Hex,
+    paidUntil,
+  };
+  return encodeFunctionData({ abi: SEAT_BOOK.abi, functionName: "buy", args: [bytesHex(ev.eventKey), purchase, key] });
+}
+
+/** Anyone may send a reservation or a purchase: the book checks the signatures, never the sender. */
+export const SEAT_SENDER = testAddress("seat-book/sender");
+
+export async function reserveSeats(a: Anvil, ev: SeatEvent, seats: number[], buyer: P256Key): Promise<any> {
+  await a.fund(SEAT_SENDER);
+  return a.send(SEAT_SENDER, ev.book, reserveCalldata(ev, seats, buyer), "reserve");
+}
+
+export async function buySeats(a: Anvil, ev: SeatEvent, p: SeatPurchase, buyer: P256Key): Promise<any> {
+  await a.fund(SEAT_SENDER);
+  return a.send(SEAT_SENDER, ev.book, buyCalldata(ev, p, buyer), "buy");
+}
+
+/** One transaction to put in a block with others: who sends it, where, and its call data. */
+export interface Send {
+  from: Bytes;
+  to: Bytes;
+  data: Hex;
+}
+
+/** A batch posted with post by `from` (funded and impersonated by inOneBlock), as one Send. */
+export const postSend = (from: Bytes, payload: Bytes): Send => ({ from, to: TEST_POOL, data: postCalldata(payload) });
+/** A purchase sent by SEAT_SENDER, as one Send. */
+export const buySend = (ev: SeatEvent, p: SeatPurchase, buyer: P256Key): Send => ({ from: SEAT_SENDER, to: ev.book, data: buyCalldata(ev, p, buyer) });
+
+/**
+ * Mines `sends` in ONE block, in the order given: e.g. two purchases, or a purchase before or after a stream batch.
+ * Automine is off while they are submitted; each carries a priority fee below the one before it, so the block takes
+ * them in that order (checked: each receipt's index in the block). Returns the receipts, in the order given.
+ */
+export async function inOneBlock(a: Anvil, sends: Send[]): Promise<any[]> {
+  for (const s of sends) await a.fund(s.from);
+  const hashes: Hex[] = [];
+  await a.rpc("evm_setAutomine", [false]);
+  try {
+    for (const [k, s] of sends.entries()) {
+      const tip = BigInt(sends.length - k) * 1_000_000_000n;
+      hashes.push(
+        await a.rpc("eth_sendTransaction", [
+          {
+            from: bytesHex(s.from),
+            to: bytesHex(s.to),
+            data: s.data,
+            gas: toHex(3_000_000n),
+            maxPriorityFeePerGas: toHex(tip),
+            maxFeePerGas: toHex(tip + 100_000_000_000n),
+          },
+        ]),
+      );
+    }
+    await a.rpc("evm_mine", []);
+  } finally {
+    await a.rpc("evm_setAutomine", [true]);
+  }
+  const receipts = await Promise.all(hashes.map((h, k) => a.mined(h, `send ${k} of one block`)));
+  if (new Set(receipts.map((r) => r.blockNumber)).size !== 1) throw new Error("the sends did not land in one block");
+  receipts.forEach((r, k) => {
+    if (Number(r.transactionIndex) !== k) throw new Error(`send ${k} landed at place ${Number(r.transactionIndex)} of its block`);
+  });
+  return receipts;
 }
 
 export { fromHex };

@@ -53,3 +53,12 @@ export {
   type SoldLogAt,
   type SoldSeat,
 } from "./seat-abi.ts";
+export {
+  syncDoorV2,
+  syncSeatSales,
+  type DoorSyncV2Options,
+  type DoorSyncV2Result,
+  type SalesSource,
+  type SeatSalesOptions,
+  type SeatSalesSync,
+} from "./seat-sync.ts";
