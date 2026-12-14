@@ -139,6 +139,7 @@ import { readerCases, type Exp } from "./lib/reader-cases.ts";
 import { doorCases, pinsOf } from "./lib/door-cases.ts";
 import { claims, paidPostTypedData } from "./lib/claim-vectors.ts";
 import { readerV2 } from "./lib/reader-v2-cases.ts";
+import { seatSecretVectors } from "./lib/seat-secret-vectors.ts";
 import {
   openingsToJson,
   pinsToJson,
@@ -1296,6 +1297,7 @@ const FILES: Record<string, () => J> = {
   "door.json": door,
   "claims.json": claims,
   "reader-v2.json": readerV2,
+  "seat-secret.json": seatSecretVectors,
 };
 
 function main() {

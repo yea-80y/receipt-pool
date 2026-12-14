@@ -25,7 +25,8 @@ durations in seconds, schema numbers, secp256k1 scalars) are decimal strings; sm
 | `records.json` | 64-byte batch records with the fingerprint after each, and a record page (exactly 64 records = one 4,096-byte chunk) with its Swarm chunk address; the two records after it are a tail, not a page |
 | `reader.json` | reader-rule cases: `input` (registry snapshot, `count`, batches, slot openings) -> `output` |
 | `door.json` | one-device scanner cases: pins, sync, refusals, already admitted, device time, QR -> `verdict` |
-| `reader-v2.json` | schema 2 reader-rule cases: `input` (registry snapshot, `count`, batches with their posters, claim secret, `hints`, `covered`) -> `output`; `refused`: inputs the rule does not read |
+| `reader-v2.json` | schema 2 reader-rule cases: `input` (registry snapshot, `count`, batches with their posters and block numbers, claim secret, `hints`, `covered`, `seats`) -> `output`; `refused`: inputs the rule does not read |
+| `seat-secret.json` | the ticket secret of a sold seat: every input of the formula (chain, pool, event key, book, claim secret, key part, slot) and the secret, or null when the key part gives no shared secret (small order, top bit set, non-canonical) |
 
 The files up to `records.json` pin the formats and the numbers marked (P) in the specification; `reader.json` pins
 the reader rule. `door.json` is this library's reference behaviour for one lead device: it has one
@@ -43,6 +44,23 @@ Each case's `about` says what it is there to show. `hints` is a sorted list of t
 poster keys whose batches are all given, or null (then every batch from the first version on is given). A batch's
 `payload` is null when its bytes could not be had. `refused` holds inputs the rule does not read at all; the two
 readers word their reasons differently, so only the refusal is pinned.
+
+Seat sales (the rule's "Seat sales, the full rule"): every batch has `blockNumber` (decimal string; a missing one is
+refused, not read as 0). `seats` is null (no sales handed over) or `{ book, atBlock, versionBlocks, sales }`: one
+`versionBlocks` entry per version (the block of the batch with index `fromBatch - 1`, null when `fromBatch` is 0 or past
+`count`) and `sales` as `{ index, slot, block, owner, ref, keyPart }` in the book's order. The output adds `sales`
+(`{ slot, block, verdict }` per sale given, in order), `needSeatBook` (hex or null) and, per ticket, `saleBlock`
+(decimal string, null for a ticket made by a hidden claim); a ticket made by a sale has `claimBatch` and `claimPlace`
+null and its key part as `claimTag`. The `seat/` cases show one verdict each, the verdict order, placement among the
+batches, the version in force, the read stopping, the key a sale needs and the book to read; `refuse/seat-*` and
+`refuse/batch-block-missing` give one refusal per clause of the rule's "Refused" paragraph.
+
+## seat-secret.json
+
+`secret = H(DOM_sb-secret, chainId, pool, eventKey, book, S, keyPart, slot)` with `S = X25519(claimSecret, keyPart)`
+(seven words after the domain: uint256, address, bytes32, address, bytes32, bytes32, uint32 as a word). The key part is
+hashed as recorded, also with its top bit set (X25519 itself ignores that bit). A case with `viaReader` names the
+world a read can be made on: the reader's ticket secret (or its `no-secret` verdict) must equal `secret`.
 
 ## door.json input
 

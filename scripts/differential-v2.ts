@@ -122,6 +122,7 @@ const STEPS: Step[] = [
       const x = copy(j);
       x.count = k;
       x.batches = x.batches.filter((b: any) => b.index < k);
+      if (x.seats) x.seats.versionBlocks = x.seats.versionBlocks.filter((_: unknown, i: number) => x.event.versions[i].fromBatch <= k);
       x.event.versions = x.event.versions.filter((v: any) => v.fromBatch <= k);
       x.event.keys = x.event.keys.filter((v: any) => v.fromBatch <= k);
       return x.event.versions.length ? x : null;
@@ -133,6 +134,7 @@ const STEPS: Step[] = [
     make: (j, k) => {
       const x = copy(j);
       x.event.versions.splice(k, 1);
+      if (x.seats) x.seats.versionBlocks.splice(k, 1);
       return x;
     },
     stay: true,
@@ -142,6 +144,17 @@ const STEPS: Step[] = [
     make: (j, k) => {
       const x = copy(j);
       x.event.keys.splice(k, 1);
+      return x;
+    },
+    stay: true,
+  },
+  { positions: (j) => (j.seats !== null ? 1 : 0), make: (j) => ({ ...copy(j), seats: null }), stay: false },
+  {
+    positions: (j) => (j.seats !== null ? j.seats.sales.length : 0),
+    make: (j, k) => {
+      const x = copy(j);
+      x.seats.sales.splice(k, 1);
+      x.seats.sales.forEach((s: any, i: number) => (s.index = i));
       return x;
     },
     stay: true,
@@ -242,7 +255,11 @@ const RULE_TESTS = [
   "reissue.fails.flags", "reissue.fails.signer", "reissue.fails.delegateOnOwned", "organiser.otherKind",
   "owner.applied", "owner.miss", "owner.allowanceUsedUp", "owner.skips.noClass", "owner.skips.classUnsupported",
   "owner.skips.allowance", "owner.skips.vMax", "owner.skips.lockedClass", "owner.skips.lockedBit", "owner.skips.cutoff",
-  "input.refused",
+  "input.refused", "input.refused.seat",
+  "sale.ticket", "sale.not-read", "sale.version-invalid", "sale.other-book", "sale.no-class", "sale.class-unsupported",
+  "sale.not-seated", "sale.slot-claimed", "sale.bad-owner", "sale.bad-ref", "sale.no-secret", "sale.noneJudged",
+  "place.noBatches", "place.beforeFirst", "place.sameBlockAsBatch", "place.afterTwoBatchesOneBlock", "place.between",
+  "place.afterLast", "place.notJudged",
 ];
 /** Tests no input can reach: a holder tag is awaited only for an owned ticket below the top version, and a ticket's slot
  * is in a class under every valid version because the class table is pinned. */
@@ -271,6 +288,21 @@ function resultCounts(inputs: J[], results: J[]): Stats {
     if (r.cancelled) add("result.cancelled");
     if (r.start > 0) add("result.startAfter0");
     add("result.tickets", r.tickets.length);
+    for (const sale of r.sales) {
+      add("sales.total");
+      add(`sales.verdict.${sale.verdict}`);
+    }
+    if (r.sales.length) add("sales.streamsWithSales");
+    if (j.seats !== null && j.seats.sales.length && r.sales.some((x: any) => x.verdict === "ticket")) add("sales.streamsWithTickets");
+    if (r.needSeatBook !== null) add("result.needSeatBook");
+    const soldTickets = r.tickets.filter((t: any) => t.saleBlock !== null);
+    add("sales.soldTicketsKept", soldTickets.length);
+    for (const t of soldTickets) {
+      const rulesOn = r.applied.filter((a: any) => a.slot === t.slot).map((a: any) => a.rule);
+      if (rulesOn.includes("move")) add("sales.soldTicketMoved");
+      if (rulesOn.includes("void")) add("sales.soldTicketVoided");
+      if (rulesOn.includes("reissue")) add("sales.soldTicketReissued");
+    }
     add("result.tried", r.tried);
   });
   return s;
@@ -292,11 +324,23 @@ const names: string[] = [];
 const inputs: J[] = [];
 const expected: J[] = [];
 const started = Date.now();
-for (let k = 0; k < streams; k++) {
-  const s = randomStreamV2(seed * 1_000_003 + k);
-  names.push(s.name);
-  inputs.push(s.input);
-  expected.push(tsRead(s.input));
+// `--load FILE` reuses the streams and the TypeScript results a run saved with `--save FILE` (making them is most of the
+// time of a run): for checking a changed Python reader, never for a changed generator or TypeScript reader.
+const loadFile = opt("load", "");
+const saveFile = opt("save", "");
+if (loadFile) {
+  const saved = JSON.parse(readFileSync(loadFile, "utf8"));
+  names.push(...saved.names);
+  inputs.push(...saved.inputs);
+  expected.push(...saved.expected);
+} else {
+  for (let k = 0; k < streams; k++) {
+    const s = randomStreamV2(seed * 1_000_003 + k);
+    names.push(s.name);
+    inputs.push(s.input);
+    expected.push(tsRead(s.input));
+  }
+  if (saveFile) writeFileSync(saveFile, JSON.stringify({ names, inputs, expected }));
 }
 const tsDone = Date.now();
 const { outputs: actual, stats: ruleTests } = await pythonRead(inputs);
@@ -320,4 +364,16 @@ if (differing.length) {
   console.log(stringify({ input: small, typescript: ts, python: py }));
 }
 console.log(differing.length ? `${differing.length} stream(s) differ` : "the two readers agree on every stream");
-process.exit(differing.length ? 1 : 0);
+
+// The bar for the seat sales' inputs: each verdict and the life of a sold ticket must be reached often enough that
+// agreement on them means something. Only the default run (300 streams) is held to it.
+const counts = resultCounts(inputs, expected);
+const bars: [string, number][] = [
+  ...["ticket", "not-read", "version-invalid", "other-book", "no-class", "class-unsupported", "not-seated", "slot-claimed", "bad-owner", "bad-ref", "no-secret"].map(
+    (v): [string, number] => [`sales.verdict.${v}`, v === "ticket" ? 200 : 10],
+  ),
+  ["sales.soldTicketMoved", 50],
+];
+const short = streams >= 300 ? bars.filter(([k, n]) => (counts[k] ?? 0) < n) : [];
+for (const [k, n] of short) console.log(`BELOW THE BAR: ${k} is ${counts[k] ?? 0}, needs ${n}`);
+process.exit(differing.length || short.length ? 1 : 0);
