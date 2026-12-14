@@ -4,7 +4,7 @@ pragma solidity 0.8.33;
 /// @title Receipt Pool stream
 /// @notice An append-only list of 4,000-byte batches. No admin, no fee, no cap, no branching on content: the
 /// payload stays in the posting transaction's input, and the stream keeps each batch's record, a running
-/// fingerprint `acc` over every record in order, and for each poster the list of its own batches with a running
+/// fingerprint `acc` over every record's fields in order, and for each poster the list of its own batches with a running
 /// fingerprint of its own, so a reader can ask for the batches of the posters it reads and nothing else.
 ///
 /// A batch names the last second it may land (`deadline`). Its poster is the key that sent it (`post`) or the key
