@@ -29,7 +29,8 @@ durations in seconds, schema numbers, secp256k1 scalars) are decimal strings; sm
 | `seat-secret.json` | the ticket secret of a sold seat: every input of the formula (chain, pool, event key, book, claim secret, key part, slot) and the secret, or null when the key part gives no shared secret (small order, top bit set, non-canonical) |
 
 The files up to `records.json` pin the formats and the numbers marked (P) in the specification; `reader.json` pins
-the reader rule. `door.json` is this library's reference behaviour for one lead device: it has one
+the reader rule. `terms.json`, `reader.json`, `door.json` and the slot tree in `derivations.json` are schema 1's,
+specified in `SPEC.md` at commit ad6cb68; the current `SPEC.md` specifies schema 2. `door.json` is this library's reference behaviour for one lead device: it has one
 implementation and is not frozen with the formats.
 
 ## reader.json input

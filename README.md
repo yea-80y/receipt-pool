@@ -8,16 +8,18 @@ setup, no pairing curve: keccak-256, secp256k1 signatures, X25519 key agreement 
 P-256 signatures (a seat buyer's key, checked by the chain's P-256 precompile) and domain-separated hashing.
 
 This repository is the reference library and the test vectors. Status: pre-release, not audited, nothing frozen.
-Two schemas: schema 1 (an event's slots opened from a root the organiser publishes; [SPEC.md](SPEC.md)) and
-schema 2 (classes, a hidden first claim found only with the event's claim key, and seats sold through a seat
-book; its specification is being written and lands in SPEC.md before anything freezes). The contracts are in
+[SPEC.md](SPEC.md) specifies schema 2: classes, a hidden first claim found only with the event's claim key, and
+seats sold through a seat book. The library also still reads schema 1 (an event's slots opened from a root the
+organiser publishes), which was never deployed; a schema 2 reader reads it as unsupported, and its specification is
+in this repository's history (`git show ad6cb68:SPEC.md`). The contracts are in
 `contracts/` and run on local and test chains only. The readers evaluate the batches they are given: which of
 them are final is the caller's business; the chain readers (`src/chain/`) read at a finalised block (schema 1
 can be asked for the latest one instead).
 
 ## Layout
 
-- `SPEC.md` - the v1 specification: formats, contracts, the reader rule, the door
+- `SPEC.md` - the schema 2 specification: formats, contracts (the seat book a DRAFT), the reader rule with seat
+  sales and checkpoints, the door
 - `src/` - the library (TypeScript, runtime dependencies `@noble/hashes` and `@noble/curves` only)
   - `slots.ts` event key, slot secrets, slot tree and paths · `tags.ts` holder and organiser tags
   - `entry.ts` 160-byte entries (synthetic IV, keystream) · `eip712.ts`, `sig.ts` signed types, strict EIP-2098
