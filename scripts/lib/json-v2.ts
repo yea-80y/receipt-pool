@@ -1,7 +1,7 @@
 // JSON forms of the schema 2 reader's input and result, in the conventions of json.ts: bytes as 0x-hex, 64-bit and
 // larger integers as decimal strings. `hints` is written as a sorted list (a set has no order of its own).
 
-import { fromHex, toHex, type ReadInputV2, type ReadResultV2, type ReaderStateV2, type SlotState } from "../../src/index.ts";
+import { CheckpointMismatch, fromHex, toHex, type ReadInputV2, type ReadResultV2, type ReaderStateV2, type SlotState } from "../../src/index.ts";
 import { readInputFromJson, readInputToJson, stateToJson, type J } from "./json.ts";
 
 const h = toHex;
@@ -164,8 +164,21 @@ export function readerStateV2ToJson(s: ReaderStateV2): J {
   };
 }
 
-/** Faithful: a field of the wrong kind is carried as it is, so the reader's own checks refuse it. */
+/**
+ * Faithful: a field of the wrong kind is carried as it is, so the reader's own checks refuse it. A field this JSON
+ * cannot carry at all (a block that is not a decimal string, bytes that are not hex, a field missing) is a state no
+ * reader writes: CheckpointMismatch, the outcome the rule's first check gives, never a plain refusal of the input.
+ */
 export function readerStateV2FromJson(j: any): ReaderStateV2 {
+  try {
+    return stateFromJson(j);
+  } catch (e) {
+    if (e instanceof CheckpointMismatch) throw e;
+    throw new CheckpointMismatch(`a state this rule never writes: ${(e as Error).message}`);
+  }
+}
+
+function stateFromJson(j: any): ReaderStateV2 {
   const bigOrNull = (v: unknown, what: string) => (v === null ? null : big(v, what));
   const state = (s: any): SlotState => ({ n: s.n, v: s.v, status: s.status, owner: fromHex(s.owner), flags: s.flags });
   return {

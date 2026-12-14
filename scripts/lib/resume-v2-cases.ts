@@ -126,6 +126,25 @@ function classLater(): any {
   return readInputV2ToJson(w.input());
 }
 
+/**
+ * A second version (from batch 2, block 3) with an empty claim key, valid because no class of it is sold by a hidden
+ * claim or a seat book (each class is unsupported from it). An empty claim key is not an unknown one: the read goes on.
+ */
+function emptyKeyLater(): any {
+  const w = new WorldV2("resume/empty-claim-key", { classes: SEAT_CLASSES, seatBook: W.book.addr });
+  w.setKey(W.issuer);
+  w.terms(w.termsV2());
+  w.post(P1, [w.claim(SEAT.hidden, A.addr, W.issuer).entry], undefined, 1n);
+  w.purchase([SEAT.seat], B.addr, 2n);
+  w.post(P1, [], undefined, 3n);
+  const none = { payMode: 3 };
+  w.terms(w.termsV2({ claimKey: new Uint8Array(0) }, { 1: none, 2: none, 3: none, 4: none, 5: none }));
+  w.post(P1, [], undefined, 4n);
+  w.purchase([SEAT.seat2], C.addr, 5n);
+  w.post(P1, [], undefined, 6n);
+  return readInputV2ToJson(w.input());
+}
+
 /** A version this reader cannot read registered at the stream's count: a pending stop the checkpoint holds. */
 function pendingStop(): any {
   const w = new WorldV2("resume/pending-stop", { classes: SEAT_CLASSES, seatBook: W.book.addr });
@@ -268,6 +287,15 @@ export const resumeCases: ResumeCase[] = [
       r.resume !== null && r.resume.count === 2 && r.resume.versions.length === 2 && r.resume.versions[1].fromBatch === 2 && r.resume.unsupportedClasses.length === 0
         ? null
         : `resume ${JSON.stringify(r.resume && { count: r.resume.count, versions: r.resume.versions.length, classes: r.resume.unsupportedClasses })}`,
+  },
+  {
+    name: "resume/empty-claim-key-held",
+    about: "a held version below the state's count, valid, with an empty claim key: no other claim key, so the read resumes",
+    build: () => {
+      const r = at(emptyKeyLater(), 4n);
+      if (r.state.versions[1]?.verdict !== "valid" || r.state.versions[1].fromBatch >= r.state.count) throw new Error("the premise: version 1 held as valid below count");
+      return r;
+    },
   },
   {
     name: "resume/covered-held-void",
@@ -489,6 +517,24 @@ export const resumeRefusals: ResumeRefusal[] = [
     state.versions[1].pin = hex(versionPin(readInputV2FromJson(input).event.versions[1]!));
     return { state, input };
   }),
+  // Held as invalid, valid here, naming another claim key: the verdicts differ (not resumable), the claim key no matter.
+  {
+    name: "resume-refuse/version-claim-key-held-invalid",
+    about: "a held version the state read as invalid, valid here and naming another claim key: not resumable, never a contradiction",
+    outcome: "not-resumable",
+    build: () => {
+      const { w, j } = seatedLife();
+      const state = checkpointAt(j, 9n);
+      const input = restAfter(j, state);
+      const other = concat(new Uint8Array([CLAIM_KEY_X25519]), x25519.getPublicKey(testBytes32("resume/another-claim-secret")));
+      input.event.versions[1].terms = hex(encodeTermsV2(w.termsV2({ transferCutoff: CUTOFF + DAY, claimKey: other })));
+      state.versions[1].pin = hex(versionPin(readInputV2FromJson(input).event.versions[1]!));
+      state.versions[1].verdict = "invalid";
+      return { state, input };
+    },
+  },
+  // A block the JSON cannot carry as a whole number: the state's first check, as any field of the wrong kind.
+  contradiction("state-at-block-number", "the state's atBlock written as a JSON number, not a decimal string", /a state this rule never writes: atBlock/, seated(4n, false, (s) => (s.atBlock = Number(s.atBlock)))),
   // The same with a held verdict this reader does not give (unsupported here): not resumable, the claim key unread.
   {
     name: "resume-refuse/version-claim-key-unsupported",
