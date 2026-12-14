@@ -455,3 +455,402 @@ test("resume: from a proven head only the later sales are read; at the head noth
   }
   assert.equal(misuse.a().length + misuse.b().length, 0);
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lies, each told by an operator's transport about the answers only one operator gives.
+
+/** soldBlocks: the answer for `seat` changed (to null: the seat shown unsold). */
+function soldAt(seat: number, to: (block: bigint) => bigint | null): Change {
+  return (req, result) => {
+    if (!isCall(req, "soldBlocks(bytes32,uint32,uint32)")) return result;
+    const args = "0x" + String(req.params[0].data).slice(10);
+    const from = Number(BigInt("0x" + word(args, 1)));
+    const n = Number(BigInt("0x" + word(args, 2)));
+    if (seat < from || seat >= from + n) return result;
+    const k = seat - from;
+    const b = to(BigInt("0x" + word(result, 3 + k)));
+    const out = setWord(result, 3 + k, uintWord(b ?? 0n));
+    return b === null ? setWord(out, 4 + n + k, uintWord(0)) : out;
+  };
+}
+/** events: another count of seats. */
+const seatsShown =
+  (seats: number): Change =>
+  (req, result) =>
+    isCall(req, "events(bytes32)") ? setWord(result, 1, uintWord(seats)) : result;
+/** headOf: one byte of the fingerprint changed (a head that decodes, but is not the book's). */
+const headShown: Change = (req, result) => {
+  if (!isCall(req, "headOf(bytes32)")) return result;
+  const w = word(result, 1);
+  return setWord(result, 1, (parseInt(w.slice(0, 2), 16) ^ 1).toString(16).padStart(2, "0") + w.slice(2));
+};
+/** eth_getLogs of `block`: the list changed. */
+const logsAt =
+  (block: bigint, f: (logs: any[]) => unknown): Change =>
+  (req, result) =>
+    req.method === "eth_getLogs" && BigInt(req.params[0].fromBlock) === block ? f(structuredClone(result)) : result;
+const firstLog = (f: (log: any) => any) => (logs: any[]) => [f(logs[0]), ...logs.slice(1)];
+/** A word of the first log's data changed; `at(n)` places it for a purchase of n seats. */
+const logWord = (at: (n: number) => number, w: string) =>
+  firstLog((l) => ({ ...l, data: setWord(l.data, at(((l.data.length - 2) / 64 - 9) / 3), w) }));
+
+test("lying operators: a wrong answer from one costs a request, never another list of sales; both lying the same way proves nothing", async () => {
+  const { ev, sales, group, last } = await standardSales();
+  // Seat 25 is the only sale in its block, the one after batch 1's (no sale there); the group's block holds two logs.
+  const lies: [string, Change][] = [
+    ["soldBlocks shows a sold seat unsold", soldAt(25, () => null)],
+    ["soldBlocks names another block", soldAt(25, (b) => b - 1n)],
+    ["soldBlocks names a block past the one read", soldAt(25, () => last + 100n)],
+    ["events names too few seats", seatsShown(25)],
+    ["events names more seats than any event may have", seatsShown(2 ** 32 - 1)],
+    ["a log dropped", logsAt(group, (l) => l.slice(1))],
+    ["a log repeated", logsAt(group, (l) => [...l, l[0]])],
+    ["a log from the block before", logsAt(group, firstLog((l) => ({ ...l, blockNumber: quantity(group - 1n) })))],
+    ["another owner", logsAt(group, logWord((n) => 8 + n, addrWord(K.stranger.addr)))],
+    ["another ref", logsAt(group, logWord((n) => 9 + 2 * n, bytesWord(testBytes32("another ref"))))],
+    ["another key part", logsAt(group, logWord(() => 5, bytesWord(testBytes32("another key part"))))],
+    ["another seat", logsAt(group, logWord(() => 7, uintWord(29)))],
+    ["a log from another address", logsAt(group, firstLog((l) => ({ ...l, address: toHex(testAddress("not the book")) })))],
+    ["another event's log", logsAt(group, firstLog((l) => ({ ...l, topics: [l.topics[0], toHex(testBytes32("another event"))] })))],
+    ["another event signature", logsAt(group, firstLog((l) => ({ ...l, topics: [toHex(testBytes32("Bought")), l.topics[1]] })))],
+    ["a third topic", logsAt(group, firstLog((l) => ({ ...l, topics: [...l.topics, toHex(testBytes32("extra"))] })))],
+    ["a removed log", logsAt(group, firstLog((l) => ({ ...l, removed: true })))],
+    ["no list of logs", logsAt(group, () => null)],
+    ["data that is not hex", logsAt(group, firstLog((l) => ({ ...l, data: "0xzz" })))],
+  ];
+  for (const [name, change] of lies) {
+    const w = watched(lie(change));
+    const r = await syncSeatSales(w.ops, target(ev)).catch((e) => assert.fail(`${name}: ${e.message}`));
+    assert.deepEqual(r.sales, sales, name);
+    assert.ok(logRequests(w.b()).length > 0, `${name}: b gives the logs`);
+    await fails(syncSeatSales(ops(lie(change), lie(change)), target(ev)), "sales-not-proven", "a:", "b:").catch((e) =>
+      assert.fail(`${name}, both: ${e.message}`),
+    );
+  }
+  // A count of seats past the limit is never paged through.
+  const many = watched(lie(seatsShown(2 ** 32 - 1)));
+  await syncSeatSales(many.ops, target(ev));
+  assert.equal(callsTo(many.a(), "soldBlocks(bytes32,uint32,uint32)"), 0);
+  // The limit is the caller's: at 25 seats a true book of 30 is passed over, at 30 it is read.
+  await fails(syncSeatSales(ops(), target(ev), SALES_START, { maxSeats: 29 }), "sales-not-proven", "more than 29");
+  assert.deepEqual((await syncSeatSales(ops(), target(ev), SALES_START, { maxSeats: 30 })).sales, sales);
+
+  // A log without the removed field is as good as one marked not removed.
+  const plain = watched(lie(logsAt(group, (l) => l.map(({ removed: _, ...rest }: any) => rest))));
+  assert.deepEqual((await syncSeatSales(plain.ops, target(ev))).sales, sales);
+  assert.equal(logRequests(plain.b()).length, 0);
+
+  // The head is the one answer both must give: one that differs is a disagreement, the same false one proves nothing.
+  await fails(syncSeatSales(ops(lie(headShown)), target(ev)), "operators-disagree", "headOf()");
+  await fails(syncSeatSales(ops(undefined, lie(headShown)), target(ev)), "operators-disagree", "headOf()");
+  await fails(syncSeatSales(ops(lie(headShown), lie(headShown)), target(ev)), "sales-not-proven");
+  // A transport that fails is that operator's failure as a source.
+  const down: Transport = {
+    async send(body) {
+      if ((body as Req[]).some((q) => q.method === "eth_getLogs")) throw new TypeError("fetch failed");
+      return httpTransport(a.url).send(body);
+    },
+  };
+  assert.deepEqual((await syncSeatSales(ops(down), target(ev))).sales, sales);
+  await fails(syncSeatSales(ops(down, down), target(ev)), "sales-not-proven", "a: fetch failed", "b: fetch failed");
+});
+
+test("sales sources: tried before each operator's logs; one that fails or gives what does not prove is passed over", async () => {
+  const { ev, sales, blocks } = await standardSales();
+  const given: bigint[][] = [];
+  const trueLogs: SalesSource = async (book, eventKey, list) => {
+    given.push([...list]);
+    const out = [];
+    for (const b of list) {
+      const logs = await a.rpc("eth_getLogs", [
+        { address: toHex(book), fromBlock: quantity(b), toBlock: quantity(b), topics: [toHex(SOLD_TOPIC), toHex(eventKey)] },
+      ]);
+      for (const l of logs) out.push({ block: b, data: fromHex(l.data) });
+    }
+    return out;
+  };
+  const altered: SalesSource = async (book, eventKey, list) => {
+    const logs = (await trueLogs(book, eventKey, list))!;
+    logs[0] = { ...logs[0]!, data: fromHex(setWord(toHex(logs[0]!.data), 5, bytesWord(testBytes32("another key part")))) };
+    return logs;
+  };
+  const throwing: SalesSource = async () => {
+    throw new Error("source down");
+  };
+  const nothing: SalesSource = async () => null;
+  const junk = (async () => [{ block: 1, data: "0x00" }]) as unknown as SalesSource;
+
+  // The first source whose logs prove is used, and no operator is asked for logs.
+  const w = watched();
+  const r = await syncSeatSales(w.ops, target(ev), SALES_START, { salesSources: [throwing, nothing, junk, altered, trueLogs] });
+  assert.deepEqual(r.sales, sales);
+  assert.equal(logRequests([...w.a(), ...w.b()]).length, 0);
+  assert.deepEqual(given, [blocks, blocks]);
+
+  // Only an altered source: passed over, operator a's logs used.
+  given.length = 0;
+  const w2 = watched();
+  assert.deepEqual((await syncSeatSales(w2.ops, target(ev), SALES_START, { salesSources: [altered] })).sales, sales);
+  assert.deepEqual(logBlocks(w2.a()), blocks);
+  assert.deepEqual(given, [blocks]);
+
+  // Operators that give no logs: a true source still proves; an altered one does not, and is asked once for blocks
+  // both operators name alike.
+  given.length = 0;
+  const w3 = watched(undefined, undefined, [true, true]);
+  assert.deepEqual((await syncSeatSales(w3.ops, target(ev), SALES_START, { salesSources: [trueLogs] })).sales, sales);
+  assert.equal(logRequests([...w3.a(), ...w3.b()]).length, 0);
+  given.length = 0;
+  await fails(
+    syncSeatSales(ops(undefined, undefined, [true, true]), target(ev), SALES_START, { salesSources: [altered] }),
+    "sales-not-proven",
+    "source 0:",
+    "a: gives no logs",
+    "b: gives no logs",
+  );
+  assert.equal(given.length, 1);
+  // The failure names each source and why: the caller's in order, then each operator.
+  await fails(
+    syncSeatSales(ops(undefined, undefined, [true, true]), target(ev), SALES_START, { salesSources: [throwing, nothing, junk] }),
+    "sales-not-proven",
+    "source 0: source down; source 1: gave no logs; source 2: log 0 is not a block and bytes; a: gives no logs; b: gives no logs",
+  );
+  // Sources that all fail leave the operators' logs to prove.
+  assert.deepEqual((await syncSeatSales(ops(), target(ev), SALES_START, { salesSources: [throwing, nothing, junk] })).sales, sales);
+
+  // A source is asked with the blocks each operator names: when a's miss one, again with b's.
+  given.length = 0;
+  const r4 = await syncSeatSales(ops(lie(soldAt(25, () => null))), target(ev), SALES_START, { salesSources: [trueLogs] });
+  assert.deepEqual(r4.sales, sales);
+  assert.deepEqual(given, [blocks.slice(0, 2), blocks]);
+});
+
+test("two events in one book: each event's sales are its own, also when they share a block", async () => {
+  const one = await eventOn("one");
+  const two = await eventOn("two");
+  const p1 = bought(one, [12], [K.holderA]);
+  const q1 = bought(two, [12], [K.holderB]);
+  const p2 = bought(one, [13, 14], [K.holderC, K.holderC]);
+  const [r] = await inOneBlock(a, [buyTx(one, p1), buyTx(two, q1), buyTx(one, p2)]);
+  const shared = BigInt(r.blockNumber);
+  const q2 = bought(two, [20], [K.holderA]);
+  const bq2 = await buy(two, q2);
+  await a.finalise();
+
+  const s1 = await syncSeatSales(ops(), target(one));
+  const s2 = await syncSeatSales(ops(), target(two));
+  assert.deepEqual(s1.sales, salesOf([[p1, shared], [p2, shared]]));
+  assert.deepEqual(s2.sales, salesOf([[q1, shared], [q2, bq2]]));
+  assert.deepEqual(s1.head, await bookHead(one.eventKey));
+  assert.deepEqual(s2.head, await bookHead(two.eventKey));
+
+  // The other event's log handed over among this one's: as it is (another topic 1), or relabelled as this event's.
+  const [theirs] = await a.rpc("eth_getLogs", [
+    { address: toHex(TEST_BOOK), fromBlock: quantity(shared), toBlock: quantity(shared), topics: [toHex(SOLD_TOPIC), toHex(two.eventKey)] },
+  ]);
+  for (const extra of [theirs, { ...theirs, topics: [theirs.topics[0], toHex(one.eventKey)] }]) {
+    const w = watched(lie(logsAt(shared, (l) => [...l, extra])));
+    assert.deepEqual((await syncSeatSales(w.ops, target(one))).sales, s1.sales);
+    assert.ok(logRequests(w.b()).length > 0);
+  }
+});
+
+test("version blocks: the block of the batch before each version's first, agreed; each sale judged under the version in force at its block", async () => {
+  await postBatch(POSTER); // batch 0, before the event
+  const b1 = await postBatch(POSTER); // batch 1: the batch before version 0's first
+  const ev = await eventOn("versions"); // version 0, from batch 2
+  const claim = claimOf(ev, 3, K.holderA.addr);
+  const p0 = bought(ev, [11], [K.holderB]);
+  await buy(ev, p0); // after batch 1, before batch 2
+  await postBatch(POSTER, [claim.entry]); // batch 2
+  const p1 = bought(ev, [12], [K.holderB]);
+  await buy(ev, p1); // a block before batch 4's
+  await postBatch(POSTER); // batch 3
+  const p2 = bought(ev, [13], [K.holderC]);
+  const p3 = bought(ev, [14], [K.holderC]);
+  // In one block: a sale, batch 4, a sale.
+  const rs = await inOneBlock(a, [buyTx(ev, p2), postSend(POSTER.addr, payload()), buyTx(ev, p3)]);
+  const b4 = BigInt(rs[1].blockNumber);
+  // Version 1 (from batch 5): class 2 is no longer sold through the book.
+  await registryCall(a, ACCOUNT.addr, "update", [toHex(ev.eventKey), toHex(termsOf(ev, PAY_MODE.HIDDEN_CLAIM))]);
+  const p4 = bought(ev, [15], [K.holderC]);
+  const b5 = await buy(ev, p4); // a later block
+  assert.ok(b5 > b4);
+  await postBatch(POSTER); // batch 5
+  await a.finalise();
+  const now = (await a.time()) + 5n;
+
+  const w = watched();
+  const r = await syncDoorV2(w.ops, await pinsOf(ev), ev.claim.secret, now);
+  assert.deepEqual(r.sync.seats!.versionBlocks, [b1, b4]);
+  assert.equal(r.sync.event.versions[1]!.fromBatch, 5);
+  // Both operators were asked for the two records, once, at the agreed block.
+  for (const reqs of [w.a(), w.b()]) {
+    const asked = reqs.filter((q) => isCall(q, "recordsAt(uint256[])"));
+    assert.equal(asked.length, 1);
+    assert.equal(asked[0]!.params[0].data.slice(10), uintWord(32) + uintWord(2) + uintWord(1) + uintWord(4));
+  }
+  // The batches before the event's first version are not read for it.
+  assert.deepEqual(
+    r.sync.batches.map((b) => b.index),
+    [2, 3, 4, 5],
+  );
+  // Under the rule: a sale in a block before batch 4's is under version 0; one in batch 4's block (before it in the
+  // block or after it) or later is under version 1.
+  const verdicts = (sales: { slot: number; verdict: string }[]) => sales.map((s) => `${s.slot}:${s.verdict}`);
+  assert.deepEqual(verdicts(r.view.read.sales), ["11:ticket", "12:ticket", "13:not-seated", "14:not-seated", "15:not-seated"]);
+  assert.equal(says(r.view, qr(ev, 12, K.holderB), now), "admit/on-chain");
+  assert.equal(says(r.view, qr(ev, 3, K.holderA), now), "admit/on-chain");
+  // A pass that pins only version 0 reads every sale under it; what the chain shows still reads them by the rule.
+  const p = await syncDoorV2(ops(), await pinsOf(ev, 1), ev.claim.secret, now);
+  assert.deepEqual(p.sync.seats!.versionBlocks, [b1, b4]);
+  assert.deepEqual(verdicts(p.view.read.sales), ["11:ticket", "12:ticket", "13:ticket", "14:ticket", "15:ticket"]);
+  assert.deepEqual(verdicts(p.view.snapshot.read.sales), verdicts(r.view.read.sales));
+
+  // The records come from both operators: one that differs is a disagreement.
+  const flip: Change = (req, result) => (isCall(req, "recordsAt(uint256[])") ? setWord(result, 3, uintWord(1n << 200n)) : result);
+  await fails(syncDoorV2(ops(lie(flip)), await pinsOf(ev), ev.claim.secret, now), "operators-disagree", "recordsAt()");
+  // A version said to start past the stream's end: no batch before it can be named.
+  const past: Change = (req, result) =>
+    isCall(req, "version(bytes32,uint256)") && String(req.params[0].data).endsWith(uintWord(1)) ? setWord(result, 1, uintWord(9)) : result;
+  await fails(syncDoorV2(ops(lie(past), lie(past)), await pinsOf(ev), ev.claim.secret, now), "rpc", "batch 9");
+});
+
+test("requests stay in scope: no seated class asks no seat book; a book with no sales gives a settled view", async () => {
+  const plain = await eventOn("plain", { seated: false });
+  const empty = await eventOn("empty");
+  const absent = await eventOn("absent", { inBook: false });
+  const other = await eventOn("other");
+  const c = claimOf(plain, 3, K.holderA.addr);
+  const c2 = claimOf(empty, 4, K.holderB.addr);
+  await postBatch(POSTER, [c.entry, c2.entry]);
+  await buy(other, bought(other, [12], [K.holderA]));
+  await a.finalise();
+  const now = (await a.time()) + 5n;
+
+  const w = watched();
+  const r = await syncDoorV2(w.ops, await pinsOf(plain), plain.claim.secret, now);
+  assert.equal(r.sync.seats, null);
+  assert.equal(r.salesHead, null);
+  assert.equal(r.view.read.settled, true);
+  assert.equal(says(r.view, qr(plain, 3, K.holderA), now), "admit/on-chain");
+  assert.equal(says(r.view, qr(plain, 12, K.holderA), now), "refuse/no-ticket");
+  const allowed = new Set([toHex(TEST_POOL), toHex(TEST_REGISTRY)]);
+  const book = toHex(TEST_BOOK).slice(2);
+  for (const q of [...w.a(), ...w.b()]) {
+    const p = q.params[0];
+    if (p && typeof p === "object") for (const addr of [p.to, p.address].filter((x) => x !== undefined)) assert.ok(allowed.has(addr), JSON.stringify(q));
+    assert.ok(!JSON.stringify(q).toLowerCase().includes(book), JSON.stringify(q));
+  }
+
+  // Seated, and the book has sold nothing for it (registered in the book, or not at all): only the head is asked
+  // of the book, and the view is settled.
+  for (const ev of [empty, absent]) {
+    const v = watched();
+    const d = await syncDoorV2(v.ops, await pinsOf(ev), ev.claim.secret, now);
+    assert.deepEqual(d.salesHead, SALES_START);
+    assert.deepEqual(d.sync.seats, { book: TEST_BOOK, atBlock: d.block.number, versionBlocks: [null], sales: [] });
+    assert.equal(d.view.read.settled, true);
+    assert.equal(says(d.view, qr(ev, 12, K.holderA), now), "refuse/no-ticket");
+    for (const reqs of [v.a(), v.b()]) {
+      const toBook = reqs.filter((q) => q.params[0]?.to === toHex(TEST_BOOK) || q.params[0]?.address === toHex(TEST_BOOK));
+      assert.deepEqual(
+        toBook.map((q) => q.params[0].data.slice(0, 10)),
+        [sel("headOf(bytes32)")],
+      );
+    }
+  }
+  assert.equal(says((await syncDoorV2(ops(), await pinsOf(empty), empty.claim.secret, now)).view, qr(empty, 4, K.holderB), now), "admit/on-chain");
+});
+
+test("rounds: each owner the read finds is fetched at the same block until nothing more is asked; a move by an owner's own key applies", async () => {
+  const ev = await eventOn("rounds");
+  const claim = claimOf(ev, 3, K.holderA.addr);
+  await postBatch(POSTER, [claim.entry]); // batch 0
+  const p = bought(ev, [12], [K.holderB]);
+  await buy(ev, p);
+  // A gives slot 3 to C, and B gives seat 12 to C, each in a batch of their own key, which no version lists.
+  const giftA = buildMove(CTX, ev.eventKey, claim.secret, { n: 0, v: 0 }, { newOwner: K.holderC.addr, ref: testBytes32("gift/3") }, K.holderA.priv);
+  await postBatch(K.holderA, [giftA]); // batch 1
+  const seat = seatSecret(CTX, ev.eventKey, TEST_BOOK, 12, p.oneTime.public, p.oneTime.secret, ev.claim.public)!;
+  const giftB = buildMove(CTX, ev.eventKey, seat, { n: 0, v: 0 }, { newOwner: K.holderC.addr, ref: testBytes32("gift/12") }, K.holderB.priv);
+  await postBatch(K.holderB, [giftB]); // batch 2
+  // Made after the block read: never part of it.
+  await a.finalise();
+  await postBatch(K.holderC);
+  const now = (await a.time()) + 5n;
+  const pins = await pinsOf(ev);
+
+  // Round 1: the account's key, the poster and the book. Round 2: A (the claim) and B (the sale). Round 3: C. Then
+  // the read asks for nothing.
+  const w = watched();
+  const r = await syncDoorV2(w.ops, pins, ev.claim.secret, now, { maxRounds: 3 });
+  assert.equal(r.view.read.settled, true);
+  assert.equal(r.sync.count, 3);
+  assert.deepEqual(
+    r.sync.batches.map((b) => [b.index, toHex(b.poster)]),
+    [
+      [0, toHex(POSTER.addr)],
+      [1, toHex(K.holderA.addr)],
+      [2, toHex(K.holderB.addr)],
+    ],
+  );
+  const hexes = (xs: Bytes[]) => xs.map(toHex);
+  const sorted = (xs: Bytes[]) => hexes(xs).sort();
+  assert.deepEqual(hexes(r.sync.covered!), [
+    ...sorted([ORG.addr, POSTER.addr]),
+    ...sorted([K.holderA.addr, K.holderB.addr]),
+    toHex(K.holderC.addr),
+  ]);
+  assert.deepEqual(
+    r.view.read.applied.map((x) => [x.batch, x.slot, x.rule]),
+    [
+      [0, 3, "claim"],
+      [1, 3, "move"],
+      [2, 12, "move"],
+    ],
+  );
+  assert.equal(says(r.view, qr(ev, 3, K.holderC), now), "admit/on-chain");
+  assert.equal(says(r.view, qr(ev, 3, K.holderA), now), "refuse/another-owner");
+  assert.equal(says(r.view, qr(ev, 12, K.holderC), now), "admit/on-chain");
+  assert.equal(says(r.view, qr(ev, 12, K.holderB), now), "refuse/another-owner");
+  // Every round at the one block; the book once.
+  const tag = { blockHash: toHex(r.block.hash), requireCanonical: true };
+  for (const q of [...w.a(), ...w.b()].filter((x) => x.method === "eth_call")) assert.deepEqual(q.params[1], tag);
+  assert.equal(callsTo(w.a(), "headOf(bytes32)"), 1);
+  assert.equal(callsTo(w.a(), "headsOf(address[])"), 3);
+  assert.equal(callsTo(w.a(), "head()"), 1);
+
+  await fails(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxRounds: 2 }), "too-many-rounds");
+  await fails(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxRounds: 1 }), "too-many-rounds", "after 1 rounds", "2 keys");
+  for (const maxRounds of [0, 1.5]) await assert.rejects(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxRounds }), /maxRounds/);
+  await assert.rejects(syncDoorV2(ops(), pins, new Uint8Array(31), now), /claim secret/);
+  // A pass for another event than the chain shows: the view's own refusal, as for a door on schema 1.
+  await assert.rejects(syncDoorV2(ops(), { ...pins, N: N + 1 }, ev.claim.secret, now), /another event/);
+});
+
+test("failures before or instead of logs: too many sales, operators that give no logs", async () => {
+  const { ev, sales } = await standardSales();
+  const w = watched();
+  await fails(syncSeatSales(w.ops, target(ev), SALES_START, { maxSales: 5 }), "too-many-sales", "6", "5");
+  const reqs = [...w.a(), ...w.b()];
+  assert.equal(logRequests(reqs).length + callsTo(reqs, "soldBlocks(bytes32,uint32,uint32)") + callsTo(reqs, "events(bytes32)"), 0);
+  assert.deepEqual((await syncSeatSales(ops(), target(ev), SALES_START, { maxSales: 6 })).sales, sales);
+  // Counted from where the read starts.
+  const head2 = foldSales(SALES_START, sales.slice(0, 1));
+  assert.deepEqual((await syncSeatSales(ops(), target(ev), head2, { maxSales: 5 })).sales, sales.slice(1));
+
+  const none = watched(undefined, undefined, [true, true]);
+  await fails(syncSeatSales(none.ops, target(ev)), "sales-not-proven", "a: gives no logs; b: gives no logs");
+  const asked = [...none.a(), ...none.b()];
+  assert.equal(logRequests(asked).length + callsTo(asked, "soldBlocks(bytes32,uint32,uint32)") + callsTo(asked, "events(bytes32)"), 0);
+  // One that gives no logs is passed over without a request; the other reads them.
+  const half = watched(undefined, undefined, [true, false]);
+  assert.deepEqual((await syncSeatSales(half.ops, target(ev))).sales, sales);
+  assert.equal(callsTo(half.a(), "soldBlocks(bytes32,uint32,uint32)") + logRequests(half.a()).length, 0);
+  const otherHalf = watched(undefined, undefined, [false, true]);
+  assert.deepEqual((await syncSeatSales(otherHalf.ops, target(ev))).sales, sales);
+  assert.equal(callsTo(otherHalf.b(), "soldBlocks(bytes32,uint32,uint32)") + logRequests(otherHalf.b()).length, 0);
+  // The door passes the limits on: too many sales fails the door's sync too.
+  await fails(syncDoorV2(ops(), await pinsOf(ev), ev.claim.secret, 0n, { seatSales: { maxSales: 5 } }), "too-many-sales");
+});

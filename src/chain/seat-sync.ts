@@ -409,7 +409,7 @@ export async function syncDoorV2(
       return { sync, view, salesHead, block: { number: ab.at.number, hash: ab.at.hash, time: ab.at.time } };
     }
     if (round === maxRounds) {
-      throw new SyncError("too-many-rounds", `after ${maxRounds} rounds the read still needs ${need.size} keys${book === null ? "" : " and a seat book"}`);
+      throw new SyncError("too-many-rounds", `after ${maxRounds} rounds the read still needs the batches of ${need.size} keys`);
     }
 
     let batches = sync.batches;
