@@ -293,6 +293,9 @@ function resultCounts(inputs: J[], results: J[]): Stats {
       add(`sales.verdict.${sale.verdict}`);
     }
     if (r.sales.length) add("sales.streamsWithSales");
+    if (j.seats !== null && j.event.versions.some((_: unknown, i: number) => i > 0 && j.seats.versionBlocks[i] === null)) {
+      add("sales.whileVersionPending", r.sales.filter((x: any) => x.verdict !== "not-read").length);
+    }
     if (j.seats !== null && j.seats.sales.length && r.sales.some((x: any) => x.verdict === "ticket")) add("sales.streamsWithTickets");
     if (r.needSeatBook !== null) add("result.needSeatBook");
     const soldTickets = r.tickets.filter((t: any) => t.saleBlock !== null);
@@ -373,7 +376,50 @@ const bars: [string, number][] = [
     (v): [string, number] => [`sales.verdict.${v}`, v === "ticket" ? 200 : 10],
   ),
   ["sales.soldTicketMoved", 50],
+  ["sales.whileVersionPending", 30],
 ];
+// A READ NEVER CHANGES ITS MIND: cut a stream at a block X (the batches, sales, versions and keys known by then, a
+// version whose first batch is not posted yet included) and every sale the prefix judged keeps its verdict in the whole.
+function prefixAt(j: any, X: bigint): any | null {
+  if (j.covered !== null || j.seats === null) return null;
+  const kept = j.batches.filter((b: any) => BigInt(b.blockNumber) <= X);
+  const count = kept.length ? kept[kept.length - 1].index + 1 : 0;
+  if (kept.some((b: any, i: number) => b.index !== i) || count > j.count) return null;
+  const versions = j.event.versions.filter((v: any) => v.fromBatch <= count);
+  if (!versions.length) return null;
+  const x = copy(j);
+  x.count = count;
+  x.batches = kept;
+  x.event.versions = versions;
+  x.event.keys = j.event.keys.filter((v: any) => v.fromBatch <= count);
+  if (j.event.cancelledFromBatch > count) x.event.cancelledFromBatch = 0, (x.event.cancelled = false);
+  x.seats.versionBlocks = versions.map((v: any) => (v.fromBatch >= count ? null : kept[v.fromBatch].blockNumber));
+  x.seats.atBlock = X.toString();
+  x.seats.sales = j.seats.sales.filter((s: any) => BigInt(s.block) <= X);
+  return x;
+}
+const prefix = { streams: 0, sales: 0, pendingVersion: 0, broken: [] as string[] };
+inputs.forEach((j: any, k) => {
+  const full: any = expected[k];
+  if (isError(full) || j.seats === null) return;
+  const blocks = [...new Set<string>([...j.batches.map((b: any) => b.blockNumber), ...j.seats.sales.map((s: any) => s.block)])].map(BigInt).sort((a, b) => (a < b ? -1 : 1));
+  if (!blocks.length) return;
+  const X = blocks[(k * 7 + 3) % blocks.length]!;
+  const cut = prefixAt(j, X);
+  if (cut === null) return;
+  const part: any = tsRead(cut);
+  if (isError(part)) return;
+  prefix.streams++;
+  if (cut.event.versions.some((_: unknown, i: number) => i > 0 && cut.seats.versionBlocks[i] === null)) prefix.pendingVersion++;
+  part.sales.forEach((sale: any, i: number) => {
+    if (sale.verdict === "not-read") return;
+    prefix.sales++;
+    if (full.sales[i].verdict !== sale.verdict) prefix.broken.push(`${names[k]} sale ${i} at block ${X}: ${sale.verdict} then ${full.sales[i].verdict}`);
+  });
+});
+console.log(`prefix property: ${prefix.streams} streams cut, ${prefix.sales} judged sales compared, ${prefix.pendingVersion} cuts with a version whose first batch was not posted, ${prefix.broken.length} verdicts changed`);
+for (const b of prefix.broken.slice(0, 5)) console.log(`CHANGED ${b}`);
+if (prefix.broken.length) differing.push(-1);
 const short = streams >= 300 ? bars.filter(([k, n]) => (counts[k] ?? 0) < n) : [];
 for (const [k, n] of short) console.log(`BELOW THE BAR: ${k} is ${counts[k] ?? 0}, needs ${n}`);
 process.exit(differing.length || short.length ? 1 : 0);

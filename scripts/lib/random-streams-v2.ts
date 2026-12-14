@@ -72,7 +72,7 @@ class Gen {
     this.r = new Rng(seed);
     this.alt = this.r.chance(0.2);
     this.sr = new Rng(seed * 7919 + 13);
-    this.seatMode = !this.alt && this.sr.chance(0.5);
+    this.seatMode = !this.alt && this.sr.chance(0.7);
     this.selling = this.seatMode || this.sr.chance(0.2);
     this.firstHidden = this.seatMode && this.sr.chance(0.6);
     this.w = new WorldV2(
@@ -408,11 +408,11 @@ class Gen {
     }
     // In a seat stream, a batch often carries something for a ticket the book sold: its life is what is under test.
     const soldNow = tickets.filter((t) => t.saleBlock !== null);
-    for (let k = 0; k < 3; k++) {
-      if (!this.seatMode || !soldNow.length || !this.sr.chance(0.75)) continue;
+    for (let k = 0; k < 4; k++) {
+      if (!this.seatMode || !soldNow.length || !this.sr.chance(0.85)) continue;
       const t = this.sr.pick(soldNow);
       const owner = this.ownerOf(t);
-      put(this.sr.chance(0.75) ? this.moveEntry(t, owner && this.sr.chance(0.92) ? owner : undefined) : this.orgEntry([t]));
+      put(this.sr.chance(0.9) ? this.moveEntry(t, owner && this.sr.chance(0.97) ? owner : undefined) : this.orgEntry([t]));
     }
     return placed;
   }
@@ -454,6 +454,7 @@ class Gen {
     for (let k = 0; k < batches; k++) {
       if (this.firstHidden && k === 2 + (seed7 % 3)) w.terms(this.validTerms(), w.time);
       if (r.chance(this.seatMode ? 0.03 : 0.12)) w.terms(this.anyTerms(), w.time);
+      if (this.seatMode && r.chance(0.05)) w.terms(this.validTerms(), w.time);
       if (r.chance(0.03)) w.terms(this.anyTerms(), w.time);
       if (r.chance(0.06)) this.setKey(this.key === W.issuer ? W.issuer2 : W.issuer);
       if (r.chance(0.03)) w.cancel();
@@ -464,8 +465,8 @@ class Gen {
       const time = this.nextTime();
       w.post(p.who, this.entries(p.who, p.owner), time, nb);
     }
+    if (r.chance(this.seatMode ? 0.15 : 0.06)) w.terms(this.anyTerms(), w.time);
     this.sell(w.block, true);
-    if (r.chance(0.06)) w.terms(this.anyTerms(), w.time);
     for (const b of w.batches) {
       const x = r.int(1000);
       if (x < 40) w.markMissing(b.index);
@@ -537,16 +538,18 @@ function refusedSeat(r: Rng, j: any): void {
   else if (x === 11 && s.versionBlocks.some((v: unknown) => v !== null)) s.versionBlocks = s.versionBlocks.map((v: string | null) => (v === null ? null : (BigInt(v) + 1n).toString()));
 }
 
-/** The stream cut after k batches, as a reader asked at an earlier count would be given it; the sales stay. */
+/** The stream cut after k batches, as a reader asked at an earlier count would be given it; the sales stay. A version whose
+ * first batch is now past the end has no versionBlock. */
 function truncate(j: any, k: number): void {
   const keep = j.event.versions.map((v: any) => v.fromBatch <= k);
   j.count = k;
   j.batches = j.batches.filter((b: any) => b.index < k);
   j.event.keys = j.event.keys.filter((x: any) => x.fromBatch <= k);
-  if (keep.some(Boolean)) {
-    if (j.seats) j.seats.versionBlocks = j.seats.versionBlocks.filter((_: unknown, i: number) => keep[i]);
-    j.event.versions = j.event.versions.filter((_: unknown, i: number) => keep[i]);
-  } else if (j.seats) j.seats.versionBlocks = j.seats.versionBlocks.map(() => null);
+  if (j.seats) {
+    const blocks = j.event.versions.map((v: any, i: number) => (v.fromBatch >= k ? null : j.seats.versionBlocks[i]));
+    j.seats.versionBlocks = keep.some(Boolean) ? blocks.filter((_: unknown, i: number) => keep[i]) : blocks;
+  }
+  if (keep.some(Boolean)) j.event.versions = j.event.versions.filter((_: unknown, i: number) => keep[i]);
 }
 
 export function randomStreamV2(seed: number): RandomStreamV2 {

@@ -276,7 +276,7 @@ export class WorldV2 {
     return {
       book: o.book ?? this.seatBook,
       atBlock: o.atBlock ?? top,
-      versionBlocks: o.versionBlocks ?? this.versions.map((v) => (v.fromBatch === 0 || v.fromBatch > count ? null : this.batches[v.fromBatch - 1]!.blockNumber)),
+      versionBlocks: o.versionBlocks ?? this.versions.map((v) => (v.fromBatch >= count ? null : this.batches[v.fromBatch]!.blockNumber)),
       sales: sales.map((s) => ({ ...s })),
     };
   }

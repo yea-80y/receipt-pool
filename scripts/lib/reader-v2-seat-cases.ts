@@ -166,14 +166,14 @@ export const seatCases: Case[] = [
   // ------------------------------------------------------------------ the verdicts, one each
   {
     name: "seat/verdict-not-read",
-    about: "a sale under the version the read stops at (an unsupported version, from batch 1: versionBlock 5) is not read; a sale before it is",
+    about: "a sale under the version the read stops at (an unsupported version whose first batch, batch 1, is in block 6) is not read; a sale before that block is",
     run: () => {
       const w = sw("seat/verdict-not-read");
       w.post(P1, [], undefined, 5n);
       w.terms(w.termsV2({ claimKey: unsupportedKey }));
       w.post(P1, [], undefined, 6n);
       w.purchase([0], A.addr, 3n);
-      w.purchase([1], A.addr, 5n);
+      w.purchase([1], A.addr, 6n);
       w.purchase([2], A.addr, 7n);
       return { input: w.input(), check: (r) => (expectVerdicts(r, "ticket", "not-read", "not-read"), expect(r.eventUnsupportedFrom === 1, "stop")) };
     },
@@ -186,23 +186,24 @@ export const seatCases: Case[] = [
       w.post(P1, [], undefined, 5n);
       w.terms(w.termsV2({ claimKey: concat(new Uint8Array([1]), OTHER_KEY) }));
       w.post(P1, [], undefined, 6n);
-      w.purchase([0], A.addr, 4n);
-      w.purchase([1], A.addr, 5n);
+      w.purchase([0], A.addr, 5n);
+      w.purchase([1], A.addr, 6n);
       return { input: w.input(), check: (r) => (expectVerdicts(r, "ticket", "not-read"), expect(r.claimKeyUnknownFrom === 1 && r.settled === false, "stop")) };
     },
   },
   {
     name: "seat/verdict-version-invalid",
-    about: "the last version in force is not VALID: version-invalid; a later valid version takes over for a sale at its versionBlock",
+    about: "the last version in force is not VALID: version-invalid; a later valid version takes over for a sale in the block of its first batch",
     run: () => {
       const w = sw("seat/verdict-version-invalid");
       w.post(P1, [], undefined, 5n);
       invalidVersion(w);
       w.post(P1, [], undefined, 6n);
       w.terms(w.termsV2());
-      w.purchase([0], A.addr, 3n);
-      w.purchase([1], A.addr, 5n);
-      w.purchase([2], A.addr, 6n);
+      w.post(P1, [], undefined, 7n);
+      w.purchase([0], A.addr, 5n);
+      w.purchase([1], A.addr, 6n);
+      w.purchase([2], A.addr, 7n);
       return { input: w.input(), check: (r) => expectVerdicts(r, "ticket", "version-invalid", "ticket") };
     },
   },
@@ -238,8 +239,8 @@ export const seatCases: Case[] = [
       w.post(P1, [], undefined, 5n);
       w.terms(w.termsV2({}, { 1: MODE3 }));
       w.post(P1, [], undefined, 6n);
-      w.purchase([0], A.addr, 3n);
-      w.purchase([1], A.addr, 5n);
+      w.purchase([0], A.addr, 5n);
+      w.purchase([1], A.addr, 6n);
       return {
         input: w.input(),
         check: (r) => (expectVerdicts(r, "ticket", "class-unsupported"), expect(same(r.unsupportedClasses, [{ id: 1, from: 1 }]) && ticket(r, 0)!.unsupportedFrom === 1, "unsupported from 1")),
@@ -431,7 +432,7 @@ export const seatCases: Case[] = [
   // ------------------------------------------------------------------ in force
   {
     name: "seat/in-force-edge",
-    about: "version 1 (from batch 2, pay mode 1 for class 1) is in force for a sale at the block of batch 1 (its versionBlock, the accepted edge) and after, not before it",
+    about: "version 1 (class 1 turned to pay mode 1) has its first batch, batch 2, in block 3: it is in force for a sale in block 3 and after, not before it",
     run: () => {
       const w = sw("seat/in-force-edge");
       w.post(P1, [], undefined, 1n);
@@ -441,12 +442,12 @@ export const seatCases: Case[] = [
       w.purchase([0], A.addr, 1n);
       w.purchase([1], A.addr, 2n);
       w.purchase([2], A.addr, 3n);
-      return { input: w.input(), check: (r) => (expectVerdicts(r, "ticket", "not-seated", "not-seated"), expect(same(r.sales.map((s) => s.block.toString()), ["1", "2", "3"]), "blocks")) };
+      return { input: w.input(), check: (r) => (expectVerdicts(r, "ticket", "ticket", "not-seated"), expect(same(r.sales.map((s) => s.block.toString()), ["1", "2", "3"]), "blocks")) };
     },
   },
   {
     name: "seat/in-force-first-version-invalid",
-    about: "the first version is invalid and a valid one follows from batch 1: a sale before the block of batch 0 is version-invalid, one at it (the versionBlock) or after is judged under the valid one",
+    about: "the first version is invalid and a valid one follows from batch 1 (block 6): a sale before block 6 is version-invalid, one in block 6 or after is judged under the valid one",
     run: () => {
       const w = swBare("seat/in-force-first-version-invalid");
       w.setKey(W.issuer);
@@ -457,19 +458,21 @@ export const seatCases: Case[] = [
       w.purchase([0], A.addr, 3n);
       w.purchase([1], A.addr, 5n);
       w.purchase([2], A.addr, 6n);
-      return { input: w.input(), check: (r) => expectVerdicts(r, "version-invalid", "ticket", "ticket") };
+      return { input: w.input(), check: (r) => expectVerdicts(r, "version-invalid", "version-invalid", "ticket") };
     },
   },
   {
-    name: "seat/in-force-from-start",
-    about: "two versions from batch 0: the later one is in force for every sale (fromBatch <= start)",
+    name: "seat/in-force-shared-first-from-batch",
+    about: "two versions share the event's first fromBatch: a sale before the first batch's block is under the FIRST version, a sale in that block or after under the last of them",
     run: () => {
-      const w = sw("seat/in-force-from-start");
+      const w = sw("seat/in-force-shared-first-from-batch");
       w.terms(w.termsV2({}, { 1: HIDDEN }));
       w.post(P1, [], undefined, 5n);
       w.purchase([0], A.addr, 0n);
-      w.purchase([1], A.addr, 6n);
-      return { input: w.input(), check: (r) => expectVerdicts(r, "not-seated", "not-seated") };
+      w.purchase([1], A.addr, 4n);
+      w.purchase([2], A.addr, 5n);
+      w.purchase([3], A.addr, 6n);
+      return { input: w.input(), check: (r) => expectVerdicts(r, "ticket", "ticket", "not-seated", "not-seated") };
     },
   },
   {
@@ -491,7 +494,7 @@ export const seatCases: Case[] = [
   },
   {
     name: "seat/in-force-at-count",
-    about: "a version from batch = count has the block of the last batch as its versionBlock: in force for a sale from that block on, not for one before",
+    about: "a version registered with no batch after it (fromBatch = count) has no versionBlock and is in force for no sale, however late the sale",
     run: () => {
       const w = sw("seat/in-force-at-count");
       w.post(P1, [], undefined, 1n);
@@ -500,7 +503,56 @@ export const seatCases: Case[] = [
       w.purchase([0], A.addr, 3n);
       w.purchase([1], A.addr, 5n);
       w.purchase([2], A.addr, 8n);
-      return { input: w.input(), check: (r) => expectVerdicts(r, "ticket", "not-seated", "not-seated") };
+      return { input: w.input(), check: (r) => (expectVerdicts(r, "ticket", "ticket", "ticket"), expect(r.settled, "settled")) };
+    },
+  },
+  {
+    name: "seat/never-changes-its-mind-1",
+    about: "the repro, first read: one batch, one sale after it, one valid version: a ticket",
+    run: () => {
+      const w = sw("seat/never-changes-its-mind");
+      w.post(P1, [], undefined, 1n);
+      w.purchase([0], A.addr, 2n);
+      return { input: w.input(), check: (r) => expectVerdicts(r, "ticket") };
+    },
+  },
+  {
+    name: "seat/never-changes-its-mind-2",
+    about: "the repro, second read: the same plus a version that is not VALID registered after the sale, with no batch after it: still a ticket",
+    run: () => {
+      const w = sw("seat/never-changes-its-mind");
+      w.post(P1, [], undefined, 1n);
+      w.purchase([0], A.addr, 2n);
+      invalidVersion(w);
+      return { input: w.input(), check: (r) => (expectVerdicts(r, "ticket"), expect(r.sales.length === 1, "one sale")) };
+    },
+  },
+  {
+    name: "seat/new-version-sale-before-next-batch",
+    about: "a not-VALID version registered, a sale after that and before the next batch: the sale is under the first version (a ticket)",
+    run: () => {
+      const w = sw("seat/new-version-sale-before-next-batch");
+      w.post(P1, [], undefined, 1n);
+      w.purchase([0], A.addr, 2n);
+      invalidVersion(w);
+      w.purchase([1], A.addr, 3n);
+      return { input: w.input(), check: (r) => expectVerdicts(r, "ticket", "ticket") };
+    },
+  },
+  {
+    name: "seat/new-version-takes-hold-with-its-first-batch",
+    about: "the next batch lands in block 5: a sale in that block or after is under the new (not VALID) version, earlier sales keep theirs",
+    run: () => {
+      const w = sw("seat/new-version-takes-hold-with-its-first-batch");
+      w.post(P1, [], undefined, 1n);
+      w.purchase([0], A.addr, 2n);
+      invalidVersion(w);
+      w.purchase([1], A.addr, 3n);
+      w.purchase([2], A.addr, 4n);
+      w.post(P1, [], undefined, 5n);
+      w.purchase([3], A.addr, 5n);
+      w.purchase([4], A.addr, 7n);
+      return { input: w.input(), check: (r) => expectVerdicts(r, "ticket", "ticket", "ticket", "version-invalid", "version-invalid") };
     },
   },
   // ------------------------------------------------------------------ placement
@@ -812,7 +864,7 @@ export const seatCases: Case[] = [
 
 // ---------------------------------------------------------------------- refused inputs
 
-/** Three batches (blocks 1, 2, 3), a second version from batch 2 (versionBlocks [null, 2]), two sales (blocks 2, 3), atBlock 4. */
+/** Three batches (blocks 1, 2, 3), a second version from batch 2 (versionBlocks ["1", "3"]: the blocks of batches 0 and 2), two sales (blocks 2, 3), atBlock 4. */
 function baseSeatJson(name: string, covered = false): any {
   const w = sw(name);
   w.post(P1, [], undefined, 1n);
@@ -836,21 +888,22 @@ const seatRefusal = (name: string, about: string, edit: (j: any) => void, covere
 export const seatThrowCases: ThrowCase[] = [
   { name: "refuse/batch-block-missing", about: "a batch with no blockNumber", input: () => { const j = baseSeatJson("refuse/seat-bn-missing"); delete j.batches[1].blockNumber; return j; } },
   seatRefusal("batch-block-negative", "a batch's blockNumber -1", (j) => { j.batches[0].blockNumber = "-1"; }),
-  seatRefusal("batch-block-descends", "a batch with a lower blockNumber than the one before it", (j) => { j.event.versions = [j.event.versions[0]]; j.seats.versionBlocks = [null]; j.batches[2].blockNumber = "1"; }),
+  seatRefusal("batch-block-descends", "a batch with a lower blockNumber than the one before it", (j) => { j.event.versions = [j.event.versions[0]]; j.seats.versionBlocks = ["1"]; j.batches[2].blockNumber = "1"; }),
   seatRefusal("book-length", "a book of 19 bytes", (j) => { j.seats.book = j.seats.book.slice(0, -2); }),
   seatRefusal("at-block-negative", "atBlock -1", (j) => { j.seats.atBlock = "-1"; }),
-  seatRefusal("batch-above-at-block", "a batch with a blockNumber above atBlock", (j) => { j.seats.atBlock = "2"; j.seats.sales = []; j.seats.versionBlocks = [null, "2"]; }),
-  seatRefusal("version-blocks-short", "versionBlocks with fewer values than versions", (j) => { j.seats.versionBlocks = [null]; }),
-  seatRefusal("version-blocks-long", "versionBlocks with more values than versions", (j) => { j.seats.versionBlocks = [null, "2", "3"]; }),
-  seatRefusal("version-block-where-none", "a value for the version from batch 0", (j) => { j.seats.versionBlocks = ["1", "2"]; }),
-  seatRefusal("version-block-where-none-past-count", "a value for a version from a batch past the count", (j) => { j.event.versions.push({ ...j.event.versions[0], fromBatch: 9 }); j.seats.versionBlocks = [null, "2", "3"]; }),
-  seatRefusal("version-block-missing", "no value for the version from batch 2", (j) => { j.seats.versionBlocks = [null, null]; }),
-  seatRefusal("version-block-negative", "a versionBlock -1", (j) => { j.batches = []; j.seats.versionBlocks = [null, "-1"]; }, true),
-  seatRefusal("version-block-below-earlier", "a versionBlock below that of an earlier version", (j) => { j.event.versions.push({ ...j.event.versions[1], fromBatch: 3 }); j.batches = []; j.seats.versionBlocks = [null, "2", "1"]; }, true),
-  seatRefusal("version-block-above-at-block", "a versionBlock above atBlock", (j) => { j.batches = [j.batches[0]]; j.seats.atBlock = "2"; j.seats.sales = []; j.seats.versionBlocks = [null, "3"]; }, true),
-  seatRefusal("version-block-not-the-batch", "a versionBlock that is not the blockNumber of the batch with index fromBatch - 1", (j) => { j.seats.versionBlocks = [null, "3"]; }),
-  seatRefusal("version-block-lower-index-higher", "a batch with a lower index has a higher blockNumber than the versionBlock (batch fromBatch - 1 not given)", (j) => { j.batches = [j.batches[0], j.batches[2]]; j.seats.versionBlocks = [null, "0"]; }, true),
-  seatRefusal("version-block-higher-index-lower", "a batch with index fromBatch or more has a lower blockNumber than the versionBlock (batch fromBatch - 1 not given)", (j) => { j.batches = [j.batches[0], j.batches[2]]; j.seats.versionBlocks = [null, "4"]; }, true),
+  seatRefusal("batch-above-at-block", "a batch with a blockNumber above atBlock", (j) => { j.event.versions = [j.event.versions[0]]; j.seats.atBlock = "2"; j.seats.sales = []; j.seats.versionBlocks = ["1"]; }),
+  seatRefusal("version-blocks-short", "versionBlocks with fewer values than versions", (j) => { j.seats.versionBlocks = ["1"]; }),
+  seatRefusal("version-blocks-long", "versionBlocks with more values than versions", (j) => { j.seats.versionBlocks = ["1", "3", "3"]; }),
+  seatRefusal("version-block-where-none-at-count", "a value for a version whose first batch is not posted (fromBatch = count)", (j) => { j.event.versions.push({ ...j.event.versions[1], fromBatch: 3 }); j.seats.versionBlocks = ["1", "3", "3"]; }),
+  seatRefusal("version-block-where-none-past-count", "a value for a version from a batch past the count", (j) => { j.event.versions.push({ ...j.event.versions[1], fromBatch: 9 }); j.seats.versionBlocks = ["1", "3", "3"]; }),
+  seatRefusal("version-block-missing-first", "no value for the first version (from batch 0, which is posted)", (j) => { j.seats.versionBlocks = [null, "3"]; }),
+  seatRefusal("version-block-missing", "no value for the version from batch 2 (posted)", (j) => { j.seats.versionBlocks = ["1", null]; }),
+  seatRefusal("version-block-negative", "a versionBlock -1", (j) => { j.batches = []; j.seats.versionBlocks = ["-1", "3"]; }, true),
+  seatRefusal("version-block-below-earlier", "a versionBlock below that of an earlier version", (j) => { j.event.versions = [j.event.versions[0], { ...j.event.versions[0], fromBatch: 1 }, j.event.versions[1]]; j.batches = []; j.seats.versionBlocks = ["2", "1", "3"]; }, true),
+  seatRefusal("version-block-above-at-block", "a versionBlock above atBlock", (j) => { j.batches = []; j.seats.atBlock = "2"; j.seats.sales = []; j.seats.versionBlocks = ["1", "3"]; }, true),
+  seatRefusal("version-block-not-the-batch", "a versionBlock that is not the blockNumber of the batch with index fromBatch", (j) => { j.seats.versionBlocks = ["1", "2"]; }),
+  seatRefusal("version-block-lower-index-higher", "a batch with a lower index has a higher blockNumber than the versionBlock (batch fromBatch not given)", (j) => { j.batches = [j.batches[1]]; j.seats.versionBlocks = ["1", "1"]; }, true),
+  seatRefusal("version-block-higher-index-lower", "a batch with index fromBatch or more has a lower blockNumber than the versionBlock (batch fromBatch not given)", (j) => { j.batches = [j.batches[1]]; j.seats.versionBlocks = ["3", "3"]; }, true),
   seatRefusal("sale-slot-negative", "a sale of slot -1", (j) => { j.seats.sales[0].slot = -1; }),
   seatRefusal("sale-slot-fraction", "a sale of slot 0.5", (j) => { j.seats.sales[0].slot = 0.5; }),
   seatRefusal("sale-slot-too-big", "a sale of slot 2^32", (j) => { j.seats.sales[0].slot = 4294967296; }),
