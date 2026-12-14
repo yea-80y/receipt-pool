@@ -171,8 +171,8 @@ export interface ReadResultV2 {
   /** One per sale given, in the order given. Empty when no sales were given. */
   sales: SaleResult[];
   /**
-   * Set when no sales were given and a valid version the read reached has a class sold through a seat book: the book
-   * that version names. Read its sales and read again.
+   * Set when a valid version the read reached has a class sold through a seat book and that book's sales were not
+   * given (no sales at all, or another book's): the book that version names. Read its sales and read again.
    */
   needSeatBook: Bytes | null;
   /** How many entries were tried as first claims (the costly step). */
@@ -709,16 +709,17 @@ export function readEventV2(input: ReadInputV2): ReadResultV2 {
   // nothing more is judged: the sales left stay "not-read".
   if (salesAreRead && missingFrom === null) judgeSalesBefore(null);
 
-  // No sales given: does the event have a class sold through a seat book, in a version the read reached?
+  // A version the read reached has a class sold through a seat book, and that book's sales were not given: none
+  // at all, or those of another book. Sales of another book are no claim, but they say nothing about the seats the
+  // named book has sold, so the read must not call itself settled.
   let needSeatBook: Bytes | null = null;
-  if (seats === null) {
-    for (const [j, v] of versions.entries()) {
-      if (stopVersion !== -1 && j >= stopVersion) break;
-      if (v.verdict.verdict !== "valid") continue;
-      if (v.verdict.terms.classes.some((c) => c.payMode === PAY_MODE.SEAT_BOOK)) {
-        needSeatBook = v.verdict.terms.seatBook;
-        break;
-      }
+  for (const [j, v] of versions.entries()) {
+    if (stopVersion !== -1 && j >= stopVersion) break;
+    if (v.verdict.verdict !== "valid") continue;
+    const book = v.verdict.terms.seatBook;
+    if (v.verdict.terms.classes.some((c) => c.payMode === PAY_MODE.SEAT_BOOK) && (seats === null || !equal(book, seats.book))) {
+      needSeatBook = book;
+      break;
     }
   }
 

@@ -5,12 +5,16 @@ import assert from "node:assert/strict";
 import {
   BATCH_ENTRIES,
   CLAIM_KEY_X25519,
+  DOM,
+  H,
   MOVE_MODE,
   OWNER_ALLOWANCE,
   PAY_MODE,
   RETURN_ADDRESS,
   SCOPE,
+  addr,
   addressOf,
+  b32,
   buildBatch,
   buildMove,
   buildReissue,
@@ -27,8 +31,11 @@ import {
   readEventV2,
   sealClaim,
   seatSecret,
+  sharedSecret,
   signPaid,
   toHex,
+  u256,
+  u32,
   uintBE,
   type Bytes,
   type EventSnapshot,
@@ -600,6 +607,26 @@ test("one purchase of several seats carries one key part, and each seat gets a s
   const other = readSeats([], [g.sale], { count: 0, event: eventOf([{ terms: seated({ seatBook: A.other }), fromBatch: 0 }]), seats: sold([g.sale], { book: A.other }) });
   assert.equal(other.tickets.length, 1);
   assert.notEqual(toHex(other.tickets[0]!.secret), toHex(g.secret));
+  // And it names the key part as recorded: the same point written with its unused top bit set is another secret.
+  const topBit = g.sale.keyPart.slice();
+  topBit[31]! |= 0x80;
+  const r2 = readSeats([], [{ ...g.sale, keyPart: topBit }], { count: 0 });
+  assert.deepEqual(verdicts(r2), ["ticket"]);
+  assert.notEqual(toHex(r2.tickets[0]!.secret), toHex(g.secret));
+});
+
+test("the secret of a sold seat, written out", () => {
+  const oneTime = claimKeyOf(bytes(32), bytes(32));
+  const S = sharedSecret(oneTime.secret, CLAIM.public)!;
+  const want = H(DOM.sbSecret, u256(ctx.chainId), addr(ctx.pool), b32(EK), addr(BOOK), b32(S), b32(oneTime.public), u32(7));
+  // The buyer's half and the event's half give the same secret.
+  assert.equal(toHex(seatSecret(ctx, EK, BOOK, 7, oneTime.public, oneTime.secret, CLAIM.public)!), toHex(want));
+  assert.equal(toHex(seatSecret(ctx, EK, BOOK, 7, oneTime.public, CLAIM.secret, oneTime.public)!), toHex(want));
+  assert.equal(toHex(DOM.sbSecret), toHex(keccakString("receipt-pool/v1/sb-secret")));
+  // No shared secret, no ticket secret; and every field has its size.
+  assert.equal(seatSecret(ctx, EK, BOOK, 7, new Uint8Array(32), CLAIM.secret, new Uint8Array(32)), null);
+  assert.throws(() => seatSecret(ctx, EK, BOOK, 7, oneTime.public.slice(1), CLAIM.secret, oneTime.public), /key part/);
+  assert.throws(() => seatSecret(ctx, EK, BOOK.slice(1), 7, oneTime.public, CLAIM.secret, oneTime.public));
 });
 
 test("a sale stands after every batch of its own block and before any later batch", () => {
@@ -656,9 +683,17 @@ test("sales that are no claim: each reason alone, and the earlier reason when tw
     // A sale that is no claim is judged for good: the read is settled.
     assert.equal(r.settled, true, name);
   }
-  // Sales from another book than the version names.
+  // Sales from another book than the version names: no claim, and the named book's sales are still to read.
   const [s] = buy(105n, [7], A.a);
-  assert.deepEqual(verdicts(readSeats([], [s!.sale], { count: 0, seats: sold([s!.sale], { book: A.other }) })), ["other-book"]);
+  const wrongBook = readSeats([], [s!.sale], { count: 0, seats: sold([s!.sale], { book: A.other }) });
+  assert.deepEqual(verdicts(wrongBook), ["other-book"]);
+  assert.deepEqual([wrongBook.needSeatBook && toHex(wrongBook.needSeatBook), wrongBook.settled], [toHex(BOOK), false]);
+  // Even with no sale in it: an empty list from the wrong book proves nothing about the right one.
+  const wrongEmpty = readSeats([], [], { count: 0, seats: sold([], { book: A.other }) });
+  assert.deepEqual([wrongEmpty.needSeatBook && toHex(wrongEmpty.needSeatBook), wrongEmpty.settled], [toHex(BOOK), false]);
+  // An event with no seat-book class asks for no book, whatever sales it is handed.
+  const noSeats = read([], { count: 0, event: eventOf([{ terms: hidden(), fromBatch: 0 }]), seats: sold([s!.sale], { book: A.other }) });
+  assert.deepEqual([verdicts(noSeats), noSeats.needSeatBook, noSeats.settled], [["other-book"], null, true]);
   assert.deepEqual(verdicts(readSeats([], [one(80)], { count: 0, seats: sold([one(80)], { book: A.other }) })), ["other-book"]);
   // A sale that is no claim does not stand in the way of another seat's.
   const good = buy(106n, [9], A.b)[0]!;
@@ -813,6 +848,10 @@ test("an event with a seat-book class and no sales given: the read names the boo
   assert.equal(read([batch(0, A.poster, [])], { event: eventOf([{ terms: hidden(), fromBatch: 0 }, { terms: broken, fromBatch: 0 }]) }).needSeatBook, null);
   const past = eventOf([{ terms: hidden(), fromBatch: 0 }, { terms: encodeTermsV2({ ...hidden(), schema: 3 }), fromBatch: 1 }, { terms: seated(), fromBatch: 1 }]);
   assert.equal(read([batch(0, A.poster, []), batch(1, A.poster, [])], { event: past }).needSeatBook, null);
+  // The version the read stops at is not reached either, valid as it is.
+  const rotated = claimKeyOf(EK, keccakString("rotated"));
+  const stops = eventOf([{ terms: hidden(), fromBatch: 0 }, { terms: seated({ claimKey: concat(new Uint8Array([CLAIM_KEY_X25519]), rotated.public) }), fromBatch: 1 }]);
+  assert.equal(read([batch(0, A.poster, []), batch(1, A.poster, [])], { event: stops }).needSeatBook, null);
   // The first version with such a class is the one named, also when it is not the event's first.
   const second = eventOf([{ terms: hidden(), fromBatch: 0 }, { terms: seated(), fromBatch: 1 }]);
   assert.equal(toHex(read([batch(0, A.poster, []), batch(1, A.poster, [])], { event: second }).needSeatBook!), toHex(BOOK));
@@ -878,6 +917,7 @@ test("the block given for a version must be the block of the batch before it", (
   assert.equal(run([null, 100n, 110n], stream, three).tickets.length, 0);
   assert.throws(() => read([], { event: three, count: 3, covered: [], seats: sold([], { versionBlocks: [null, 110n, 100n] }) }), /out of order/);
   assert.throws(() => read([], { event: three, count: 3, covered: [], seats: sold([], { versionBlocks: [null, 100n, 110n], atBlock: 109n }) }), /after atBlock/);
+  assert.equal(read([], { event: three, count: 3, covered: [], seats: sold([], { versionBlocks: [null, 100n, 110n], atBlock: 110n }) }).tickets.length, 0);
   // A version past the stream's end has no batch before it yet.
   const ahead = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: seated(), fromBatch: 4 }]);
   assert.throws(() => run([null, 120n], stream, ahead), /must be null/);
