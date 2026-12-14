@@ -148,6 +148,12 @@ const DOMAIN_NAMES = [
   "stamp-tag",
   "stamp-key",
   "stamp-ks",
+  "class-root",
+  "claim-key",
+  "hc-key",
+  "hc-ks",
+  "hc-mac",
+  "hc-secret",
 ];
 
 const NOTE =

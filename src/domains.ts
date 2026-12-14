@@ -25,6 +25,13 @@ export const DOM = {
   stampTag: domain("stamp-tag"),
   stampKey: domain("stamp-key"),
   stampKs: domain("stamp-ks"),
+  // v1.2: the class root, the event's claim key, and the hidden claim.
+  classRoot: domain("class-root"),
+  claimKey: domain("claim-key"),
+  hcKey: domain("hc-key"),
+  hcKs: domain("hc-ks"),
+  hcMac: domain("hc-mac"),
+  hcSecret: domain("hc-secret"),
 } as const;
 
 /**
