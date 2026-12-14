@@ -82,6 +82,109 @@ contract SeatBookMoreTest is SeatBookKit {
         assertEq(_seatWord(ev, 9), SOLD | (uint256(2) << 48) | 777);
     }
 
+    /// The count has 48 bits. A head whose count is far up (set here with vm.store: no run reaches it) still orders and
+    /// folds the next sales by their true index, and the seat words carry it.
+    function test_x_a_sale_count_up_in_the_48_bits_is_carried_exactly() public {
+        uint256 start = (1 << 47) + 5;
+        vm.store(address(book), bytes32(uint256(keccak256(abi.encode(ev, uint256(4))))), bytes32(start));
+        vm.roll(900);
+        SeatBook.Purchase memory p = _purchase(ev, A, _s(3, 4), PAY);
+        _buy(ev, A, p);
+        (uint48[] memory blocks, uint48[] memory indexes) = book.soldBlocks(ev, 3, 2);
+        assertEq(indexes[0], start);
+        assertEq(indexes[1], start + 1);
+        assertEq(blocks[0], 900);
+        assertEq(_seatWord(ev, 4), SOLD | ((start + 1) << 48) | 900);
+        (uint256 fp, uint256 count) = _foldPurchase(0, start, p, 900);
+        _assertHead(ev, fp, start + 2);
+        assertEq(count, start + 2);
+        // the very last room: the count 2^48 - 2 takes one more sale, to 2^48 - 1, and the fingerprint is not touched
+        vm.store(address(book), bytes32(uint256(keccak256(abi.encode(ev2, uint256(4))))), bytes32(uint256((1 << 48) - 2)));
+        SeatBook.Purchase memory q = _purchase(ev2, B, _s(9), PAY);
+        _buy(ev2, B, q);
+        (fp, count) = _foldPurchase(0, (1 << 48) - 2, q, block.number);
+        _assertHead(ev2, fp, (1 << 48) - 1);
+        (, uint48[] memory ix) = book.soldBlocks(ev2, 9, 1);
+        assertEq(ix[0], (1 << 48) - 2);
+    }
+
+    /// A reservation's end is 48 bits and is read as 48 bits: past 2^32 seconds (the year 2106) it must not be cut.
+    function test_x_a_reservation_beyond_2_pow_32_seconds_is_live_and_ends_on_time() public {
+        vm.warp((1 << 32) + 1000);
+        _reserve(ev, A, _s(1));
+        _reserve(ev, B, _s(2));
+        assertEq(_state(ev, 1), 1);
+        assertEq(uint8(book.seatMap(ev, 1, 2)[1]), 1);
+        _reserveFails(ev, C, _s(1), _taken(1));
+        _buyFails(ev, C, _purchase(ev, C, _s(2), PAY), _taken(2));
+        _buy(ev, A, _purchase(ev, A, _s(1), PAY));
+        vm.warp((1 << 32) + 1000 + WINDOW - 1);
+        assertEq(_state(ev, 2), 1);
+        vm.warp((1 << 32) + 1000 + WINDOW);
+        assertEq(_state(ev, 2), 0);
+        _buy(ev, C, _purchase(ev, C, _s(2), PAY));
+    }
+
+    /// A live reservation that names the reserving key itself (unreachable by calls: a key reserves once, and the key is
+    /// marked in the same call; written here with vm.store) is still not taken by `reserve`: only a purchase may
+    /// take a seat it holds.
+    function test_x_reserve_never_takes_a_live_reservation_even_the_callers_own() public {
+        uint256 holder = uint256(uint160(uint256(_kid(A))));
+        bytes32 slot = keccak256(abi.encode(uint256(4), keccak256(abi.encode(ev, uint256(2)))));
+        vm.store(address(book), slot, bytes32((holder << 48) | (T0 + 100)));
+        assertEq(_state(ev, 4), 1);
+        _reserveFails(ev, A, _s(4), _taken(4));
+        _buy(ev, A, _purchase(ev, A, _s(4), PAY)); // and a purchase by the named key does take it
+        assertEq(_state(ev, 4), 2);
+    }
+
+    // ---------- the P-256 check's answer, read exactly (forge's mock stands in for the precompile) ----------
+    function test_x_only_a_successful_answer_of_exactly_32_bytes_equal_to_1_passes() public {
+        SeatBook.Purchase memory p = _purchase(ev, A, _s(5), PAY);
+        SeatBook.Key memory k = _buyKey(ev, A, p);
+        k.r = bytes32(uint256(1)); // a signature the real check refuses
+        k.s = bytes32(uint256(2));
+        bytes memory input = abi.encode(_buyDigest(ev, p), k.r, k.s, k.x, k.y); // 160 bytes: digest, r, s, x, y
+        address p256 = address(0x100);
+        bytes[5] memory refused = [
+            abi.encode(uint256(0)), // 32 bytes, zero
+            abi.encode(uint256(2)), // 32 bytes, not 1
+            abi.encodePacked(abi.encode(uint256(1)), bytes1(0)), // 33 bytes starting with 1
+            hex"01", // 1 byte
+            hex"" // nothing
+        ];
+        for (uint256 i = 0; i < refused.length; i++) {
+            vm.mockCall(p256, input, refused[i]);
+            vm.expectRevert(_sel(SeatBook.BadSignature.selector));
+            book.buy(ev, p, k);
+        }
+        // a failed call whose revert data reads 1 is a failure
+        vm.mockCallRevert(p256, input, abi.encode(uint256(1)));
+        vm.expectRevert(_sel(SeatBook.BadSignature.selector));
+        book.buy(ev, p, k);
+        // exactly 32 bytes equal to 1, to exactly that input: passes (so the input is digest, r, s, x, y)
+        vm.mockCall(p256, input, abi.encode(uint256(1)));
+        book.buy(ev, p, k);
+        assertEq(_state(ev, 5), 2);
+    }
+
+    /// The witness signature is 65 bytes exactly. A 64-byte one that is followed in the calldata by a byte equal to its
+    /// v would be read whole by a loose length check, so the call is built by hand with that byte after it.
+    function test_x_a_64_byte_signature_followed_by_its_v_byte_is_refused() public {
+        bytes memory sig65 = _passSig(PASS, ev, A, 0, FAR);
+        (SeatBook.Key memory k, bytes[] memory passes) = _reservation(ev, A, _s(5), PASS);
+        passes[0] = _cut(sig65, 64);
+        bytes memory data = abi.encodePacked(abi.encodeCall(SeatBook.reserve, (ev, _s(5), k, passes, FAR)), sig65[64]);
+        (bool ok, bytes memory err) = address(book).call(data);
+        assertFalse(ok);
+        assertEq(err, _sel(SeatBook.BadToken.selector));
+        // the same call with the whole 65 bytes passes (trailing calldata is ignored by the decoder)
+        passes[0] = sig65;
+        (ok,) = address(book).call(abi.encodeCall(SeatBook.reserve, (ev, _s(5), k, passes, FAR)));
+        assertTrue(ok);
+        assertEq(_state(ev, 5), 1);
+    }
+
     // ---------- b: a reservation's last second ----------
     function test_b_the_holder_buys_at_the_last_live_second_and_the_seat_is_free_at_until() public {
         _reserve(ev, A, _s(7));
@@ -411,6 +514,27 @@ contract SeatBookMoreTest is SeatBookKit {
         vm.expectRevert(_sel(SeatBook.NoProposal.selector)); // the proposal is spent
         book.replaceWitnesses(ev);
         (address p0, uint48 f0, address q0) = _proposal(ev);
+        assertEq(p0, address(0));
+        assertEq(f0, 0);
+        assertEq(q0, address(0));
+    }
+
+    /// A withdrawn proposal leaves nothing behind: the public getter reads all zeros, not just a zero `from`.
+    function test_h_a_withdrawn_proposal_leaves_nothing_in_the_getter() public {
+        vm.startPrank(ORGANISER);
+        book.proposeWitnesses(ev, vm.addr(PAY2), vm.addr(PASS2));
+        (address p0, uint48 f0, address q0) = _proposal(ev);
+        assertEq(p0, vm.addr(PAY2));
+        assertEq(f0, T0 + NOTICE);
+        assertEq(q0, vm.addr(PASS2));
+        book.withdrawProposal(ev);
+        vm.stopPrank();
+        (p0, f0, q0) = _proposal(ev);
+        assertEq(p0, address(0));
+        assertEq(f0, 0);
+        assertEq(q0, address(0));
+        // the other event's proposal slot was never touched
+        (p0, f0, q0) = _proposal(ev2);
         assertEq(p0, address(0));
         assertEq(f0, 0);
         assertEq(q0, address(0));
