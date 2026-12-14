@@ -403,8 +403,8 @@ export async function syncDoorV2(
     const reads = [view.read, view.snapshot.read];
     const need = new Map<string, Bytes>();
     for (const r of reads) for (const k of r.needPosters) need.set(toHex(k), k);
-    const held = sync.seats;
-    const book = reads.map((r) => r.needSeatBook).find((b): b is Bytes => b !== null && (held === null || !equal(b, held.book))) ?? null;
+    // The reader names a book only when the sales it was handed are not that book's (or none were).
+    const book = reads.map((r) => r.needSeatBook).find((b): b is Bytes => b !== null) ?? null;
     if (need.size === 0 && book === null) {
       return { sync, view, salesHead, block: { number: ab.at.number, hash: ab.at.hash, time: ab.at.time } };
     }
