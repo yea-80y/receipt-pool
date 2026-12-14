@@ -128,8 +128,17 @@ function batch(index: number, poster: Bytes, entries: (Bytes | [number, Bytes])[
 }
 const withoutPayload = (b: PosterBatch): PosterBatch => ({ ...b, payload: null });
 
+/** In place of version blocks a test does not spell out: `read` fills in each version's first batch's block. */
+const AUTO_BLOCKS: (bigint | null)[] = [];
 function read(batches: PosterBatch[], over: Partial<ReadInputV2> = {}) {
-  return readEventV2({ event: eventOf([{ terms: terms(), fromBatch: 0 }]), count: batches.length, batches, covered: null, claimSecret: CLAIM.secret, hints: null, seats: null, ...over });
+  const input: ReadInputV2 = { event: eventOf([{ terms: terms(), fromBatch: 0 }]), count: batches.length, batches, covered: null, claimSecret: CLAIM.secret, hints: null, seats: null, ...over };
+  if (input.seats && input.seats.versionBlocks === AUTO_BLOCKS) {
+    const versionBlocks = input.event.versions.map((v) =>
+      v.fromBatch < input.count ? (batches.find((b) => b.index === v.fromBatch)?.blockNumber ?? blockOf(v.fromBatch)) : null,
+    );
+    input.seats = { ...input.seats, versionBlocks };
+  }
+  return readEventV2(input);
 }
 const move = (c: Claim, at: { n: number; v: number }, to: Bytes, by: Bytes) => buildMove(ctx, EK, c.secret, at, { newOwner: to, ref: REF }, by);
 const stateOf = (r: ReturnType<typeof read>, slot: number) => r.tickets.find((t) => t.slot === slot)?.state;
@@ -581,7 +590,7 @@ function buy(block: bigint, slots: number[], owner: Bytes, over: Partial<SeatSal
 const sold = (sales: Sale[], over: Partial<SeatSalesInput> = {}): SeatSalesInput => ({
   book: BOOK,
   atBlock: 10_000n,
-  versionBlocks: [null],
+  versionBlocks: AUTO_BLOCKS,
   sales: sales.map((s, k) => ({ index: k, ...s })),
   ...over,
 });
@@ -712,10 +721,10 @@ test("sales that are no claim: each reason alone, and the earlier reason when tw
 
 test("one first claim a slot: a sale does not take a slot a hidden claim holds, nor the reverse", () => {
   const c = claim(7, A.a);
-  const [s] = buy(105n, [7], A.b);
-  // Class 1 is sold by hidden claims at first and through the book from batch 1 on.
+  const [s] = buy(115n, [7], A.b);
+  // Class 1 is sold by hidden claims at first and through the book from batch 1 (block 110) on.
   const flipped = eventOf([{ terms: hidden(), fromBatch: 0 }, { terms: seated(), fromBatch: 1 }]);
-  const seats = sold([s!.sale], { versionBlocks: [null, 100n] });
+  const seats = sold([s!.sale], { versionBlocks: [100n, 110n] });
   const r = read([batch(0, A.poster, [c.entry]), batch(1, A.poster, [])], { event: flipped, seats });
   assert.deepEqual([verdicts(r), toHex(stateOf(r, 7)!.owner)], [["slot-claimed"], toHex(A.a)]);
   // Without the hidden claim the same sale is the ticket.
@@ -723,40 +732,64 @@ test("one first claim a slot: a sale does not take a slot a hidden claim holds, 
   // The other way round: sold through the book first, then a hidden claim of the same slot under a later version.
   const back = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: hidden(), fromBatch: 1 }]);
   const early = buy(95n, [7], A.b)[0]!;
-  const r2 = read([batch(0, A.poster, []), batch(1, A.poster, [c.entry])], { event: back, seats: sold([early.sale], { versionBlocks: [null, 100n] }) });
+  const r2 = read([batch(0, A.poster, []), batch(1, A.poster, [c.entry])], { event: back, seats: sold([early.sale], { versionBlocks: [100n, 110n] }) });
   assert.deepEqual([r2.tickets.length, toHex(stateOf(r2, 7)!.owner), r2.applied.length], [1, toHex(A.b), 0]);
   // And a hidden claim of a slot that is sold through the book is never a claim, sale or no sale.
   assert.equal(readSeats([batch(0, A.poster, [c.entry])], []).tickets.length, 0);
 });
 
-test("a sale is judged under the version in force at its place: the batch before the version is in its block or earlier", () => {
-  // Version 1 starts at batch 2, and batch 1 is in block 110: it is in force for sales from block 110 on.
+test("a sale is judged under the version of the last batch that stands before it", () => {
+  // Version 1 starts at batch 2, which is in block 120: it governs sales from block 120 on, and none before.
   const event = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: hidden(), fromBatch: 2 }]);
-  const sales = [buy(109n, [3], A.a)[0]!.sale, buy(110n, [4], A.a)[0]!.sale, buy(300n, [5], A.a)[0]!.sale];
+  const sales = [buy(110n, [2], A.a)[0]!.sale, buy(119n, [3], A.a)[0]!.sale, buy(120n, [4], A.a)[0]!.sale, buy(300n, [5], A.a)[0]!.sale];
   const stream = [batch(0, A.poster, []), batch(1, A.poster, []), batch(2, A.poster, [])];
-  const r = read(stream, { event, seats: sold(sales, { versionBlocks: [null, 110n] }) });
-  assert.deepEqual(verdicts(r), ["ticket", "not-seated", "not-seated"]);
-  // Two versions from the same batch: the later one in the list is in force.
+  const r = read(stream, { event, seats: sold(sales, { versionBlocks: [100n, 120n] }) });
+  assert.deepEqual(verdicts(r), ["ticket", "ticket", "not-seated", "not-seated"]);
+  // Two versions from the same batch: the later one in the list governs.
   const twice = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: hidden(), fromBatch: 2 }, { terms: seated(), fromBatch: 2 }]);
-  const r2 = read(stream, { event: twice, seats: sold(sales, { versionBlocks: [null, 110n, 110n] }) });
-  assert.deepEqual(verdicts(r2), ["ticket", "ticket", "ticket"]);
-  // A version past the stream's end is in force for no sale yet.
-  const ahead = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: hidden(), fromBatch: 4 }]);
-  const r3 = read(stream, { event: ahead, seats: sold(sales, { versionBlocks: [null, null] }) });
-  assert.deepEqual(verdicts(r3), ["ticket", "ticket", "ticket"]);
+  const r2 = read(stream, { event: twice, seats: sold(sales, { versionBlocks: [100n, 120n, 120n] }) });
+  assert.deepEqual(verdicts(r2), ["ticket", "ticket", "ticket", "ticket"]);
+  // A version whose first batch is not posted yet governs no sale, however late the sale.
+  const ahead = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: hidden(), fromBatch: 3 }]);
+  const r3 = read(stream, { event: ahead, seats: sold(sales, { versionBlocks: [100n, null] }) });
+  assert.deepEqual(verdicts(r3), ["ticket", "ticket", "ticket", "ticket"]);
+});
+
+test("a version registered later never changes what an earlier read said of a sale", () => {
+  // First read: one batch (block 100), one sale in block 105, one version. The sale is the ticket.
+  const [s] = buy(105n, [3], A.a);
+  const one = [batch(0, A.poster, [])];
+  const first = read(one, { event: eventOf([{ terms: seated(), fromBatch: 0 }]), seats: sold([s!.sale], { atBlock: 106n }) });
+  assert.deepEqual([verdicts(first), first.settled, first.tickets.map((t) => t.slot)], [["ticket"], true, [3]]);
+  // Then a version that is not valid is registered, with no batch posted since: its first batch does not exist.
+  const broken = encodeTermsV2(seated({ witnesses: [{ key: A.witness, notAfter: 2000n, firstSlot: 0, slotCount: 0 }] }));
+  const changed = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: broken, fromBatch: 1 }]);
+  const second = read(one, { event: changed, seats: sold([s!.sale], { atBlock: 109n, versionBlocks: [100n, null] }) });
+  assert.deepEqual([verdicts(second), second.settled, second.tickets.map((t) => t.slot)], [["ticket"], true, [3]]);
+  // A sale after the registration and before the next batch is still under the first version.
+  const [s2] = buy(112n, [4], A.b);
+  const third = read(one, { event: changed, seats: sold([s!.sale, s2!.sale], { atBlock: 113n, versionBlocks: [100n, null] }) });
+  assert.deepEqual(verdicts(third), ["ticket", "ticket"]);
+  // The next batch lands in block 120: the new version governs sales from that block on, and neither earlier one.
+  const [s3] = buy(120n, [5], A.b);
+  const two = [...one, batch(1, A.poster, [], T0, 120n)];
+  const fourth = read(two, { event: changed, seats: sold([s!.sale, s2!.sale, s3!.sale], { atBlock: 121n, versionBlocks: [100n, 120n] }) });
+  assert.deepEqual([verdicts(fourth), fourth.tickets.map((t) => t.slot)], [["ticket", "ticket", "version-invalid"], [3, 4]]);
 });
 
 test("a sale made before the event's first version stands at the event's start", () => {
   const stream = [batch(0, A.poster, []), batch(1, A.poster, []), batch(2, A.poster, [])];
   const [s] = buy(50n, [7], A.a);
   const late = eventOf([{ terms: seated(), fromBatch: 2 }]);
-  const r = read(stream, { event: late, seats: sold([s!.sale], { versionBlocks: [110n] }) });
+  const r = read(stream, { event: late, seats: sold([s!.sale], { versionBlocks: [120n] }) });
   assert.deepEqual([r.start, verdicts(r)], [2, ["ticket"]]);
-  // Every version that starts with the event is in force there, the last of them deciding.
+  // A second version that starts with the event governs sales from the event's first batch (block 120) on; a sale
+  // before that batch is under the first version.
   const two = eventOf([{ terms: seated(), fromBatch: 2 }, { terms: hidden(), fromBatch: 2 }]);
-  assert.deepEqual(verdicts(read(stream, { event: two, seats: sold([s!.sale], { versionBlocks: [110n, 110n] }) })), ["not-seated"]);
+  const [s8] = buy(120n, [8], A.a);
+  assert.deepEqual(verdicts(read(stream, { event: two, seats: sold([s!.sale, s8!.sale], { versionBlocks: [120n, 120n] }) })), ["ticket", "not-seated"]);
   // The buyer's own batches count from the event's start.
-  const r2 = read(stream.slice(2), { event: late, count: 3, covered: [A.org, A.poster], seats: sold([s!.sale], { versionBlocks: [110n] }) });
+  const r2 = read(stream.slice(2), { event: late, count: 3, covered: [A.org, A.poster], seats: sold([s!.sale], { versionBlocks: [120n] }) });
   assert.deepEqual([r2.needPosters.map(toHex), r2.uncoveredFrom], [[toHex(A.a)], 2]);
   // With the event's start past the stream's end no sale has reached its place.
   const future = eventOf([{ terms: seated(), fromBatch: 5 }]);
@@ -767,13 +800,14 @@ test("a sale made before the event's first version stands at the event's start",
 test("a sale under a version that is not valid is no claim, for good", () => {
   const broken = encodeTermsV2(seated({ witnesses: [{ key: A.witness, notAfter: 2000n, firstSlot: 0, slotCount: 0 }] }));
   const event = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: broken, fromBatch: 1 }, { terms: seated(), fromBatch: 2 }]);
-  const sales = [buy(99n, [3], A.a)[0]!.sale, buy(100n, [4], A.a)[0]!.sale, buy(109n, [5], A.a)[0]!.sale, buy(110n, [6], A.a)[0]!.sale];
+  // Batches 0, 1, 2 are in blocks 100, 110, 120: the broken version governs sales of blocks 110 to 119.
+  const sales = [buy(109n, [3], A.a)[0]!.sale, buy(110n, [4], A.a)[0]!.sale, buy(119n, [5], A.a)[0]!.sale, buy(120n, [6], A.a)[0]!.sale];
   const stream = [batch(0, A.poster, []), batch(1, A.poster, []), batch(2, A.poster, [])];
-  const r = read(stream, { event, seats: sold(sales, { versionBlocks: [null, 100n, 110n] }) });
+  const r = read(stream, { event, seats: sold(sales, { versionBlocks: [100n, 110n, 120n] }) });
   assert.deepEqual(verdicts(r), ["ticket", "version-invalid", "version-invalid", "ticket"]);
   assert.deepEqual(r.tickets.map((t) => t.slot), [3, 6]);
   // The invalid version's own reason comes before any other: it names no book this reader could compare.
-  const r2 = read(stream, { event, seats: sold(sales, { versionBlocks: [null, 100n, 110n], book: A.other }) });
+  const r2 = read(stream, { event, seats: sold(sales, { versionBlocks: [100n, 110n, 120n], book: A.other }) });
   assert.deepEqual(verdicts(r2), ["other-book", "version-invalid", "version-invalid", "other-book"]);
 });
 
@@ -781,9 +815,9 @@ test("a sale in a class this reader does not read is no claim, and the class sta
   const unread = seated();
   unread.classes[0] = { ...unread.classes[0]!, payMode: 3 };
   const event = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: unread, fromBatch: 1 }, { terms: seated(), fromBatch: 2 }]);
-  const sales = [buy(99n, [3], A.a)[0]!.sale, buy(105n, [4], A.a)[0]!.sale, buy(115n, [5], A.a)[0]!.sale];
+  const sales = [buy(109n, [3], A.a)[0]!.sale, buy(115n, [4], A.a)[0]!.sale, buy(125n, [5], A.a)[0]!.sale];
   const stream = [batch(0, A.poster, []), batch(1, A.poster, []), batch(2, A.poster, [])];
-  const r = read(stream, { event, seats: sold(sales, { versionBlocks: [null, 100n, 110n] }) });
+  const r = read(stream, { event, seats: sold(sales, { versionBlocks: [100n, 110n, 120n] }) });
   assert.deepEqual(verdicts(r), ["ticket", "class-unsupported", "class-unsupported"]);
   assert.deepEqual(r.unsupportedClasses, [{ id: 1, from: 1 }]);
   assert.equal(r.tickets[0]!.unsupportedFrom, 1);
@@ -791,19 +825,19 @@ test("a sale in a class this reader does not read is no claim, and the class sta
 
 test("a sale at or past the place where the read stops is not read", () => {
   const stream = [batch(0, A.poster, []), batch(1, A.poster, [])];
-  const sales = [buy(99n, [3], A.a)[0]!.sale, buy(100n, [4], A.a)[0]!.sale];
-  // A version from a later format, from batch 1: batch 0 is in block 100.
+  const sales = [buy(109n, [3], A.a)[0]!.sale, buy(110n, [4], A.a)[0]!.sale];
+  // A version from a later format, from batch 1, which is in block 110.
   const later = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: encodeTermsV2({ ...seated(), schema: 3 }), fromBatch: 1 }]);
-  const r = read(stream, { event: later, seats: sold(sales, { versionBlocks: [null, 100n] }) });
+  const r = read(stream, { event: later, seats: sold(sales, { versionBlocks: [100n, 110n] }) });
   assert.deepEqual([verdicts(r), r.eventUnsupportedFrom], [["ticket", "not-read"], 1]);
   // A version with a claim key this reader does not hold.
   const rotated = claimKeyOf(EK, keccakString("rotated"));
   const other = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: seated({ claimKey: concat(new Uint8Array([CLAIM_KEY_X25519]), rotated.public) }), fromBatch: 1 }]);
-  const r2 = read(stream, { event: other, seats: sold(sales, { versionBlocks: [null, 100n] }) });
+  const r2 = read(stream, { event: other, seats: sold(sales, { versionBlocks: [100n, 110n] }) });
   assert.deepEqual([verdicts(r2), r2.claimKeyUnknownFrom, r2.settled], [["ticket", "not-read"], 1, false]);
   // The event's only version is one the reader cannot read: nothing is judged, whenever the sale was made.
   const never = eventOf([{ terms: seated({ claimKey: concat(new Uint8Array([CLAIM_KEY_X25519]), rotated.public) }), fromBatch: 1 }]);
-  assert.deepEqual(verdicts(read(stream, { event: never, seats: sold(sales, { versionBlocks: [100n] }) })), ["not-read", "not-read"]);
+  assert.deepEqual(verdicts(read(stream, { event: never, seats: sold(sales, { versionBlocks: [110n] }) })), ["not-read", "not-read"]);
   // A missing batch: sales of earlier blocks are judged, the rest wait.
   const three = [buy(105n, [3], A.a)[0]!.sale, buy(110n, [4], A.a)[0]!.sale, buy(111n, [5], A.a)[0]!.sale];
   const r3 = readSeats([batch(0, A.poster, []), withoutPayload(batch(1, A.poster, [])), batch(2, A.poster, [])], three);
@@ -909,35 +943,42 @@ test("seat sales that are not what a seat book gives are refused", () => {
   assert.throws(() => read([{ ...b0, blockNumber: -1n }]), /block number/);
 });
 
-test("the block given for a version must be the block of the batch before it", () => {
+test("the block given for a version must be the block of its first batch", () => {
   const stream = [batch(0, A.poster, []), batch(1, A.poster, []), batch(2, A.poster, [])];
   const event = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: seated(), fromBatch: 2 }]);
   const run = (versionBlocks: (bigint | null)[], batches = stream, ev = event, count = batches.length) =>
     read(batches, { event: ev, count, covered: [], seats: sold([], { versionBlocks }) });
-  assert.equal(run([null, 110n]).tickets.length, 0);
-  assert.throws(() => run([null]), /one entry a version/);
-  assert.throws(() => run([null, 110n, 110n]), /one entry a version/);
-  assert.throws(() => run([null, null]), /needs the block/);
-  assert.throws(() => run([100n, 110n]), /must be null/);
-  assert.throws(() => run([null, -1n]), /block number/);
-  // Against the batches given: the batch before it exactly, earlier ones not later, later ones not earlier.
-  assert.throws(() => run([null, 109n]), /does not fit batch 1/);
-  assert.throws(() => run([null, 111n]), /does not fit batch 1/);
-  const gap = [stream[0]!, stream[2]!];
-  assert.equal(run([null, 115n], gap, event, 3).tickets.length, 0, "any block between the two batches given");
-  assert.equal(run([null, 100n], gap, event, 3).tickets.length, 0);
-  assert.equal(run([null, 120n], gap, event, 3).tickets.length, 0);
-  assert.throws(() => run([null, 99n], gap, event, 3), /does not fit batch 0/);
-  assert.throws(() => run([null, 121n], gap, event, 3), /does not fit batch 2/);
+  assert.equal(run([100n, 120n]).tickets.length, 0);
+  assert.throws(() => run([100n]), /one entry a version/);
+  assert.throws(() => run([100n, 120n, 120n]), /one entry a version/);
+  assert.throws(() => run([100n, null]), /version 1 needs the block/);
+  assert.throws(() => run([null, 120n]), /version 0 needs the block/);
+  assert.throws(() => run([100n, -1n]), /block number/);
+  // Against the batches given: its first batch exactly, earlier ones not later, later ones not earlier.
+  assert.throws(() => run([100n, 119n]), /does not fit batch 2/);
+  assert.throws(() => run([100n, 121n]), /does not fit batch 2/);
+  assert.throws(() => run([99n, 120n]), /does not fit batch 0/);
+  assert.throws(() => run([101n, 120n]), /does not fit batch 0/);
+  const gap = [stream[0]!, stream[1]!, batch(3, A.poster, [])]; // batch 2 not given; batches 1 and 3 are in blocks 110 and 130
+  assert.equal(run([100n, 115n], gap, event, 4).tickets.length, 0, "any block between the two batches given");
+  assert.equal(run([100n, 110n], gap, event, 4).tickets.length, 0);
+  assert.equal(run([100n, 130n], gap, event, 4).tickets.length, 0);
+  assert.throws(() => run([100n, 109n], gap, event, 4), /does not fit batch 1/);
+  assert.throws(() => run([100n, 131n], gap, event, 4), /does not fit batch 3/);
   // In order, and not after the block read at.
   const three = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: seated(), fromBatch: 1 }, { terms: seated(), fromBatch: 2 }]);
-  assert.equal(run([null, 100n, 110n], stream, three).tickets.length, 0);
-  assert.throws(() => read([], { event: three, count: 3, covered: [], seats: sold([], { versionBlocks: [null, 110n, 100n] }) }), /out of order/);
-  assert.throws(() => read([], { event: three, count: 3, covered: [], seats: sold([], { versionBlocks: [null, 100n, 110n], atBlock: 109n }) }), /after atBlock/);
-  assert.equal(read([], { event: three, count: 3, covered: [], seats: sold([], { versionBlocks: [null, 100n, 110n], atBlock: 110n }) }).tickets.length, 0);
-  // A version past the stream's end has no batch before it yet.
+  assert.equal(run([100n, 110n, 120n], stream, three).tickets.length, 0);
+  assert.throws(() => read([], { event: three, count: 3, covered: [], seats: sold([], { versionBlocks: [100n, 120n, 110n] }) }), /out of order/);
+  assert.throws(() => read([], { event: three, count: 3, covered: [], seats: sold([], { versionBlocks: [100n, 110n, 120n], atBlock: 119n }) }), /after atBlock/);
+  assert.equal(read([], { event: three, count: 3, covered: [], seats: sold([], { versionBlocks: [100n, 110n, 120n], atBlock: 120n }) }).tickets.length, 0);
+  // A version whose first batch is not posted yet has no block: at the stream's end exactly, and past it.
+  const atEnd = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: seated(), fromBatch: 3 }]);
+  assert.throws(() => run([100n, 130n], stream, atEnd), /must be null/);
+  assert.equal(run([100n, null], stream, atEnd).tickets.length, 0);
   const ahead = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: seated(), fromBatch: 4 }]);
-  assert.throws(() => run([null, 120n], stream, ahead), /must be null/);
-  assert.equal(run([null, null], stream, ahead).tickets.length, 0);
-  assert.equal(run([null, 120n], stream, eventOf([{ terms: seated(), fromBatch: 0 }, { terms: seated(), fromBatch: 3 }])).tickets.length, 0);
+  assert.throws(() => run([100n, 130n], stream, ahead), /must be null/);
+  assert.equal(run([100n, null], stream, ahead).tickets.length, 0);
+  // With no batch at all, no version has a block.
+  assert.equal(read([], { event, count: 0, covered: [], seats: sold([], { versionBlocks: [null, null] }) }).tickets.length, 0);
+  assert.throws(() => read([], { event, count: 0, covered: [], seats: sold([], { versionBlocks: [100n, null] }) }), /must be null/);
 });
