@@ -9,7 +9,8 @@
 //
 // A class sold through a seat book (pay mode 2) has no hidden claims: the book's record of a sale is the first claim
 // of that slot. A sale recorded in block B takes its place in the stream after every batch of block B or earlier
-// and before any later batch, and is judged once, under the terms version in force at that place.
+// and before any later batch, and is judged once, under the terms version of the last batch that stands before it
+// (the event's first version when none does). Nothing registered or posted later changes that judgement.
 
 import { x25519 } from "@noble/curves/ed25519.js";
 import { assertLength, equal, isZero, toHex, type Bytes } from "./bytes.ts";
@@ -52,9 +53,11 @@ export interface SeatSalesInput {
   /** The block the sales, the snapshot and `count` were read at: every sale up to it is in `sales`. */
   atBlock: bigint;
   /**
-   * For each version of `event.versions`, in order: the block of the batch just before its `fromBatch` (stream
-   * index fromBatch - 1), or null when fromBatch is 0. A version is in force for a sale exactly when that batch is
-   * in the sale's block or an earlier one.
+   * For each version of `event.versions`, in order: the block of its first batch (stream index `fromBatch`), or
+   * null while the stream has not reached that index (fromBatch >= count). A version after the first governs a
+   * sale exactly when that batch is in the sale's block or an earlier one; the first version governs every sale
+   * no later version does. So a sale is judged under the version of the last batch that stands before it, and a
+   * version registered later can never reach back to a sale already judged: its first batch is not posted yet.
    */
   versionBlocks: (bigint | null)[];
   /**
@@ -352,18 +355,19 @@ function validateInput(input: ReadInputV2): void {
     let before = 0n;
     for (const [k, v] of event.versions.entries()) {
       const vb = seats.versionBlocks[k]!;
-      // The batch before fromBatch does not exist at fromBatch 0, nor past the stream's end.
-      if (v.fromBatch === 0 || v.fromBatch > count) {
-        if (vb !== null) throw new Error(`version ${k} has no batch before it: its block must be null`);
+      // The version's first batch does not exist until the stream reaches its fromBatch.
+      if (v.fromBatch >= count) {
+        if (vb !== null) throw new Error(`version ${k}'s first batch is not posted yet: its block must be null`);
         continue;
       }
-      if (vb === null) throw new Error(`version ${k} needs the block of the batch before it`);
+      if (vb === null) throw new Error(`version ${k} needs the block of its first batch`);
       blockNumber(vb, `version ${k}'s block`);
       if (vb < before || vb > seats.atBlock) throw new Error(`version ${k}'s block is out of order or after atBlock`);
       before = vb;
-      // It must fit the batches given: those before fromBatch are in that block or earlier, the rest in it or later.
+      // It must fit the batches given: the first batch itself exactly, earlier ones in that block or earlier, later
+      // ones in it or later.
       for (const b of batches) {
-        if (b.index === v.fromBatch - 1 ? b.blockNumber !== vb : b.index < v.fromBatch ? b.blockNumber > vb : b.blockNumber < vb) {
+        if (b.index === v.fromBatch ? b.blockNumber !== vb : b.index < v.fromBatch ? b.blockNumber > vb : b.blockNumber < vb) {
           throw new Error(`version ${k}'s block does not fit batch ${b.index}`);
         }
       }
@@ -542,9 +546,13 @@ export function readEventV2(input: ReadInputV2): ReadResultV2 {
   const seats = input.seats;
   const sales = seats === null ? [] : seats.sales;
   const saleVerdicts: SaleVerdict[] = sales.map(() => "not-read");
-  /** Version j is in force for a sale of block B when the batch before its fromBatch is in block B or earlier. */
+  /**
+   * Version j governs a sale of block B when its first batch is in block B or earlier; the first version, when no
+   * later one does. Never by the version's registration alone: a version with no batch yet reaches no sale, so a
+   * read at a later block judges every earlier sale as a read at an earlier block did.
+   */
   const inForceFor = (j: number, B: bigint): boolean => {
-    if (event.versions[j]!.fromBatch <= start) return true;
+    if (j === 0) return true;
     const vb = seats!.versionBlocks[j]!;
     return vb !== null && vb <= B;
   };
@@ -709,7 +717,7 @@ export function readEventV2(input: ReadInputV2): ReadResultV2 {
     }
   }
 
-  // The sales after the last batch given: in force at once, with no batch to wait for. After a missing batch
+  // The sales after the last batch given: judged at once, with no batch to wait for. After a missing batch
   // nothing more is judged: the sales left stay "not-read".
   if (salesAreRead && missingFrom === null) judgeSalesBefore(null);
 
