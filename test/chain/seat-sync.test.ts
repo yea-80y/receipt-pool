@@ -86,6 +86,7 @@ afterEach(() => a?.stop());
 const ACCOUNT = K.account;
 const ORG = K.issuer;
 const POSTER = testKey("seat-sync/poster");
+const POSTER2 = testKey("seat-sync/poster-2");
 const WITNESS = testKey("seat-sync/claim-witness");
 const PAY_WITNESS = testKey("seat-book/pay-witness");
 const N = 30;
@@ -162,7 +163,7 @@ interface Ev {
   at: bigint;
 }
 
-function termsOf(ev: Ev, seatPay: number = PAY_MODE.SEAT_BOOK): Bytes {
+function termsOf(ev: Ev, seatPay: number = PAY_MODE.SEAT_BOOK, posters: TestKey[] = [POSTER]): Bytes {
   const until = ev.at + 30n * DAY;
   return encodeTermsV2({
     ...emptyTermsV2(),
@@ -175,21 +176,24 @@ function termsOf(ev: Ev, seatPay: number = PAY_MODE.SEAT_BOOK): Bytes {
       { key: WITNESS.addr, notAfter: until, firstSlot: 0, slotCount: 10 },
       ...(ev.seated ? [{ key: PAY_WITNESS.addr, notAfter: until, firstSlot: 10, slotCount: 20 }] : []),
     ],
-    posters: [{ kind: 0, key: POSTER.addr }],
+    posters: posters.map((p) => ({ kind: 0, key: p.addr })),
     claimKey: concat(new Uint8Array([CLAIM_KEY_X25519]), ev.claim.public),
     seatBook: ev.seated ? TEST_BOOK : ZERO20,
   });
 }
 
-/** Registers an event of the account in the registry, and (seated, unless told not to) in the book. */
-async function eventOn(label: string, o: { seated?: boolean; inBook?: boolean } = {}): Promise<Ev> {
+/**
+ * Registers an event of the account in the registry, and (seated, unless told not to) in the book. Seated: the class
+ * root names the book, and class 2 is sold through it unless `firstPay` says otherwise for the first version.
+ */
+async function eventOn(label: string, o: { seated?: boolean; inBook?: boolean; firstPay?: number } = {}): Promise<Ev> {
   const seated = o.seated ?? true;
   const salt = testBytes32(`seat-sync/${label}/salt`);
   const eventKey = deriveEventKey(TEST_CHAIN_ID, TEST_REGISTRY, ACCOUNT.addr, salt);
   const seats = seated && (o.inBook ?? true) ? await registerSeats(a, { account: ACCOUNT.addr, salt, seats: N, pay: PAY_WITNESS }) : null;
   const ev: Ev = { label, salt, eventKey, claim: claimKeyOf(eventKey, testBytes32(`seat-sync/${label}/kE`)), seated, seats, at: await a.time() };
   const root = classRoot(eventKey, N, seated ? TEST_BOOK : ZERO20, TABLE);
-  await registryCall(a, ACCOUNT.addr, "register", [toHex(salt), N, toHex(root), toHex(termsOf(ev))]);
+  await registryCall(a, ACCOUNT.addr, "register", [toHex(salt), N, toHex(root), toHex(termsOf(ev, o.firstPay))]);
   return ev;
 }
 
@@ -355,9 +359,12 @@ test("seat sales: every sale from the book's logs, proven against the head both 
     paged.sendsA.filter((s) => s.some((q) => q.method === "eth_getLogs")).map((s) => s.map((q) => BigInt(q.params[0].fromBlock))),
     [blocks.slice(0, 2), blocks.slice(2)],
   );
-  // One seat a call and one block a batch: the edges of the paging.
-  const one = await syncSeatSales(ops(), target(ev), SALES_START, { soldBlocksPerCall: 1, logBlocksPerCall: 1 });
+  // One seat a call and one block a batch: the edges of the paging (a count of seats the page size divides).
+  const single = watched();
+  const one = await syncSeatSales(single.ops, target(ev), SALES_START, { soldBlocksPerCall: 1, logBlocksPerCall: 1 });
   assert.deepEqual(one.sales, sales);
+  assert.equal(callsTo(single.a(), "soldBlocks(bytes32,uint32,uint32)"), N);
+  assert.equal(single.sendsA.filter((s) => s.some((q) => q.method === "eth_getLogs")).length, blocks.length);
 
   // The door: everything at one block; a seat the book sold admits its buyer, a claimed slot its owner, an unsold
   // seat is no ticket.
@@ -371,9 +378,23 @@ test("seat sales: every sale from the book's logs, proven against the head both 
     d.sync.batches.map((b) => b.index),
     [0, 1],
   );
+  // The batches as the stream's own read gives them: record, time, block and payload.
+  const stream = await syncEvent(ops(), { chainId: TEST_CHAIN_ID, stream: TEST_POOL, registry: TEST_REGISTRY, eventKey: ev.eventKey, account: ACCOUNT.addr }, 0n);
+  assert.deepEqual(
+    d.sync.batches,
+    stream.batches.map((b) => ({ ...stream.records[b.index]!, index: b.index, payload: b.payload })),
+  );
   assert.ok(d.sync.batches.every((b) => b.payload !== null && b.payload.length === 4000));
   assert.equal(d.sync.syncTime, r.block.time);
   assert.equal(d.sync.deviceTimeAtSync, now);
+  // The latest block time is the lower of the two operators'.
+  const latest = BigInt((await a.rpc("eth_getBlockByNumber", ["latest", false])).timestamp);
+  assert.equal(d.sync.latestBlockTime, latest);
+  const earlier: Change = (req, result) =>
+    req.method === "eth_getBlockByNumber" && req.params[0] === "latest" ? { ...result, timestamp: quantity(BigInt(result.timestamp) - 100n) } : result;
+  for (const pair of [ops(lie(earlier)), ops(undefined, lie(earlier))]) {
+    assert.equal((await syncDoorV2(pair, await pinsOf(ev), ev.claim.secret, now)).sync.latestBlockTime, latest - 100n);
+  }
   assert.equal(d.view.read.settled, true);
   assert.deepEqual(
     d.view.read.sales.map((s) => s.verdict),
@@ -403,7 +424,8 @@ test("resume: from a proven head only the later sales are read; at the head noth
   const b4 = await buy(ev, p4);
   const p5 = bought(ev, [26, 27, 28], [K.holderA, K.holderA, K.holderB]);
   const b5 = await buy(ev, p5);
-  await a.finalise();
+  // Two blocks more: the last purchase's block is the finalised one, the block the read is at.
+  await a.rpc("anvil_mine", ["0x2", "0x1"]);
   const all = salesOf([
     [p1, b1],
     [p2, BigInt(r2.blockNumber)],
@@ -414,6 +436,7 @@ test("resume: from a proven head only the later sales are read; at the head noth
 
   const w = watched();
   const later = await syncSeatSales(w.ops, target(ev), first.head);
+  assert.equal(later.block.number, b5);
   assert.deepEqual(later.from, first.head);
   assert.deepEqual(later.sales, all.slice(4));
   assert.deepEqual(later.head, foldSales(SALES_START, all));
@@ -497,32 +520,39 @@ const logWord = (at: (n: number) => number, w: string) =>
 test("lying operators: a wrong answer from one costs a request, never another list of sales; both lying the same way proves nothing", async () => {
   const { ev, sales, group, last } = await standardSales();
   // Seat 25 is the only sale in its block, the one after batch 1's (no sale there); the group's block holds two logs.
-  const lies: [string, Change][] = [
-    ["soldBlocks shows a sold seat unsold", soldAt(25, () => null)],
-    ["soldBlocks names another block", soldAt(25, (b) => b - 1n)],
-    ["soldBlocks names a block past the one read", soldAt(25, () => last + 100n)],
-    ["events names too few seats", seatsShown(25)],
-    ["events names more seats than any event may have", seatsShown(2 ** 32 - 1)],
-    ["a log dropped", logsAt(group, (l) => l.slice(1))],
-    ["a log repeated", logsAt(group, (l) => [...l, l[0]])],
-    ["a log from the block before", logsAt(group, firstLog((l) => ({ ...l, blockNumber: quantity(group - 1n) })))],
-    ["another owner", logsAt(group, logWord((n) => 8 + n, addrWord(K.stranger.addr)))],
-    ["another ref", logsAt(group, logWord((n) => 9 + 2 * n, bytesWord(testBytes32("another ref"))))],
-    ["another key part", logsAt(group, logWord(() => 5, bytesWord(testBytes32("another key part"))))],
-    ["another seat", logsAt(group, logWord(() => 7, uintWord(29)))],
-    ["a log from another address", logsAt(group, firstLog((l) => ({ ...l, address: toHex(testAddress("not the book")) })))],
-    ["another event's log", logsAt(group, firstLog((l) => ({ ...l, topics: [l.topics[0], toHex(testBytes32("another event"))] })))],
-    ["another event signature", logsAt(group, firstLog((l) => ({ ...l, topics: [toHex(testBytes32("Bought")), l.topics[1]] })))],
-    ["a third topic", logsAt(group, firstLog((l) => ({ ...l, topics: [...l.topics, toHex(testBytes32("extra"))] })))],
-    ["a removed log", logsAt(group, firstLog((l) => ({ ...l, removed: true })))],
-    ["no list of logs", logsAt(group, () => null)],
-    ["data that is not hex", logsAt(group, firstLog((l) => ({ ...l, data: "0xzz" })))],
+  // The third column: whether operator a gets as far as being asked for logs.
+  const lies: [string, Change, boolean][] = [
+    ["soldBlocks shows a sold seat unsold", soldAt(25, () => null), true],
+    ["soldBlocks names another block", soldAt(25, (b) => b - 1n), true],
+    ["soldBlocks names a block past the one read", soldAt(25, () => last + 100n), false],
+    ["events names too few seats", seatsShown(25), true],
+    ["events names more seats than any event may have", seatsShown(2 ** 32 - 1), false],
+    ["an events answer cut short", (req, result) => (isCall(req, "events(bytes32)") ? result.slice(0, -64) : result), false],
+    ["a log dropped", logsAt(group, (l) => l.slice(1)), true],
+    ["a log repeated", logsAt(group, (l) => [...l, l[0]]), true],
+    ["a log from the block before", logsAt(group, firstLog((l) => ({ ...l, blockNumber: quantity(group - 1n) }))), true],
+    ["another owner", logsAt(group, logWord((n) => 8 + n, addrWord(K.stranger.addr))), true],
+    ["another ref", logsAt(group, logWord((n) => 9 + 2 * n, bytesWord(testBytes32("another ref")))), true],
+    ["another key part", logsAt(group, logWord(() => 5, bytesWord(testBytes32("another key part")))), true],
+    ["another seat", logsAt(group, logWord(() => 7, uintWord(29))), true],
+    ["a log cut short", logsAt(group, firstLog((l) => ({ ...l, data: l.data.slice(0, -64) }))), true],
+    ["a log from another address", logsAt(group, firstLog((l) => ({ ...l, address: toHex(testAddress("not the book")) }))), true],
+    ["another event's log", logsAt(group, firstLog((l) => ({ ...l, topics: [l.topics[0], toHex(testBytes32("another event"))] }))), true],
+    ["another event signature", logsAt(group, firstLog((l) => ({ ...l, topics: [toHex(testBytes32("Bought")), l.topics[1]] }))), true],
+    ["a third topic", logsAt(group, firstLog((l) => ({ ...l, topics: [...l.topics, toHex(testBytes32("extra"))] }))), true],
+    ["no topics", logsAt(group, firstLog(({ topics: _, ...l }) => l)), true],
+    ["a removed log", logsAt(group, firstLog((l) => ({ ...l, removed: true }))), true],
+    ["removed as a string", logsAt(group, firstLog((l) => ({ ...l, removed: "true" }))), true],
+    ["a log that is null", logsAt(group, (l) => [null, ...l.slice(1)]), true],
+    ["no list of logs", logsAt(group, () => null), true],
+    ["data that is not hex", logsAt(group, firstLog((l) => ({ ...l, data: "0xzz" }))), true],
   ];
-  for (const [name, change] of lies) {
+  for (const [name, change, aAsksLogs] of lies) {
     const w = watched(lie(change));
     const r = await syncSeatSales(w.ops, target(ev)).catch((e) => assert.fail(`${name}: ${e.message}`));
     assert.deepEqual(r.sales, sales, name);
     assert.ok(logRequests(w.b()).length > 0, `${name}: b gives the logs`);
+    assert.equal(logRequests(w.a()).length > 0, aAsksLogs, `${name}: a asked for logs`);
     await fails(syncSeatSales(ops(lie(change), lie(change)), target(ev)), "sales-not-proven", "a:", "b:").catch((e) =>
       assert.fail(`${name}, both: ${e.message}`),
     );
@@ -578,14 +608,19 @@ test("sales sources: tried before each operator's logs; one that fails or gives 
     throw new Error("source down");
   };
   const nothing: SalesSource = async () => null;
-  const junk = (async () => [{ block: 1, data: "0x00" }]) as unknown as SalesSource;
+  // The true logs, with each block as a number; and with the data as hex.
+  const blockAsNumber = (async (book: Bytes, eventKey: Bytes, list: bigint[]) =>
+    (await trueLogs(book, eventKey, list))!.map((l) => ({ ...l, block: Number(l.block) }))) as unknown as SalesSource;
+  const dataAsHex = (async (book: Bytes, eventKey: Bytes, list: bigint[]) =>
+    (await trueLogs(book, eventKey, list))!.map((l) => ({ ...l, data: toHex(l.data) }))) as unknown as SalesSource;
 
   // The first source whose logs prove is used, and no operator is asked for logs.
   const w = watched();
-  const r = await syncSeatSales(w.ops, target(ev), SALES_START, { salesSources: [throwing, nothing, junk, altered, trueLogs] });
+  const r = await syncSeatSales(w.ops, target(ev), SALES_START, { salesSources: [throwing, nothing, blockAsNumber, dataAsHex, altered, trueLogs] });
   assert.deepEqual(r.sales, sales);
   assert.equal(logRequests([...w.a(), ...w.b()]).length, 0);
-  assert.deepEqual(given, [blocks, blocks]);
+  assert.equal(given.length, 4);
+  assert.deepEqual(given[3], blocks);
 
   // Only an altered source: passed over, operator a's logs used.
   given.length = 0;
@@ -610,19 +645,26 @@ test("sales sources: tried before each operator's logs; one that fails or gives 
   );
   assert.equal(given.length, 1);
   // The failure names each source and why: the caller's in order, then each operator.
+  const failing = [throwing, nothing, blockAsNumber, dataAsHex];
   await fails(
-    syncSeatSales(ops(undefined, undefined, [true, true]), target(ev), SALES_START, { salesSources: [throwing, nothing, junk] }),
+    syncSeatSales(ops(undefined, undefined, [true, true]), target(ev), SALES_START, { salesSources: failing }),
     "sales-not-proven",
-    "source 0: source down; source 1: gave no logs; source 2: log 0 is not a block and bytes; a: gives no logs; b: gives no logs",
+    "source 0: source down; source 1: gave no logs; source 2: log 0 is not a block and bytes; source 3: log 0 is not a block and bytes; " +
+      "a: gives no logs; b: gives no logs",
   );
   // Sources that all fail leave the operators' logs to prove.
-  assert.deepEqual((await syncSeatSales(ops(), target(ev), SALES_START, { salesSources: [throwing, nothing, junk] })).sales, sales);
+  assert.deepEqual((await syncSeatSales(ops(), target(ev), SALES_START, { salesSources: failing })).sales, sales);
 
-  // A source is asked with the blocks each operator names: when a's miss one, again with b's.
-  given.length = 0;
-  const r4 = await syncSeatSales(ops(lie(soldAt(25, () => null))), target(ev), SALES_START, { salesSources: [trueLogs] });
-  assert.deepEqual(r4.sales, sales);
-  assert.deepEqual(given, [blocks.slice(0, 2), blocks]);
+  // A source is asked with the blocks each operator names: when a's miss one, or name another, again with b's.
+  for (const change of [soldAt(25, () => null), soldAt(25, (b) => b - 1n)]) {
+    given.length = 0;
+    const w4 = watched(lie(change));
+    assert.deepEqual((await syncSeatSales(w4.ops, target(ev), SALES_START, { salesSources: [trueLogs] })).sales, sales);
+    assert.equal(given.length, 2);
+    assert.deepEqual(given[1], blocks);
+    assert.notDeepEqual(given[0], blocks);
+    assert.equal(logRequests(w4.b()).length, 0);
+  }
 });
 
 test("two events in one book: each event's sales are its own, also when they share a block", async () => {
@@ -671,12 +713,13 @@ test("version blocks: the block of the batch before each version's first, agreed
   // In one block: a sale, batch 4, a sale.
   const rs = await inOneBlock(a, [buyTx(ev, p2), postSend(POSTER.addr, payload()), buyTx(ev, p3)]);
   const b4 = BigInt(rs[1].blockNumber);
-  // Version 1 (from batch 5): class 2 is no longer sold through the book.
-  await registryCall(a, ACCOUNT.addr, "update", [toHex(ev.eventKey), toHex(termsOf(ev, PAY_MODE.HIDDEN_CLAIM))]);
+  // Version 1 (from batch 5): class 2 is no longer sold through the book, and a second poster is listed.
+  await registryCall(a, ACCOUNT.addr, "update", [toHex(ev.eventKey), toHex(termsOf(ev, PAY_MODE.HIDDEN_CLAIM, [POSTER, POSTER2]))]);
   const p4 = bought(ev, [15], [K.holderC]);
   const b5 = await buy(ev, p4); // a later block
   assert.ok(b5 > b4);
   await postBatch(POSTER); // batch 5
+  await postBatch(POSTER2); // batch 6
   await a.finalise();
   const now = (await a.time()) + 5n;
 
@@ -693,7 +736,7 @@ test("version blocks: the block of the batch before each version's first, agreed
   // The batches before the event's first version are not read for it.
   assert.deepEqual(
     r.sync.batches.map((b) => b.index),
-    [2, 3, 4, 5],
+    [2, 3, 4, 5, 6],
   );
   // Under the rule: a sale in a block before batch 4's is under version 0; one in batch 4's block (before it in the
   // block or after it) or later is under version 1.
@@ -706,14 +749,21 @@ test("version blocks: the block of the batch before each version's first, agreed
   assert.deepEqual(p.sync.seats!.versionBlocks, [b1, b4]);
   assert.deepEqual(verdicts(p.view.read.sales), ["11:ticket", "12:ticket", "13:ticket", "14:ticket", "15:ticket"]);
   assert.deepEqual(verdicts(p.view.snapshot.read.sales), verdicts(r.view.read.sales));
+  // The poster only the unpinned version lists is fetched too: neither read is left asking for it.
+  assert.ok(p.sync.covered!.some((k) => toHex(k) === toHex(POSTER2.addr)));
+  assert.deepEqual([p.view.read.needPosters, p.view.snapshot.read.needPosters], [[], []]);
+  assert.deepEqual(
+    p.sync.batches.map((b) => b.index),
+    [2, 3, 4, 5, 6],
+  );
 
   // The records come from both operators: one that differs is a disagreement.
   const flip: Change = (req, result) => (isCall(req, "recordsAt(uint256[])") ? setWord(result, 3, uintWord(1n << 200n)) : result);
   await fails(syncDoorV2(ops(lie(flip)), await pinsOf(ev), ev.claim.secret, now), "operators-disagree", "recordsAt()");
-  // A version said to start past the stream's end: no batch before it can be named.
+  // A version said to start past the stream's end (7 batches): no batch before it can be named.
   const past: Change = (req, result) =>
-    isCall(req, "version(bytes32,uint256)") && String(req.params[0].data).endsWith(uintWord(1)) ? setWord(result, 1, uintWord(9)) : result;
-  await fails(syncDoorV2(ops(lie(past), lie(past)), await pinsOf(ev), ev.claim.secret, now), "rpc", "batch 9");
+    isCall(req, "version(bytes32,uint256)") && String(req.params[0].data).endsWith(uintWord(1)) ? setWord(result, 1, uintWord(8)) : result;
+  await fails(syncDoorV2(ops(lie(past), lie(past)), await pinsOf(ev), ev.claim.secret, now), "rpc", "batch 8, past the stream's 7 batches");
 });
 
 test("requests stay in scope: no seated class asks no seat book; a book with no sales gives a settled view", async () => {
@@ -758,9 +808,34 @@ test("requests stay in scope: no seated class asks no seat book; a book with no 
         toBook.map((q) => q.params[0].data.slice(0, 10)),
         [sel("headOf(bytes32)")],
       );
+      // Every version starts at batch 0: no record is asked for its block.
+      assert.equal(callsTo(reqs, "recordsAt(uint256[])"), 0);
     }
   }
   assert.equal(says((await syncDoorV2(ops(), await pinsOf(empty), empty.claim.secret, now)).view, qr(empty, 4, K.holderB), now), "admit/on-chain");
+});
+
+test("a book only a later version sells through is read for what the chain shows, also when the pass pins the earlier one", async () => {
+  const later = await eventOn("later", { firstPay: PAY_MODE.HIDDEN_CLAIM });
+  const b0 = await postBatch(POSTER); // batch 0
+  await registryCall(a, ACCOUNT.addr, "update", [toHex(later.eventKey), toHex(termsOf(later))]); // version 1, from batch 1
+  const p = bought(later, [12], [K.holderB]);
+  const sold = await buy(later, p);
+  await postBatch(POSTER); // batch 1
+  await a.finalise();
+  const now = (await a.time()) + 5n;
+  for (const pinned of [1, 2]) {
+    const d = await syncDoorV2(ops(), await pinsOf(later, pinned), later.claim.secret, now);
+    assert.deepEqual(d.sync.seats, { book: TEST_BOOK, atBlock: d.block.number, versionBlocks: [null, b0], sales: salesOf([[p, sold]]) });
+    assert.equal(d.view.snapshot.read.needSeatBook, null);
+    assert.deepEqual(
+      d.view.snapshot.read.sales.map((s) => s.verdict),
+      ["ticket"],
+    );
+    // Pinned to version 0 only, the change the pass does not pin reads the sale otherwise: the door cannot confirm
+    // it either way. With both pinned, the buyer is admitted.
+    assert.equal(says(d.view, qr(later, 12, K.holderB), now), pinned === 1 ? "cannot-confirm/event-changed" : "admit/on-chain");
+  }
 });
 
 test("rounds: each owner the read finds is fetched at the same block until nothing more is asked; a move by an owner's own key applies", async () => {
@@ -775,6 +850,7 @@ test("rounds: each owner the read finds is fetched at the same block until nothi
   const seat = seatSecret(CTX, ev.eventKey, TEST_BOOK, 12, p.oneTime.public, p.oneTime.secret, ev.claim.public)!;
   const giftB = buildMove(CTX, ev.eventKey, seat, { n: 0, v: 0 }, { newOwner: K.holderC.addr, ref: testBytes32("gift/12") }, K.holderB.priv);
   await postBatch(K.holderB, [giftB]); // batch 2
+  await postBatch(POSTER); // batch 3: fetched in the first round, before batches 1 and 2
   // Made after the block read: never part of it.
   await a.finalise();
   await postBatch(K.holderC);
@@ -784,15 +860,16 @@ test("rounds: each owner the read finds is fetched at the same block until nothi
   // Round 1: the account's key, the poster and the book. Round 2: A (the claim) and B (the sale). Round 3: C. Then
   // the read asks for nothing.
   const w = watched();
-  const r = await syncDoorV2(w.ops, pins, ev.claim.secret, now, { maxRounds: 3 });
+  const r = await syncDoorV2(w.ops, pins, ev.claim.secret, now);
   assert.equal(r.view.read.settled, true);
-  assert.equal(r.sync.count, 3);
+  assert.equal(r.sync.count, 4);
   assert.deepEqual(
     r.sync.batches.map((b) => [b.index, toHex(b.poster)]),
     [
       [0, toHex(POSTER.addr)],
       [1, toHex(K.holderA.addr)],
       [2, toHex(K.holderB.addr)],
+      [3, toHex(POSTER.addr)],
     ],
   );
   const hexes = (xs: Bytes[]) => xs.map(toHex);
@@ -821,6 +898,7 @@ test("rounds: each owner the read finds is fetched at the same block until nothi
   assert.equal(callsTo(w.a(), "headsOf(address[])"), 3);
   assert.equal(callsTo(w.a(), "head()"), 1);
 
+  assert.equal((await syncDoorV2(ops(), pins, ev.claim.secret, now, { maxRounds: 3 })).view.read.settled, true);
   await fails(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxRounds: 2 }), "too-many-rounds");
   await fails(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxRounds: 1 }), "too-many-rounds", "after 1 rounds", "2 keys");
   for (const maxRounds of [0, 1.5]) await assert.rejects(syncDoorV2(ops(), pins, ev.claim.secret, now, { maxRounds }), /maxRounds/);
