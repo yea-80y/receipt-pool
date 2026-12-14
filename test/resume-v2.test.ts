@@ -1,31 +1,22 @@
 // Checkpoint and resume on schema 2. A read resumed from the checkpoint of an earlier settled read gives what a read
 // of the whole gives. A checkpoint that the chain as read now contradicts, or that no reader following the rule
 // writes, is a CheckpointMismatch; one this reader cannot carry on from is a CheckpointNotResumable (read from the
-// start instead). The resumed read's input holds only what came after the checkpoint.
+// start instead). The resumed read's input holds only what came after the checkpoint. The named cases and refusals
+// are the vectors' (scripts/lib/resume-v2-cases.ts).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
-  CheckpointMismatch,
-  CheckpointNotResumable,
-  OWNER_ALLOWANCE,
-  PAY_MODE,
-  concat,
-  readEventV2,
-  toHex,
-  type ReadResultV2,
-} from "../src/index.ts";
+import { CheckpointMismatch, CheckpointNotResumable, OWNER_ALLOWANCE, readEventV2, toHex, type ReadResultV2 } from "../src/index.ts";
 import { cutAt, cutBlocks, restAfter, resumeDiffers } from "../scripts/lib/cut-v2.ts";
-import { CUTOFF, SEAT, SEAT_CLASSES, SLOT, W, WorldV2 } from "../scripts/lib/world-v2.ts";
-import { DAY, testBytes32 } from "../scripts/lib/fixtures.ts";
+import { checkpointAt, ownersChain, resumeCases, resumeRefusals, seatedLife, UNSUPPORTED_KEY } from "../scripts/lib/resume-v2-cases.ts";
+import { SEAT, SEAT_CLASSES, SLOT, W, WorldV2 } from "../scripts/lib/world-v2.ts";
+import { testBytes32 } from "../scripts/lib/fixtures.ts";
 import { readInputV2FromJson, readInputV2ToJson, readResultV2ToJson, readerStateV2FromJson, readerStateV2ToJson } from "../scripts/lib/json-v2.ts";
 
 const A = W.holderA;
 const B = W.holderB;
 const C = W.holderC;
 const P1 = W.poster1;
-const HIDDEN = { payMode: PAY_MODE.HIDDEN_CLAIM };
-const UNSUPPORTED_KEY = concat(new Uint8Array([2]), new Uint8Array(32).fill(7));
 
 const copy = (j: any): any => JSON.parse(JSON.stringify(j));
 const read = (input: any, cp?: any): ReadResultV2 => readEventV2(readInputV2FromJson(input), cp === undefined ? undefined : readerStateV2FromJson(cp));
@@ -34,19 +25,14 @@ const stateJson = (r: ReadResultV2): any => (r.resume === null ? null : readerSt
 const ticketOf = (r: { tickets: any[] }, slot: number) => r.tickets.find((t) => t.slot === slot);
 const hex = toHex;
 
-/** The checkpoint (JSON) a read of `j` cut at block X leaves, or null. */
-function checkpointAt(j: any, X: bigint, late = false): any | null {
-  const cut = cutAt(j, X, late);
-  return cut === null ? null : stateJson(read(cut));
-}
-
 /** Resume = full read at every block `j` can be cut at, the cut both before and after a registration at its count. */
 function resumesEverywhere(j: any): number {
   const full = asJson(read(j));
   let n = 0;
   for (const X of cutBlocks(j)) {
     for (const late of [false, true]) {
-      const cp = checkpointAt(j, X, late);
+      const cut = cutAt(j, X, late);
+      const cp = cut === null ? null : stateJson(read(cut));
       if (cp === null) continue;
       const d = resumeDiffers(full, asJson(read(restAfter(j, cp), cp)), cp.count);
       assert.equal(d, null, `cut at block ${X}${late ? ", late" : ""}: ${d}`);
@@ -56,45 +42,44 @@ function resumesEverywhere(j: any): number {
   return n;
 }
 
-const mismatch = (f: () => unknown, what?: RegExp) =>
-  assert.throws(f, (e: unknown) => e instanceof CheckpointMismatch && (what === undefined || what.test((e as Error).message)), `${what ?? "a contradiction"}`);
-const notResumable = (f: () => unknown) => assert.throws(f, (e: unknown) => e instanceof CheckpointNotResumable);
-const neverWritten = (f: () => unknown) => mismatch(f, /a state this rule never writes/);
-/** A refusal of the input itself: neither category of a checkpoint. */
-const refused = (f: () => unknown, what: RegExp) =>
-  assert.throws(f, (e: unknown) => !(e instanceof CheckpointMismatch) && !(e instanceof CheckpointNotResumable) && what.test((e as Error).message));
+// ------------------------------------------------------------------ the named cases of the vectors
 
-/**
- * A seated event's life, one batch or sale a block:
- *   block 1  batch 0: a hidden claim of slot 12 for A
- *   block 2  sales 0, 1: seats 0 and 1 to B
- *   block 3  batch 1: B gives seat 0 to C
- *   block 4  batch 2: B's own batch with no move of seat 1 (its allowance: 1 used)
- *   block 5  batch 3: the same (allowance used up)
- *   block 6  batch 4: B's own batch with the move of seat 1 to C: not read
- *            (then a second version and a second account key, from batch 5)
- *   block 7  sale 2: seat 14 to A
- *   block 8  batch 5: the new key voids slot 12
- *   block 9  batch 6: A gives seat 14 to B
- */
-function seatedLife(name = "resume/seated-life") {
-  const w = new WorldV2(name, { classes: SEAT_CLASSES, seatBook: W.book.addr });
-  w.setKey(W.issuer);
-  w.terms(w.termsV2());
-  const h = w.claim(SEAT.hidden4, A.addr, W.issuer);
-  w.post(P1, [h.entry], undefined, 1n);
-  const b = w.purchase([SEAT.seat, SEAT.seat2], B.addr, 2n);
-  w.post(P1, [w.move(b.ticket(SEAT.seat), { n: 0, v: 0 }, C.addr, B)], undefined, 3n);
-  w.post(B, [], undefined, 4n);
-  w.post(B, [], undefined, 5n);
-  w.post(B, [w.move(b.ticket(SEAT.seat2), { n: 0, v: 0 }, C.addr, B)], undefined, 6n);
-  w.terms(w.termsV2({ transferCutoff: CUTOFF + DAY }));
-  w.setKey(W.issuer2);
-  const s = w.purchase([SEAT.five], A.addr, 7n);
-  w.post(P1, [w.voidE(h, 0, W.issuer2)], undefined, 8n);
-  w.post(P1, [w.move(s.ticket(SEAT.five), { n: 0, v: 0 }, B.addr, A)], undefined, 9n);
-  return { w, j: readInputV2ToJson(w.input()) as any };
-}
+test("every named resume case gives what the full read of its whole input gives", () => {
+  for (const c of resumeCases) {
+    const { state, input, whole } = c.build();
+    const resumed = read(input, state);
+    assert.equal(resumeDiffers(asJson(read(whole)), asJson(resumed), state.count), null, c.name);
+  }
+});
+
+test("every named refusal has the outcome it names, for the reason it names", () => {
+  for (const c of resumeRefusals) {
+    const { state, input } = c.build();
+    assert.throws(
+      () => read(input, state),
+      (e: unknown) => {
+        const kind = e instanceof CheckpointMismatch ? "contradiction" : e instanceof CheckpointNotResumable ? "not-resumable" : "refused";
+        assert.equal(kind, c.outcome, `${c.name}: ${(e as Error).message}`);
+        if (c.message) assert.match((e as Error).message, c.message, c.name);
+        return true;
+      },
+      c.name,
+    );
+  }
+});
+
+test("each refusal's base is resumed: every one is refused for the edit it makes", () => {
+  const { j } = seatedLife();
+  for (const [X, late] of [[4n, false], [7n, false], [7n, true], [9n, false]] as const) {
+    const cp = checkpointAt(j, X, late);
+    assert.doesNotThrow(() => read(restAfter(j, cp), cp), `block ${X}${late ? ", late" : ""}`);
+  }
+  const cut = cutAt(j, 4n)!;
+  const cp = checkpointAt(cut, 4n);
+  assert.doesNotThrow(() => read(restAfter(cut, cp), cp));
+});
+
+// ------------------------------------------------------------------ resume = full read
 
 test("the seated life reads as its story says", () => {
   const r = read(seatedLife().j);
@@ -156,7 +141,7 @@ test("a resumed read with nothing new gives the checkpoint back, and from = its 
 
 test("the allowance an owner used before the checkpoint goes on counting after it", () => {
   const { j } = seatedLife();
-  const cp = checkpointAt(j, 4n)!;
+  const cp = checkpointAt(j, 4n);
   assert.equal(cp.count, 3);
   assert.equal(ticketOf(cp, SEAT.seat2).misses, 1);
   const r = read(restAfter(j, cp), cp);
@@ -169,7 +154,7 @@ test("the allowance an owner used before the checkpoint goes on counting after i
 
 test("a resumed read neither changes the checkpoint it was given nor shares anything with it", () => {
   const { j } = seatedLife();
-  const cpJson = checkpointAt(j, 4n)!;
+  const cpJson = checkpointAt(j, 4n);
   const cp = readerStateV2FromJson(copy(cpJson));
   const r = readEventV2(readInputV2FromJson(restAfter(j, cpJson)), cp);
   assert.deepEqual(readerStateV2ToJson(cp), cpJson);
@@ -182,6 +167,11 @@ test("a resumed read neither changes the checkpoint it was given nor shares anyt
   cp.sales.length = 0;
   cp.versions[0]!.pin.fill(0xee);
   assert.deepEqual(asJson(r), before);
+  // Nor does a later change to the result reach the checkpoint it wrote.
+  const written = stateJson(r);
+  r.tickets[0]!.state.owner.fill(0xdd);
+  r.sales.length = 0;
+  assert.deepEqual(stateJson(r), written);
 });
 
 // ------------------------------------------------------------------ which reads leave a checkpoint
@@ -250,253 +240,12 @@ test("a read of a stream that has not reached the event's first batch leaves no 
   assert.equal(r.resume, null);
 });
 
-// ------------------------------------------------------------------ the resumed read's own input
-
-test("a resumed read takes batches from the checkpoint's count and sales from its sale count", () => {
-  const { j } = seatedLife();
-  const cp = checkpointAt(j, 4n)!;
-  const rest = restAfter(j, cp);
-  const early = copy(rest);
-  early.batches.unshift(copy(j.batches[2]));
-  refused(() => read(early, cp), /before the checkpoint/);
-  const salesFromZero = copy(rest);
-  salesFromZero.seats.sales = j.seats.sales;
-  refused(() => read(salesFromZero, cp), /every sale from index 2/);
-  const gap = copy(rest);
-  gap.batches.splice(1, 1);
-  refused(() => read(gap, cp), /every batch/);
-});
-
-// ------------------------------------------------------------------ contradictions
-
-test("a checkpoint of another event, another claim key or a later point of the stream is a contradiction", () => {
-  const { j } = seatedLife();
-  const cp = checkpointAt(j, 4n)!;
-  const rest = restAfter(j, cp);
-  const withCp = (edit: (s: any) => void) => {
-    const s = copy(cp);
-    edit(s);
-    return () => read(rest, s);
-  };
-  mismatch(withCp((s) => (s.chainId = "1")), /another event/);
-  mismatch(withCp((s) => (s.pool = hex(testBytes32("resume/pool").slice(12)))), /another event/);
-  mismatch(withCp((s) => (s.eventKey = hex(testBytes32("resume/event")))), /another event/);
-  mismatch(withCp((s) => (s.N = s.N + 1)), /another event/);
-  mismatch(withCp((s) => (s.root = hex(testBytes32("resume/root")))), /another event/);
-  mismatch(() => read({ ...rest, claimSecret: hex(testBytes32("resume/another-claim-secret")) }, cp), /another claim key/);
-  // The same block, nothing new: a stream with fewer batches, or a read of an earlier block.
-  const same = restAfter(cutAt(j, 4n)!, cp);
-  assert.doesNotThrow(() => read(same, cp));
-  mismatch(() => read({ ...same, count: cp.count - 1 }, cp), /fewer batches/);
-  mismatch(() => read({ ...same, atBlock: "3" }, cp), /earlier block/);
-});
-
-test("a registry that does not extend what the checkpoint holds is a contradiction", () => {
-  const { j } = seatedLife();
-  // At block 7 the stream holds 5 batches; the second version and key start at batch 5 and are held.
-  const cp = checkpointAt(j, 7n)!;
-  assert.deepEqual([cp.count, cp.versions.length, cp.keys.length], [5, 2, 2]);
-  const rest = restAfter(j, cp);
-  const withRest = (edit: (x: any) => void) => {
-    const x = copy(rest);
-    edit(x);
-    return () => read(x, cp);
-  };
-  assert.doesNotThrow(withRest(() => {}));
-  mismatch(withRest((x) => ((x.event.versions = [x.event.versions[0]]), (x.seats.versionBlocks = [x.seats.versionBlocks[0]]))), /version it holds is gone/);
-  mismatch(withRest((x) => (x.event.versions[1].terms = x.event.versions[0].terms)), /version 1 differs/);
-  mismatch(withRest((x) => (x.event.versions[1].time = String(BigInt(x.event.versions[1].time) + 1n))), /version 1 differs/);
-  mismatch(withRest((x) => (x.event.versions[0].fromBatch = 1)), /version 0 differs/);
-  mismatch(
-    withRest((x) => {
-      x.event.versions.splice(1, 0, { ...x.event.versions[0], fromBatch: 4 });
-      x.seats.versionBlocks.splice(1, 0, "6");
-    }),
-    /version 1 differs/,
-  );
-  mismatch(withRest((x) => (x.event.keys = [x.event.keys[0]])), /account key it holds is gone/);
-  mismatch(withRest((x) => (x.event.keys[1].key = hex(W.stranger.addr))), /account key 1 differs/);
-  mismatch(withRest((x) => x.event.keys.splice(1, 0, { key: hex(W.stranger.addr), fromBatch: 4 })), /account key 1 differs/);
-  // A version or key registered after it starts at its count or later.
-  const late = checkpointAt(j, 7n, true)!;
-  assert.deepEqual([late.versions.length, late.keys.length], [1, 1]);
-  assert.doesNotThrow(() => read(restAfter(j, late), late));
-  const lateRest = (edit: (x: any) => void) => {
-    const x = restAfter(j, late);
-    edit(x);
-    return () => read(x, late);
-  };
-  mismatch(lateRest((x) => ((x.event.versions[1].fromBatch = 4), (x.seats.versionBlocks[1] = "6"))), /version 1 is not in it, yet starts before its count/);
-  mismatch(lateRest((x) => (x.event.keys[1].fromBatch = 4)), /account key 1 is not in it/);
-});
-
-test("a cancel that does not extend what the checkpoint holds is a contradiction", () => {
-  const { j } = seatedLife();
-  const cp = checkpointAt(j, 7n)!;
-  const rest = restAfter(j, cp);
-  // A cancel after it is news; one before its count contradicts it.
-  assert.doesNotThrow(() => read({ ...rest, event: { ...rest.event, cancelled: true, cancelledFromBatch: 5 } }, cp));
-  mismatch(() => read({ ...rest, event: { ...rest.event, cancelled: true, cancelledFromBatch: 4 } }, cp), /cancel/);
-  const cancelled = { ...copy(cp), cancelled: true, cancelledFromBatch: 5 };
-  mismatch(() => read(rest, cancelled), /cancel/);
-  mismatch(() => read({ ...rest, event: { ...rest.event, cancelled: true, cancelledFromBatch: 6 } }, cancelled), /cancel/);
-  assert.doesNotThrow(() => read({ ...rest, event: { ...rest.event, cancelled: true, cancelledFromBatch: 5 } }, cancelled));
-});
-
-test("a batch, a version's first batch or a sale at or before the checkpoint's block is a contradiction, and so is a seat sold again", () => {
-  const { j } = seatedLife();
-  const cp = checkpointAt(j, 4n)!;
-  const rest = restAfter(j, cp);
-  const withRest = (edit: (x: any) => void) => {
-    const x = copy(rest);
-    edit(x);
-    return () => read(x, cp);
-  };
-  mismatch(withRest((x) => (x.batches[0].blockNumber = "4")), /batch 3 is in a block it was read at or before/);
-  mismatch(withRest((x) => (x.seats.versionBlocks[0] = "0")), /version 0's block differs/);
-  mismatch(withRest((x) => (x.seats.sales[0].block = "4")), /sale of seat 14 is in a block it was read at or before/);
-  mismatch(withRest((x) => (x.seats.sales[0].slot = SEAT.seat)), /seat 0 is sold again/);
-  // A version registered after it whose first batch is not given: its block still landed after the checkpoint's.
-  const late = checkpointAt(j, 7n, true)!;
-  const x = restAfter(j, late);
-  x.batches = [];
-  x.covered = [];
-  x.seats.versionBlocks[1] = "7";
-  mismatch(() => read(x, late), /version 1's first batch is in a block it was read at or before/);
-});
-
-// ------------------------------------------------------------------ not resumable
-
-test("a checkpoint this reader would have read differently, or of another book, is not resumable", () => {
-  const { j } = seatedLife();
-  const cp = checkpointAt(j, 4n)!;
-  const rest = restAfter(j, cp);
-  notResumable(() => read(rest, { ...copy(cp), versions: [{ ...cp.versions[0], verdict: "invalid" }, ...cp.versions.slice(1)] }));
-  notResumable(() => read(rest, { ...copy(cp), unsupportedClasses: [{ id: 9, from: 0 }] }));
-  notResumable(() => read({ ...rest, seats: null }, cp));
-  notResumable(() => read({ ...rest, seats: { ...rest.seats, book: hex(W.book2.addr) } }, cp));
-  // Both a contradiction and not resumable: a contradiction.
-  const both = { ...copy(cp), versions: [{ ...cp.versions[0], verdict: "invalid" }] };
-  mismatch(() => read({ ...rest, claimSecret: hex(testBytes32("resume/another-claim-secret")) }, both), /another claim key/);
-});
-
-test("a checkpoint read without the book's sales is not resumable once they are given, even with sales before its block", () => {
-  // The first version sells nothing through the book, so a read without its sales is settled; the second does.
-  const w = new WorldV2("resume/book-later", { classes: SEAT_CLASSES, seatBook: W.book.addr });
-  w.setKey(W.issuer);
-  w.terms(w.termsV2({}, { 1: HIDDEN, 3: HIDDEN, 5: HIDDEN }));
-  w.post(P1, [], undefined, 1n);
-  w.purchase([SEAT.seat], A.addr, 2n);
-  w.terms(w.termsV2());
-  w.post(P1, [], undefined, 3n);
-  w.purchase([SEAT.seat2], B.addr, 4n);
-  const without = readInputV2ToJson(w.input({ seats: null })) as any;
-  const cp = checkpointAt(without, 2n, true)!;
-  assert.equal(cp.book, null);
-  const withSales = readInputV2ToJson(w.input()) as any;
-  assert.equal(withSales.seats.sales[0].block, "2");
-  notResumable(() => read(restAfter(withSales, cp), cp));
-  // And the other way: held with a book, now given none.
-  const held = checkpointAt(withSales, 2n, true)!;
-  assert.notEqual(held.book, null);
-  notResumable(() => read(restAfter(without, held), held));
-});
-
-// ------------------------------------------------------------------ a state no reader writes
-
-test("a checkpoint holding a state no reader following the rule writes is refused as a contradiction", () => {
-  const { j } = seatedLife();
-  const cp = checkpointAt(j, 4n)!;
-  const rest = restAfter(j, cp);
-  const at7 = checkpointAt(j, 7n)!;
-  const rest7 = restAfter(j, at7);
-  const bad = (edit: (s: any) => void, base = cp, input = rest) => {
-    const s = copy(base);
-    edit(s);
-    neverWritten(() => read(input, s));
-  };
-  // The binding and the counts.
-  bad((s) => (s.pool = s.pool.slice(0, -2)));
-  bad((s) => (s.claimKey = s.claimKey.slice(0, -2)));
-  bad((s) => (s.N = -1));
-  bad((s) => (s.N = 1.5));
-  bad((s) => (s.count = -1));
-  bad((s) => (s.atBlock = "-1"));
-  bad((s) => (s.book = s.book.slice(0, -2)));
-  // Versions: their verdicts and blocks only below its count, in order.
-  bad((s) => (s.versions = []));
-  bad((s) => (s.versions[0].verdict = null));
-  bad((s) => (s.versions[0].verdict = "unsupported"));
-  bad((s) => (s.versions[1].verdict = "valid"), at7, rest7);
-  bad((s) => (s.versions[1].block = "8"), at7, rest7);
-  bad((s) => (s.versions[0].block = null));
-  bad((s) => (s.versions[0].block = "5"));
-  bad((s) => (s.versions[0].fromBatch = 4));
-  bad((s) => (s.versions = [{ ...s.versions[0], fromBatch: 2 }, s.versions[0]]));
-  bad((s) => (s.keys = [s.keys[0], { ...s.keys[0], fromBatch: 0 }].reverse().map((k: any, i: number) => ({ ...k, fromBatch: 1 - i }))));
-  bad((s) => (s.cancelled = "yes"));
-  bad((s) => (s.cancelledFromBatch = -1));
-  bad((s) => (s.unsupportedClasses = [{ id: 2, from: 3 }]));
-  bad((s) => (s.unsupportedClasses = [{ id: 2, from: 0 }, { id: 2, from: 0 }]));
-  // Sales: judged, in block order, each seat once, none after its block, none without a book.
-  bad((s) => (s.sales[1].verdict = "not-read"));
-  bad((s) => (s.sales[1].slot = s.sales[0].slot));
-  bad((s) => (s.sales[1].block = "5"));
-  bad((s) => (s.sales[0].block = "3"));
-  bad((s) => ((s.book = null), s.versions.forEach((v: any) => (v.block = null))));
-  // Tickets: in slot order and in the event; a hidden claim found in a batch it judged; a sale's ticket its sale's.
-  bad((s) => s.tickets.reverse());
-  bad((s) => (s.tickets[s.tickets.length - 1].slot = s.N));
-  bad((s) => (ticketOf(s, SEAT.hidden4).ref = hex(new Uint8Array(32))));
-  bad((s) => (ticketOf(s, SEAT.hidden4).claimBatch = 3));
-  bad((s) => (ticketOf(s, SEAT.hidden4).claimPlace = 25));
-  bad((s) => (ticketOf(s, SEAT.hidden4).saleBlock = "2"));
-  bad((s) => (ticketOf(s, SEAT.seat).claimBatch = 0));
-  bad((s) => (ticketOf(s, SEAT.seat).saleBlock = "1"));
-  bad((s) => (s.tickets = s.tickets.filter((t: any) => t.slot !== SEAT.seat)));
-  // A state that fits its status; the last touch before its count; the allowance only an owner's, at most A.
-  bad((s) => (ticketOf(s, SEAT.seat).state.owner = hex(new Uint8Array(20))));
-  bad((s) => (ticketOf(s, SEAT.seat).state.status = "void"));
-  bad((s) => (ticketOf(s, SEAT.seat).state.flags = 256));
-  bad((s) => (ticketOf(s, SEAT.seat).lastTouch = 3));
-  bad((s) => (ticketOf(s, SEAT.seat2).misses = OWNER_ALLOWANCE + 1));
-  bad((s) => (ticketOf(s, SEAT.seat2).misses = -1));
-  // Every case above is refused only for the field it changes: the checkpoint itself is resumed.
-  assert.doesNotThrow(() => read(rest, cp));
-  assert.doesNotThrow(() => read(rest7, at7));
-});
-
-test("the allowance is held only for a ticket its owner holds", () => {
-  const w = new WorldV2("resume/void-misses", { classes: SEAT_CLASSES, seatBook: W.book.addr });
-  w.setKey(W.issuer);
-  w.terms(w.termsV2());
-  const h = w.claim(SEAT.hidden4, A.addr, W.issuer);
-  w.post(P1, [h.entry], undefined, 1n);
-  w.post(P1, [w.voidE(h, 0, W.issuer)], undefined, 2n);
-  const j = readInputV2ToJson(w.input({ seats: { sales: [] } })) as any;
-  const cp = stateJson(read(j))!;
-  assert.equal(ticketOf(cp, SEAT.hidden4).state.status, "void");
-  const bad = copy(cp);
-  ticketOf(bad, SEAT.hidden4).misses = 1;
-  neverWritten(() => read(restAfter(j, bad), bad));
-});
-
 // ------------------------------------------------------------------ part of the posters' batches
 
 test("given part of the posters' batches, a resumed read needs a key only for what can still change after the checkpoint", () => {
-  // Slot 0 (a gift class) is claimed for A in batch 0; A's own batch 1 gives it to B; B's own batch 3 gives it to C.
-  const w = new WorldV2("resume/covered");
-  w.setKey(W.issuer);
-  w.terms(w.termsV2());
-  const c = w.claim(SLOT.gift, A.addr, W.issuer);
-  w.post(P1, [c.entry], undefined, 1n);
-  w.post(A, [w.move(c, { n: 0, v: 0 }, B.addr, A)], undefined, 2n);
-  w.post(P1, [], undefined, 3n);
-  w.post(B, [w.move(c, { n: 0, v: 1 }, C.addr, B)], undefined, 4n);
-  w.post(P1, [], undefined, 5n);
-  const j = readInputV2ToJson(w.input()) as any;
+  const { j } = ownersChain();
   assert.equal(hex(ticketOf(read(j), SLOT.gift)!.state.owner), hex(C.addr));
-  const cp = checkpointAt(j, 3n)!;
+  const cp = checkpointAt(j, 3n);
   assert.equal(cp.count, 3);
   assert.equal(ticketOf(cp, SLOT.gift).state.owner, hex(B.addr));
   const listed = [hex(P1.addr), hex(W.issuer.addr)];

@@ -3,10 +3,15 @@
 // refuses must be refused by the other too.
 //
 //   node --import tsx scripts/differential-v2.ts [--streams 300] [--seed 1] [--python python3] [--jobs 8] [--out DIR]
-//                                                [--reader py/read_v2.py]
+//                                                [--reader py/read_v2.py] [--resume-python off] [--python off]
 //
 // On any difference it shrinks the first differing stream as far as it still differs, saves it with both results to
 // DIR, prints it and exits 1. Either way it prints how often each part of the rule was exercised.
+//
+// It also checks the two properties of a cut: a prefix never changes a sale's verdict, and a read resumed from a cut's
+// checkpoint gives the full read's result. The resumed pairs (and edited ones) go to `read_v2.py --resume IN OUT
+// STATS`, IN a list of { input, state }; each output is the result, or { error, outcome } with outcome one of
+// contradiction, not-resumable, refused, which must be the TypeScript reader's.
 
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -14,10 +19,12 @@ import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { BATCH_ENTRIES, buildBatch, chunkAddress, entryAt, fromHex, readEventV2, toHex } from "../src/index.ts";
+import { BATCH_ENTRIES, CheckpointMismatch, CheckpointNotResumable, buildBatch, chunkAddress, entryAt, fromHex, readEventV2, toHex } from "../src/index.ts";
+import { cutAt, cutBlocks, restAfter, resumeDiffers } from "./lib/cut-v2.ts";
 import { fillerFor } from "./lib/fixtures.ts";
-import { readInputV2FromJson, readResultV2ToJson } from "./lib/json-v2.ts";
+import { readInputV2FromJson, readResultV2ToJson, readerStateV2FromJson } from "./lib/json-v2.ts";
 import { stringify, type J } from "./lib/json.ts";
+import { Rng } from "./lib/random-streams.ts";
 import { randomStreamV2 } from "./lib/random-streams-v2.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -46,6 +53,54 @@ function tsRead(j: J): J {
   }
 }
 
+/** A resumed read: its result, or the refusal with its outcome (the part both readers must agree on). */
+function tsResume(input: J, state: J): J {
+  try {
+    return readResultV2ToJson(readEventV2(readInputV2FromJson(input), readerStateV2FromJson(state)));
+  } catch (e) {
+    const outcome = e instanceof CheckpointMismatch ? "contradiction" : e instanceof CheckpointNotResumable ? "not-resumable" : "refused";
+    return { error: (e as Error).message, outcome };
+  }
+}
+
+const VERDICTS = ["not-read", "version-invalid", "other-book", "no-class", "class-unsupported", "not-seated", "slot-claimed", "bad-owner", "bad-ref", "no-secret", "ticket"];
+const ZERO_ADDRESS = "0x" + "00".repeat(20);
+/** One edit to a state or to the input that resumes it: each is something one of the checks is there to catch. */
+const RESUME_EDITS: [string, (s: any, x: any, r: Rng) => void][] = [
+  ["state count +1", (s) => s.count++],
+  ["state count -1", (s) => (s.count = Math.max(0, s.count - 1))],
+  ["state atBlock +1", (s) => (s.atBlock = String(BigInt(s.atBlock) + 1n))],
+  ["state atBlock -1", (s) => (s.atBlock = String(BigInt(s.atBlock) - 1n))],
+  ["ticket misses", (s, x, r) => s.tickets.length && (s.tickets[r.int(s.tickets.length)].misses = r.int(4))],
+  ["ticket lastTouch", (s, x, r) => s.tickets.length && (s.tickets[r.int(s.tickets.length)].lastTouch = Math.max(0, s.count - r.int(2)))],
+  ["ticket owner zero", (s, x, r) => s.tickets.length && (s.tickets[r.int(s.tickets.length)].state.owner = ZERO_ADDRESS)],
+  ["ticket status", (s, x, r) => s.tickets.length && (s.tickets[r.int(s.tickets.length)].state.status = ["owned", "returned", "void"][r.int(3)])],
+  ["ticket dropped", (s, x, r) => s.tickets.length && s.tickets.splice(r.int(s.tickets.length), 1)],
+  ["sale verdict", (s, x, r) => s.sales.length && (s.sales[r.int(s.sales.length)].verdict = VERDICTS[r.int(VERDICTS.length)])],
+  ["sale dropped", (s) => s.sales.pop()],
+  ["version verdict", (s) => s.versions.forEach((v: any) => v.verdict !== null && (v.verdict = v.verdict === "valid" ? "invalid" : "valid"))],
+  ["version block +1", (s) => s.versions.forEach((v: any) => v.block !== null && (v.block = String(BigInt(v.block) + 1n)))],
+  ["unsupported class", (s, x, r) => (s.unsupportedClasses = [{ id: 1 + r.int(5), from: 0 }])],
+  ["state book none", (s) => (s.book = null)],
+  ["state cancelled", (s) => ((s.cancelled = true), (s.cancelledFromBatch = s.count))],
+  ["input atBlock below", (s, x) => (x.atBlock = String(BigInt(s.atBlock) - 1n))],
+  ["input claim secret", (s, x) => (x.claimSecret = "0x" + "11".repeat(32))],
+  ["input seats none", (s, x) => (x.seats = null)],
+  ["input batch at its block", (s, x) => x.batches.length && (x.batches[0].blockNumber = s.atBlock)],
+  ["input key dropped", (s, x) => x.event.keys.pop()],
+  ["input version dropped", (s, x) => x.event.versions.length > 1 && (x.event.versions.pop(), x.seats?.versionBlocks.pop())],
+  ["input cancelled", (s, x, r) => ((x.event.cancelled = true), (x.event.cancelledFromBatch = r.int(x.count + 1)))],
+  ["input sale at its block", (s, x) => x.seats?.sales.length && (x.seats.sales[0].block = s.atBlock)],
+  ["input sale of a held seat", (s, x) => x.seats?.sales.length && s.sales.length && (x.seats.sales[0].slot = s.sales[0].slot)],
+];
+function editResume(r: Rng, input: J, state: J): { edit: string; input: J; state: J } {
+  const [edit, f] = RESUME_EDITS[r.int(RESUME_EDITS.length)]!;
+  const x = copy(input);
+  const s = copy(state);
+  f(s, x, r);
+  return { edit, input: x, state: s };
+}
+
 const isError = (x: J): boolean => typeof x === "object" && x !== null && !Array.isArray(x) && "error" in x;
 
 /** Equal results, or both refusals (the two sides word their reasons differently). */
@@ -67,7 +122,7 @@ function runPython(args: string[]): Promise<void> {
 let calls = 0;
 
 /** The Python reader's results for `inputs`, read in `jobs` processes at once, and its counts over all of them. */
-async function pythonRead(inputs: J[]): Promise<{ outputs: J[]; stats: Stats }> {
+async function pythonRead(inputs: J[], flags: string[] = []): Promise<{ outputs: J[]; stats: Stats }> {
   const dir = join(out, `python-${calls++}`);
   mkdirSync(dir, { recursive: true });
   const parts: number[][] = Array.from({ length: Math.min(jobs, inputs.length) }, () => []);
@@ -75,7 +130,7 @@ async function pythonRead(inputs: J[]): Promise<{ outputs: J[]; stats: Stats }> 
   await Promise.all(
     parts.map((idx, c) => {
       writeFileSync(join(dir, `in-${c}.json`), JSON.stringify(idx.map((k) => inputs[k])));
-      return runPython([reader, join(dir, `in-${c}.json`), join(dir, `out-${c}.json`), join(dir, `stats-${c}.json`)]);
+      return runPython([reader, ...flags, join(dir, `in-${c}.json`), join(dir, `out-${c}.json`), join(dir, `stats-${c}.json`)]);
     }),
   );
   const outputs: J[] = new Array(inputs.length);
@@ -346,12 +401,14 @@ if (loadFile) {
   if (saveFile) writeFileSync(saveFile, JSON.stringify({ names, inputs, expected }));
 }
 const tsDone = Date.now();
-const { outputs: actual, stats: ruleTests } = await pythonRead(inputs);
+// `--python off`: the TypeScript reader's own properties only (the prefix and resume checks below), no comparison.
+const pythonOn = python !== "off";
+const { outputs: actual, stats: ruleTests } = pythonOn ? await pythonRead(inputs) : { outputs: expected, stats: {} as Stats };
 const pyDone = Date.now();
 
 table(`${streams} streams (seed ${seed}): results (TypeScript)`, resultCounts(inputs, expected));
-table("rule tests reached (counted by the Python reader)", ruleTests, RULE_TESTS);
-console.log(`TypeScript ${((tsDone - started) / 1000).toFixed(1)}s, Python ${((pyDone - tsDone) / 1000).toFixed(1)}s in ${jobs} processes`);
+if (pythonOn) table("rule tests reached (counted by the Python reader)", ruleTests, RULE_TESTS);
+console.log(`TypeScript ${((tsDone - started) / 1000).toFixed(1)}s, Python ${pythonOn ? `${((pyDone - tsDone) / 1000).toFixed(1)}s in ${jobs} processes` : "not run (--python off)"}`);
 
 const differing: number[] = [];
 for (let k = 0; k < streams; k++) if (!agree(actual[k]!, expected[k]!)) differing.push(k);
@@ -366,7 +423,7 @@ if (differing.length) {
   console.log(`smallest input that still differs (${names[k]}), saved to ${file}:`);
   console.log(stringify({ input: small, typescript: ts, python: py }));
 }
-console.log(differing.length ? `${differing.length} stream(s) differ` : "the two readers agree on every stream");
+if (pythonOn) console.log(differing.length ? `${differing.length} stream(s) differ` : "the two readers agree on every stream");
 
 // The bar for the seat sales' inputs: each verdict and the life of a sold ticket must be reached often enough that
 // agreement on them means something. Only the default run (300 streams) is held to it.
@@ -380,24 +437,6 @@ const bars: [string, number][] = [
 ];
 // A READ NEVER CHANGES ITS MIND: cut a stream at a block X (the batches, sales, versions and keys known by then, a
 // version whose first batch is not posted yet included) and every sale the prefix judged keeps its verdict in the whole.
-function prefixAt(j: any, X: bigint): any | null {
-  if (j.covered !== null || j.seats === null) return null;
-  const kept = j.batches.filter((b: any) => BigInt(b.blockNumber) <= X);
-  const count = kept.length ? kept[kept.length - 1].index + 1 : 0;
-  if (kept.some((b: any, i: number) => b.index !== i) || count > j.count) return null;
-  const versions = j.event.versions.filter((v: any) => v.fromBatch <= count);
-  if (!versions.length) return null;
-  const x = copy(j);
-  x.count = count;
-  x.batches = kept;
-  x.event.versions = versions;
-  x.event.keys = j.event.keys.filter((v: any) => v.fromBatch <= count);
-  if (j.event.cancelledFromBatch > count) x.event.cancelledFromBatch = 0, (x.event.cancelled = false);
-  x.seats.versionBlocks = versions.map((v: any) => (v.fromBatch >= count ? null : kept[v.fromBatch].blockNumber));
-  x.atBlock = X.toString();
-  x.seats.sales = j.seats.sales.filter((s: any) => BigInt(s.block) <= X);
-  return x;
-}
 const prefix = { streams: 0, sales: 0, pendingVersion: 0, broken: [] as string[] };
 inputs.forEach((j: any, k) => {
   const full: any = expected[k];
@@ -405,7 +444,7 @@ inputs.forEach((j: any, k) => {
   const blocks = [...new Set<string>([...j.batches.map((b: any) => b.blockNumber), ...j.seats.sales.map((s: any) => s.block)])].map(BigInt).sort((a, b) => (a < b ? -1 : 1));
   if (!blocks.length) return;
   const X = blocks[(k * 7 + 3) % blocks.length]!;
-  const cut = prefixAt(j, X);
+  const cut = cutAt(j, X);
   if (cut === null) return;
   const part: any = tsRead(cut);
   if (isError(part)) return;
@@ -420,6 +459,69 @@ inputs.forEach((j: any, k) => {
 console.log(`prefix property: ${prefix.streams} streams cut, ${prefix.sales} judged sales compared, ${prefix.pendingVersion} cuts with a version whose first batch was not posted, ${prefix.broken.length} verdicts changed`);
 for (const b of prefix.broken.slice(0, 5)) console.log(`CHANGED ${b}`);
 if (prefix.broken.length) differing.push(-1);
+
+// RESUME = FULL READ: cut each stream at two blocks (one of them after a registration at its count), resume the whole
+// from each cut's checkpoint on the TypeScript reader and compare with its full read. Then the Python reader resumes the
+// same pairs, and the same pairs with one random edit to the state or the input: both readers must give the same
+// result, or refuse with the same outcome.
+const resume = { cuts: 0, checkpoints: 0, edited: 0, broken: [] as string[], outcomes: {} as Stats };
+const pairs: { name: string; input: J; state: J }[] = [];
+const pairExpected: J[] = [];
+inputs.forEach((j: any, k) => {
+  const full: any = expected[k];
+  if (isError(full) || j.covered !== null) return;
+  const blocks = cutBlocks(j);
+  if (!blocks.length) return;
+  for (const [X, late] of [[blocks[(k * 7 + 3) % blocks.length]!, false], [blocks[(k * 5 + 1) % blocks.length]!, true]] as const) {
+    const cut = cutAt(j, X, late);
+    if (cut === null) continue;
+    resume.cuts++;
+    const part: any = tsRead(cut);
+    if (isError(part) || part.resume === null) continue;
+    resume.checkpoints++;
+    const state = part.resume;
+    const rest = restAfter(j, state);
+    const got: any = tsResume(rest, state);
+    const d = isError(got) ? `refused: ${got.error}` : resumeDiffers(full, got, state.count);
+    if (d) resume.broken.push(`${names[k]} cut at ${X}${late ? " (late)" : ""}: ${d}`);
+    pairs.push({ name: `${names[k]}@${X}${late ? "L" : ""}`, input: rest, state });
+    pairExpected.push(got);
+    const rng = new Rng(seed * 7_919 + k * 2 + (late ? 1 : 0));
+    if (rng.chance(0.5)) {
+      const edited = editResume(rng, rest, state);
+      resume.edited++;
+      const e: any = tsResume(edited.input, edited.state);
+      const outcome = isError(e) ? e.outcome : "accepted";
+      resume.outcomes[`${edited.edit}: ${outcome}`] = (resume.outcomes[`${edited.edit}: ${outcome}`] ?? 0) + 1;
+      pairs.push({ name: `${names[k]}@${X}${late ? "L" : ""} ${edited.edit}`, input: edited.input, state: edited.state });
+      pairExpected.push(e);
+    }
+  }
+});
+console.log(`resume property: ${resume.cuts} cuts, ${resume.checkpoints} checkpoints resumed, ${resume.broken.length} differ from the full read; ${resume.edited} edited pairs`);
+table("edited pairs: edit and outcome (TypeScript)", resume.outcomes);
+for (const b of resume.broken.slice(0, 5)) console.log(`RESUME DIFFERS ${b}`);
+if (resume.broken.length) differing.push(-2);
+if (pythonOn && opt("resume-python", "on") !== "off") {
+  const { outputs: pyResumed } = await pythonRead(pairs.map((p) => ({ input: p.input, state: p.state })), ["--resume"]);
+  let differ = 0;
+  pairs.forEach((p, i) => {
+    const a: any = pyResumed[i];
+    const b: any = pairExpected[i];
+    const same = isError(a) || isError(b) ? isError(a) && isError(b) && a.outcome === b.outcome : isDeepStrictEqual(a, b);
+    if (!same) {
+      differ++;
+      if (differ <= 5) console.log(`RESUME DIFF ${p.name}: python ${JSON.stringify(a).slice(0, 300)} typescript ${JSON.stringify(b).slice(0, 300)}`);
+    }
+  });
+  console.log(differ ? `${differ} resumed pair(s) differ between the readers` : `the two readers agree on every resumed pair (${pairs.length})`);
+  if (differ) differing.push(-3);
+} else if (pythonOn) console.log("resume: the Python reader not asked (--resume-python off)");
+// The resume checks are held to a bar too: enough checkpoints, and edited pairs reaching every outcome.
+const outcomeCount = (o: string) => Object.entries(resume.outcomes).reduce((n, [k, v]) => (k.endsWith(`: ${o}`) ? n + v : n), 0);
+counts["resume.checkpoints"] = resume.checkpoints;
+for (const o of ["accepted", "contradiction", "not-resumable", "refused"]) counts[`resume.edited.${o}`] = outcomeCount(o);
+bars.push(["resume.checkpoints", 150], ...["accepted", "contradiction", "not-resumable", "refused"].map((o): [string, number] => [`resume.edited.${o}`, 5]));
 const short = streams >= 300 ? bars.filter(([k, n]) => (counts[k] ?? 0) < n) : [];
 for (const [k, n] of short) console.log(`BELOW THE BAR: ${k} is ${counts[k] ?? 0}, needs ${n}`);
 process.exit(differing.length || short.length ? 1 : 0);

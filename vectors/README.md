@@ -25,7 +25,7 @@ durations in seconds, schema numbers, secp256k1 scalars) are decimal strings; sm
 | `records.json` | 64-byte batch records with the fingerprint after each, and a record page (exactly 64 records = one 4,096-byte chunk) with its Swarm chunk address; the two records after it are a tail, not a page |
 | `reader.json` | reader-rule cases: `input` (registry snapshot, `count`, batches, slot openings) -> `output` |
 | `door.json` | one-device scanner cases: pins, sync, refusals, already admitted, device time, QR -> `verdict` |
-| `reader-v2.json` | schema 2 reader-rule cases: `input` (registry snapshot, `count`, batches with their posters and block numbers, claim secret, `hints`, `covered`, `seats`) -> `output`; `refused`: inputs the rule does not read |
+| `reader-v2.json` | schema 2 reader-rule cases: `input` (registry snapshot, `count`, `atBlock`, batches with their posters and block numbers, claim secret, `hints`, `covered`, `seats`) -> `output`; `refused`: inputs the rule does not read; `resumed`: a checkpoint `state` and the input after it -> `output`; `resumeRefused`: a `state` and an input -> `outcome` |
 | `seat-secret.json` | the ticket secret of a sold seat: every input of the formula (chain, pool, event key, book, claim secret, key part, slot) and the secret, or null when the key part gives no shared secret (small order, top bit set, non-canonical) |
 
 The files up to `records.json` pin the formats and the numbers marked (P) in the specification; `reader.json` pins
@@ -45,15 +45,30 @@ poster keys whose batches are all given, or null (then every batch from the firs
 `payload` is null when its bytes could not be had. `refused` holds inputs the rule does not read at all; the two
 readers word their reasons differently, so only the refusal is pinned.
 
+Every input has `atBlock` (decimal string): the block the snapshot, the count and any sales were read at.
+
 Seat sales (the rule's "Seat sales, the full rule"): every batch has `blockNumber` (decimal string; a missing one is
-refused, not read as 0). `seats` is null (no sales handed over) or `{ book, atBlock, versionBlocks, sales }`: one
-`versionBlocks` entry per version (the block of the batch with index `fromBatch - 1`, null when `fromBatch` is 0 or past
-`count`) and `sales` as `{ index, slot, block, owner, ref, keyPart }` in the book's order. The output adds `sales`
+refused, not read as 0). `seats` is null (no sales handed over) or `{ book, versionBlocks, sales }`: one
+`versionBlocks` entry per version (the block of its first batch, the batch with index `fromBatch`; null when that batch
+is not posted yet, `fromBatch >= count`) and `sales` as `{ index, slot, block, owner, ref, keyPart }` in the book's
+order. The output adds `sales`
 (`{ slot, block, verdict }` per sale given, in order), `needSeatBook` (hex or null) and, per ticket, `saleBlock`
 (decimal string, null for a ticket made by a hidden claim); a ticket made by a sale has `claimBatch` and `claimPlace`
 null and its key part as `claimTag`. The `seat/` cases show one verdict each, the verdict order, placement among the
 batches, the version in force, the read stopping, the key a sale needs and the book to read; `refuse/seat-*` and
 `refuse/batch-block-missing` give one refusal per clause of the rule's "Refused" paragraph.
+
+Checkpoint and resume (the rule's "Checkpoint and resume"): every output has `from` (the first batch the read judged),
+`misses` per ticket (the owner allowance used in its current state) and `resume`: the checkpoint the read leaves, or
+null. A checkpoint is `{ chainId, pool, eventKey, N, root, claimKey, count, atBlock, versions, keys, cancelled,
+cancelledFromBatch, unsupportedClasses, book, sales, tickets }`; each version `{ pin, fromBatch, verdict, block }`
+(`verdict` and `block` null from `count` on), each ticket as in the output without `unsupportedFrom`. `resumed` cases
+are `{ state, input, output }`: `input` holds only the batches from the state's `count` and the sales after its
+sales, and `output` is the resumed read's result. It equals the full read of the whole input but in `applied` (the
+batches from `count` on), `tried` and `from`. `resumeRefused` entries are `{ outcome, state, input }` with
+`outcome` one of `contradiction` (a state no reader writes, or one the input contradicts), `not-resumable` (read
+from the start instead) or `refused` (the input itself breaks the rule). Only the outcome is pinned. Every refusal
+is decided before any batch is read, so their batches carry no bytes.
 
 ## seat-secret.json
 

@@ -19,9 +19,10 @@ import {
   type TicketV2,
 } from "../../src/index.ts";
 import { DAY, T0, WINDOW, testBytes32 } from "./fixtures.ts";
-import { readInputV2FromJson, readInputV2ToJson, readResultV2ToJson } from "./json-v2.ts";
+import { readInputV2FromJson, readInputV2ToJson, readResultV2ToJson, readerStateV2FromJson } from "./json-v2.ts";
 import type { J } from "./json.ts";
 import { CaseFailure, expect, seatCases, seatThrowCases, type Built, type Case, type ThrowCase } from "./reader-v2-seat-cases.ts";
+import { resumeVectors } from "./resume-v2-cases.ts";
 import { CUTOFF, SLOT, W, WITNESS2_UNTIL, WorldV2, type Sealed } from "./world-v2.ts";
 
 const ZERO20 = new Uint8Array(20);
@@ -1233,5 +1234,7 @@ export function readerV2(): J {
     if (!threw) throw new Error(`reader-v2 refusal ${c.name}: the reader did not refuse it`);
     return { name: c.name, about: c.about, input };
   });
-  return { note: NOTE, cases, refused };
+  const { resumed, resumeRefused } = resumeVectors((input, state) => readResultV2ToJson(readEventV2(readInputV2FromJson(input), readerStateV2FromJson(state))));
+  for (const c of [...resumed, ...resumeRefused] as { name: string }[]) unique(c.name);
+  return { note: NOTE, cases, refused, resumed, resumeRefused };
 }

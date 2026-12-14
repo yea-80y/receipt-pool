@@ -1,0 +1,439 @@
+// Named cases of checkpoint and resume on schema 2, for the vectors (reader-v2.json `resumed`, `resumeRefused`) and
+// the tests. A resumed case is a state (the checkpoint content, JSON), the input of the read that resumes from it,
+// and the whole input it must equal a full read of. A refusal names its outcome only: contradiction (a state no
+// reader writes, or one the chain as read now contradicts), not-resumable (read from the start), or refused (the
+// input itself breaks the rule). The messages are the TypeScript reader's own and are not part of the rule.
+
+import { CUTOFF, SEAT, SEAT_CLASSES, SLOT, W, WorldV2 } from "./world-v2.ts";
+import { DAY, testBytes32 } from "./fixtures.ts";
+import { cutAt, restAfter } from "./cut-v2.ts";
+import { readInputV2FromJson, readInputV2ToJson, readerStateV2FromJson, readerStateV2ToJson } from "./json-v2.ts";
+import type { J } from "./json.ts";
+import { CheckpointMismatch, CheckpointNotResumable, OWNER_ALLOWANCE, PAY_MODE, concat, readEventV2, toHex } from "../../src/index.ts";
+
+const A = W.holderA;
+const B = W.holderB;
+const C = W.holderC;
+const P1 = W.poster1;
+const HIDDEN = { payMode: PAY_MODE.HIDDEN_CLAIM };
+/** A claim key of a kind no reader reads (kind 2): the version holding it is unsupported. */
+export const UNSUPPORTED_KEY = concat(new Uint8Array([2]), new Uint8Array(32).fill(7));
+const hex = toHex;
+const copy = (j: any): any => JSON.parse(JSON.stringify(j));
+
+/** The checkpoint (JSON) a read of `j` leaves, or null. */
+export function stateOf(j: any): any | null {
+  const r = readEventV2(readInputV2FromJson(j));
+  return r.resume === null ? null : readerStateV2ToJson(r.resume);
+}
+/** The checkpoint (JSON) a read of `j` cut at block X leaves; throws when there is none (a case's premise). */
+export function checkpointAt(j: any, X: bigint, late = false): any {
+  const cut = cutAt(j, X, late);
+  const s = cut === null ? null : stateOf(cut);
+  if (s === null) throw new Error(`no checkpoint at block ${X}`);
+  return s;
+}
+
+/**
+ * A seated event's life, one batch or sale a block:
+ *   block 1  batch 0: a hidden claim of slot 12 for A
+ *   block 2  sales 0, 1: seats 0 and 1 to B
+ *   block 3  batch 1: B gives seat 0 to C
+ *   block 4  batch 2: B's own batch with no move of seat 1 (its allowance: 1 used)
+ *   block 5  batch 3: the same (allowance used up)
+ *   block 6  batch 4: B's own batch with the move of seat 1 to C: not read
+ *            (then a second version and a second account key, from batch 5)
+ *   block 7  sale 2: seat 14 to A
+ *   block 8  batch 5: the new key voids slot 12
+ *   block 9  batch 6: A gives seat 14 to B
+ */
+export function seatedLife(name = "resume/seated-life"): { w: WorldV2; j: any } {
+  const w = new WorldV2(name, { classes: SEAT_CLASSES, seatBook: W.book.addr });
+  w.setKey(W.issuer);
+  w.terms(w.termsV2());
+  const h = w.claim(SEAT.hidden4, A.addr, W.issuer);
+  w.post(P1, [h.entry], undefined, 1n);
+  const b = w.purchase([SEAT.seat, SEAT.seat2], B.addr, 2n);
+  w.post(P1, [w.move(b.ticket(SEAT.seat), { n: 0, v: 0 }, C.addr, B)], undefined, 3n);
+  w.post(B, [], undefined, 4n);
+  w.post(B, [], undefined, 5n);
+  w.post(B, [w.move(b.ticket(SEAT.seat2), { n: 0, v: 0 }, C.addr, B)], undefined, 6n);
+  w.terms(w.termsV2({ transferCutoff: CUTOFF + DAY }));
+  w.setKey(W.issuer2);
+  const s = w.purchase([SEAT.five], A.addr, 7n);
+  w.post(P1, [w.voidE(h, 0, W.issuer2)], undefined, 8n);
+  w.post(P1, [w.move(s.ticket(SEAT.five), { n: 0, v: 0 }, B.addr, A)], undefined, 9n);
+  return { w, j: readInputV2ToJson(w.input()) };
+}
+
+/**
+ * Hidden claims only, no seat book. Slot 0 (a gift class) is claimed for A in batch 0 (block 1); A's own batch 1
+ * (block 2) gives it to B; P1's batch 2 (block 3); B's own batch 3 (block 4) gives it to C; P1's batch 4 (block 5).
+ */
+export function ownersChain(): { w: WorldV2; j: any } {
+  const w = new WorldV2("resume/owners-chain");
+  w.setKey(W.issuer);
+  w.terms(w.termsV2());
+  const c = w.claim(SLOT.gift, A.addr, W.issuer);
+  w.post(P1, [c.entry], undefined, 1n);
+  w.post(A, [w.move(c, { n: 0, v: 0 }, B.addr, A)], undefined, 2n);
+  w.post(P1, [], undefined, 3n);
+  w.post(B, [w.move(c, { n: 0, v: 1 }, C.addr, B)], undefined, 4n);
+  w.post(P1, [], undefined, 5n);
+  return { w, j: readInputV2ToJson(w.input()) };
+}
+
+/** The first version sells nothing through the book (a read without its sales settles); the second does. */
+export function bookLater(): { without: any; withSales: any } {
+  const w = new WorldV2("resume/book-later", { classes: SEAT_CLASSES, seatBook: W.book.addr });
+  w.setKey(W.issuer);
+  w.terms(w.termsV2({}, { 1: HIDDEN, 3: HIDDEN, 5: HIDDEN }));
+  w.post(P1, [], undefined, 1n);
+  w.purchase([SEAT.seat], A.addr, 2n);
+  w.terms(w.termsV2());
+  w.post(P1, [], undefined, 3n);
+  w.purchase([SEAT.seat2], B.addr, 4n);
+  return { without: readInputV2ToJson(w.input({ seats: null })), withSales: readInputV2ToJson(w.input()) };
+}
+
+/** A version this reader cannot read registered at the stream's count: a pending stop the checkpoint holds. */
+function pendingStop(): any {
+  const w = new WorldV2("resume/pending-stop", { classes: SEAT_CLASSES, seatBook: W.book.addr });
+  w.setKey(W.issuer);
+  w.terms(w.termsV2());
+  const h = w.claim(SEAT.hidden, A.addr, W.issuer);
+  w.post(P1, [h.entry], undefined, 1n);
+  w.purchase([SEAT.seat], B.addr, 2n);
+  w.post(P1, [], undefined, 3n);
+  w.terms(w.termsV2({ claimKey: UNSUPPORTED_KEY }));
+  w.purchase([SEAT.seat2], C.addr, 4n);
+  w.post(P1, [], undefined, 5n);
+  return readInputV2ToJson(w.input());
+}
+
+// ------------------------------------------------------------------ resumed
+
+export interface ResumeCase {
+  name: string;
+  about: string;
+  /** The state, the resumed read's input, and the whole input whose full read it must equal. */
+  build: () => { state: any; input: any; whole: any };
+}
+
+const at = (whole: any, X: bigint, late = false) => {
+  const state = checkpointAt(whole, X, late);
+  return { state, input: restAfter(whole, state), whole };
+};
+
+export const resumeCases: ResumeCase[] = [
+  {
+    name: "resume/seated-allowance",
+    about: "seated life cut at block 4: B has used 1 of its allowance on seat 1; it goes on counting, so the move in batch 4 is not read",
+    build: () => at(seatedLife().j, 4n),
+  },
+  {
+    name: "resume/seated-registry-at-count",
+    about: "seated life cut at block 7: the second version and key start at the state's count and are held; sale 2 is held",
+    build: () => at(seatedLife().j, 7n),
+  },
+  {
+    name: "resume/seated-registry-after",
+    about: "seated life cut at block 7, the second version and key registered after it (fromBatch = its count, not held)",
+    build: () => at(seatedLife().j, 7n, true),
+  },
+  {
+    name: "resume/seated-from-start-block",
+    about: "seated life cut at block 1 (one batch, no sale yet): every sale is new",
+    build: () => at(seatedLife().j, 1n),
+  },
+  {
+    name: "resume/seated-nothing-new",
+    about: "a resumed read at the checkpoint's own block with nothing new gives the checkpoint back",
+    build: () => {
+      const cut = cutAt(seatedLife().j, 5n)!;
+      return at(cut, 5n);
+    },
+  },
+  {
+    name: "resume/seated-cancel-after",
+    about: "a cancel from the state's count is news, not a contradiction",
+    build: () => {
+      const r = at(seatedLife().j, 7n);
+      const whole = copy(r.whole);
+      whole.event.cancelled = true;
+      whole.event.cancelledFromBatch = 5;
+      return { state: r.state, input: restAfter(whole, r.state), whole };
+    },
+  },
+  {
+    name: "resume/seated-missing-after",
+    about: "a batch after the checkpoint is missing: the resumed read stops there as the full read does, and leaves no checkpoint",
+    build: () => {
+      const r = at(seatedLife().j, 4n);
+      const whole = copy(r.whole);
+      whole.batches[4].payload = null;
+      return { state: r.state, input: restAfter(whole, r.state), whole };
+    },
+  },
+  {
+    name: "resume/chain",
+    about: "a checkpoint written by a resumed read (block 3 to block 7), resumed to the end",
+    build: () => {
+      const { j } = seatedLife();
+      const first = checkpointAt(j, 3n);
+      const mid = readEventV2(readInputV2FromJson(restAfter(cutAt(j, 7n)!, first)), readerStateV2FromJson(first));
+      if (mid.resume === null) throw new Error("no checkpoint from the resumed read");
+      const state = readerStateV2ToJson(mid.resume);
+      return { state, input: restAfter(j, state), whole: j };
+    },
+  },
+  {
+    name: "resume/owners-no-book",
+    about: "hidden claims only, no seat book (book none): cut after A's move to B, B's own batch read after it",
+    build: () => at(ownersChain().j, 3n),
+  },
+  {
+    name: "resume/pending-stop",
+    about: "a version this reader cannot read starts at the state's count: held, and the resumed read stops at it as the full read does",
+    build: () => at(pendingStop(), 3n),
+  },
+];
+
+// ------------------------------------------------------------------ refused
+
+export type ResumeOutcome = "contradiction" | "not-resumable" | "refused";
+export interface ResumeRefusal {
+  name: string;
+  about: string;
+  outcome: ResumeOutcome;
+  /** The TypeScript reader's message (tests only; not part of the rule). */
+  message?: RegExp;
+  build: () => { state: any; input: any };
+}
+
+const NEVER = /a state this rule never writes/;
+const OTHER_SECRET = () => hex(testBytes32("resume/another-claim-secret"));
+/** Bases built once (a world and a read each), handed out as copies. */
+const bases = new Map<string, { state: any; input: any }>();
+function base(key: string, make: () => { state: any; input: any }): { state: any; input: any } {
+  if (!bases.has(key)) bases.set(key, make());
+  return copy(bases.get(key));
+}
+/** A base (state at a block of the seated life, the rest after it) with one edit to the state or the input. */
+function seated(X: bigint, late: boolean, edit: (state: any, input: any) => void): () => { state: any; input: any } {
+  return () => {
+    const { state, input } = base(`seated/${X}/${late}`, () => {
+      const { j } = seatedLife();
+      const s = checkpointAt(j, X, late);
+      return { state: s, input: restAfter(j, s) };
+    });
+    edit(state, input);
+    return { state, input };
+  };
+}
+/** The base for a read at the checkpoint's own block with nothing new. */
+function sameBlock(edit: (state: any, input: any) => void): () => { state: any; input: any } {
+  return () => {
+    const { state, input } = base("same-block", () => {
+      const cut = cutAt(seatedLife().j, 4n)!;
+      const s = checkpointAt(cut, 4n);
+      return { state: s, input: restAfter(cut, s) };
+    });
+    edit(state, input);
+    return { state, input };
+  };
+}
+const ticket = (s: any, slot: number) => s.tickets.find((t: any) => t.slot === slot);
+const contradiction = (name: string, about: string, message: RegExp, build: () => { state: any; input: any }): ResumeRefusal => ({
+  name: `resume-refuse/${name}`,
+  about,
+  outcome: "contradiction",
+  message,
+  build,
+});
+const never = (name: string, about: string, edit: (s: any) => void, X = 4n): ResumeRefusal => ({
+  name: `resume-refuse/state-${name}`,
+  about: `a state no reader writes: ${about}`,
+  outcome: "contradiction",
+  message: NEVER,
+  build: seated(X, false, (s) => edit(s)),
+});
+
+export const resumeRefusals: ResumeRefusal[] = [
+  // The input itself.
+  {
+    name: "resume-refuse/input-batch-before-checkpoint",
+    about: "a batch with an index below the state's count",
+    outcome: "refused",
+    message: /before the checkpoint/,
+    build: seated(4n, false, (s, x) => x.batches.unshift({ ...copy(x.batches[0]), index: 2, blockNumber: "4" })),
+  },
+  {
+    name: "resume-refuse/input-sales-from-zero",
+    about: "sales from index 0 again: a resumed read takes them from the state's sale count",
+    outcome: "refused",
+    message: /every sale from index 2/,
+    build: seated(4n, false, (s, x) => x.seats.sales.forEach((sale: any, k: number) => (sale.index = k))),
+  },
+  {
+    name: "resume-refuse/input-gap",
+    about: "covered = none and a batch after the state's count left out",
+    outcome: "refused",
+    message: /every batch/,
+    build: seated(4n, false, (s, x) => x.batches.splice(1, 1)),
+  },
+  // Contradictions: another event, another claim key, an earlier point.
+  contradiction("chain-id", "the state is of another chain", /another event/, seated(4n, false, (s) => (s.chainId = "1"))),
+  contradiction("pool", "the state is of another pool", /another event/, seated(4n, false, (s) => (s.pool = hex(testBytes32("resume/pool").slice(12))))),
+  contradiction("event-key", "the state is of another event key", /another event/, seated(4n, false, (s) => (s.eventKey = hex(testBytes32("resume/event"))))),
+  contradiction("n", "the state is of another N", /another event/, seated(4n, false, (s) => (s.N = s.N + 1))),
+  contradiction("root", "the state is of another class root", /another event/, seated(4n, false, (s) => (s.root = hex(testBytes32("resume/root"))))),
+  contradiction("claim-key", "the claim secret's public key is not the state's", /another claim key/, seated(4n, false, (s, x) => (x.claimSecret = OTHER_SECRET()))),
+  contradiction("fewer-batches", "count below the state's", /fewer batches/, sameBlock((s, x) => (x.count = s.count - 1))),
+  contradiction("earlier-block", "atBlock below the state's", /earlier block/, sameBlock((s, x) => (x.atBlock = "3"))),
+  // Contradictions: the registry.
+  contradiction("version-gone", "a version the state holds is not in the input", /version it holds is gone/, seated(7n, false, (s, x) => {
+    x.event.versions = [x.event.versions[0]];
+    x.seats.versionBlocks = [x.seats.versionBlocks[0]];
+  })),
+  contradiction("version-terms", "a held version with other terms", /version 1 differs/, seated(7n, false, (s, x) => (x.event.versions[1].terms = x.event.versions[0].terms))),
+  contradiction("version-time", "a held version with another time", /version 1 differs/, seated(7n, false, (s, x) => (x.event.versions[1].time = String(BigInt(x.event.versions[1].time) + 1n)))),
+  contradiction("version-from", "a held version with another fromBatch", /version 0 differs/, seated(7n, false, (s, x) => (x.event.versions[0].fromBatch = 1))),
+  contradiction("version-inserted", "a version from below the state's count inserted among the held ones", /version 1 differs/, seated(7n, false, (s, x) => {
+    x.event.versions.splice(1, 0, { ...x.event.versions[0], fromBatch: 4 });
+    x.seats.versionBlocks.splice(1, 0, "6");
+  })),
+  contradiction("version-new-before-count", "a version the state does not hold, from below its count", /not in it, yet starts before its count/, seated(7n, true, (s, x) => {
+    x.event.versions[1].fromBatch = 4;
+    x.seats.versionBlocks[1] = "6";
+  })),
+  contradiction("key-gone", "a key the state holds is not in the input", /account key it holds is gone/, seated(7n, false, (s, x) => (x.event.keys = [x.event.keys[0]]))),
+  contradiction("key-differs", "a held key that is another key", /account key 1 differs/, seated(7n, false, (s, x) => (x.event.keys[1].key = hex(W.stranger.addr)))),
+  contradiction("key-inserted", "a key from below the state's count inserted among the held ones", /account key 1 differs/, seated(7n, false, (s, x) => x.event.keys.splice(1, 0, { key: hex(W.stranger.addr), fromBatch: 4 }))),
+  contradiction("key-new-before-count", "a key the state does not hold, from below its count", /account key 1 is not in it/, seated(7n, true, (s, x) => (x.event.keys[1].fromBatch = 4))),
+  contradiction("cancel-before-count", "cancelled from below the state's count, the state not cancelled", /cancel/, seated(7n, false, (s, x) => ((x.event.cancelled = true), (x.event.cancelledFromBatch = 4)))),
+  contradiction("cancel-undone", "the state cancelled, the input not", /cancel/, seated(7n, false, (s) => ((s.cancelled = true), (s.cancelledFromBatch = 5)))),
+  contradiction("cancel-moved", "the state cancelled from another batch", /cancel/, seated(7n, false, (s, x) => {
+    s.cancelled = true;
+    s.cancelledFromBatch = 5;
+    x.event.cancelled = true;
+    x.event.cancelledFromBatch = 6;
+  })),
+  // Contradictions: blocks and sales.
+  contradiction("batch-block", "a batch after the state's count in a block at or before its atBlock", /batch 3 is in a block it was read at or before/, seated(4n, false, (s, x) => (x.batches[0].blockNumber = "4"))),
+  contradiction("version-block-differs", "a version's block the state holds, given otherwise", /version 0's block differs/, seated(4n, false, (s, x) => (x.seats.versionBlocks[0] = "0"))),
+  contradiction("version-block-new", "a version from the state's count whose first batch is in a block at or before its atBlock", /version 1's first batch is in a block it was read at or before/, seated(7n, true, (s, x) => {
+    x.batches = [];
+    x.covered = [];
+    x.seats.versionBlocks[1] = "7";
+  })),
+  contradiction("sale-block", "a sale after the state's in a block at or before its atBlock", /sale of seat 14 is in a block it was read at or before/, seated(4n, false, (s, x) => (x.seats.sales[0].block = "4"))),
+  contradiction("seat-sold-again", "a seat the state has a sale of, sold again", /seat 0 is sold again/, seated(4n, false, (s, x) => (x.seats.sales[0].slot = SEAT.seat))),
+  contradiction("before-not-resumable", "both a contradiction and not resumable: the contradiction", /another claim key/, seated(4n, false, (s, x) => {
+    s.versions[0].verdict = "invalid";
+    x.claimSecret = OTHER_SECRET();
+  })),
+  // Not resumable.
+  { name: "resume-refuse/verdict-differs", about: "a held version's verdict differs from this reader's", outcome: "not-resumable", build: seated(4n, false, (s) => (s.versions[0].verdict = "invalid")) },
+  { name: "resume-refuse/unsupported-classes-differ", about: "the state's unsupported classes differ from this reader's", outcome: "not-resumable", build: seated(4n, false, (s) => (s.unsupportedClasses = [{ id: 9, from: 0 }])) },
+  { name: "resume-refuse/book-gone", about: "the state read a book's sales, this read is given none", outcome: "not-resumable", build: seated(4n, false, (s, x) => (x.seats = null)) },
+  { name: "resume-refuse/book-other", about: "the sales now come from another book", outcome: "not-resumable", build: seated(4n, false, (s, x) => (x.seats.book = hex(W.book2.addr))) },
+  {
+    name: "resume-refuse/book-none-to-some",
+    about: "the state read no book; now a version sells through one and its sales (also ones before the state's block) are given",
+    outcome: "not-resumable",
+    build: () => {
+      const { without, withSales } = bookLater();
+      const state = checkpointAt(without, 2n, true);
+      return { state, input: restAfter(withSales, state) };
+    },
+  },
+  {
+    name: "resume-refuse/book-some-to-none",
+    about: "the state read a book's sales; the input gives none",
+    outcome: "not-resumable",
+    build: () => {
+      const { without, withSales } = bookLater();
+      const state = checkpointAt(withSales, 2n, true);
+      return { state, input: restAfter(without, state) };
+    },
+  },
+  // A state no reader writes.
+  never("pool-length", "pool of 19 bytes", (s) => (s.pool = s.pool.slice(0, -2))),
+  never("claim-key-length", "claimKey of 31 bytes", (s) => (s.claimKey = s.claimKey.slice(0, -2))),
+  never("n-negative", "N -1", (s) => (s.N = -1)),
+  never("n-fraction", "N 1.5", (s) => (s.N = 1.5)),
+  never("count-negative", "count -1", (s) => (s.count = -1)),
+  never("at-block-negative", "atBlock -1", (s) => (s.atBlock = "-1")),
+  never("book-length", "book of 19 bytes", (s) => (s.book = s.book.slice(0, -2))),
+  never("no-version", "no version", (s) => (s.versions = [])),
+  never("verdict-missing", "no verdict for a version below its count", (s) => (s.versions[0].verdict = null)),
+  never("verdict-unsupported", "verdict unsupported below its count (that read would have stopped)", (s) => (s.versions[0].verdict = "unsupported")),
+  never("verdict-at-count", "a verdict for a version at its count", (s) => (s.versions[1].verdict = "valid"), 7n),
+  never("block-at-count", "a block for a version at its count", (s) => (s.versions[1].block = "8"), 7n),
+  never("block-missing", "no block for a version below its count, with a book", (s) => (s.versions[0].block = null)),
+  never("block-after", "a version's block after its atBlock", (s) => (s.versions[0].block = "5")),
+  never("first-version-after-count", "the first version starts after its count", (s) => (s.versions[0].fromBatch = 4)),
+  never("versions-out-of-order", "versions from batch 2 then 0", (s) => (s.versions = [{ ...s.versions[0], fromBatch: 2 }, s.versions[0]])),
+  never("keys-out-of-order", "keys from batch 1 then 0", (s) => (s.keys = [{ ...s.keys[0], fromBatch: 1 }, { ...s.keys[0], fromBatch: 0 }])),
+  never("cancelled-not-boolean", "cancelled not true or false", (s) => (s.cancelled = "yes")),
+  never("cancelled-from-negative", "cancelledFromBatch -1", (s) => (s.cancelledFromBatch = -1)),
+  never("unsupported-class-at-count", "an unsupported class from its count", (s) => (s.unsupportedClasses = [{ id: 2, from: 3 }])),
+  never("unsupported-class-twice", "an unsupported class listed twice", (s) => (s.unsupportedClasses = [{ id: 2, from: 0 }, { id: 2, from: 0 }])),
+  never("sale-not-read", "a sale with verdict not-read", (s) => (s.sales[1].verdict = "not-read")),
+  never("sale-verdict-unknown", "a sale with a verdict that is no verdict", (s) => (s.sales[1].verdict = "maybe")),
+  never("sale-seat-twice", "two sales of one seat", (s) => (s.sales[1].slot = s.sales[0].slot)),
+  never("sale-after", "a sale after its atBlock", (s) => (s.sales[1].block = "5")),
+  never("sales-out-of-order", "sales in a descending block order", (s) => (s.sales[0].block = "3")),
+  never("sales-no-book", "sales with no book", (s) => ((s.book = null), s.versions.forEach((v: any) => (v.block = null)))),
+  never("tickets-out-of-order", "tickets not in slot order", (s) => s.tickets.reverse()),
+  never("ticket-outside", "a ticket slot >= N", (s) => (s.tickets[s.tickets.length - 1].slot = s.N)),
+  never("ticket-ref-zero", "a ticket with a zero ref", (s) => (ticket(s, SEAT.hidden4).ref = hex(new Uint8Array(32)))),
+  never("hidden-claim-batch", "a hidden claim from a batch at its count", (s) => (ticket(s, SEAT.hidden4).claimBatch = 3)),
+  never("hidden-claim-place", "a hidden claim at place 25", (s) => (ticket(s, SEAT.hidden4).claimPlace = 25)),
+  never("hidden-claim-sold", "a hidden claim with a sale block and no sale", (s) => (ticket(s, SEAT.hidden4).saleBlock = "2")),
+  never("sold-claim-batch", "a sale's ticket with a claim batch", (s) => (ticket(s, SEAT.seat).claimBatch = 0)),
+  never("sold-other-block", "a sale's ticket with another block than its sale's", (s) => (ticket(s, SEAT.seat).saleBlock = "1")),
+  never("sale-ticket-missing", "a ticket verdict with no ticket", (s) => (s.tickets = s.tickets.filter((t: any) => t.slot !== SEAT.seat))),
+  never("owned-zero", "an owned ticket with owner zero", (s) => (ticket(s, SEAT.seat).state.owner = hex(new Uint8Array(20)))),
+  never("void-owned", "a void ticket with an owner", (s) => (ticket(s, SEAT.seat).state.status = "void")),
+  never("status-unknown", "a ticket status that is no status", (s) => (ticket(s, SEAT.seat).state.status = "lost")),
+  never("flags-wide", "flags 256", (s) => (ticket(s, SEAT.seat).state.flags = 256)),
+  never("flags-reserved", "an owned ticket with a reserved flag", (s) => (ticket(s, SEAT.seat).state.flags = 2)),
+  never("last-touch-at-count", "a last touch at its count", (s) => (ticket(s, SEAT.seat).lastTouch = 3)),
+  never("misses-over", "misses above the allowance", (s) => (ticket(s, SEAT.seat2).misses = OWNER_ALLOWANCE + 1)),
+  never("misses-negative", "misses -1", (s) => (ticket(s, SEAT.seat2).misses = -1)),
+  never("misses-not-owned", "misses on a void ticket", (s) => (ticket(s, SEAT.hidden4).misses = 1), 9n),
+];
+
+// ------------------------------------------------------------------ the vector file's part
+
+/** The outcome of resuming `state` with `input` on the TypeScript reader: accepted, or one of the three refusals. */
+export function outcomeOf(input: any, state: any): ResumeOutcome | "accepted" {
+  try {
+    readEventV2(readInputV2FromJson(input), readerStateV2FromJson(state));
+    return "accepted";
+  } catch (e) {
+    return e instanceof CheckpointMismatch ? "contradiction" : e instanceof CheckpointNotResumable ? "not-resumable" : "refused";
+  }
+}
+
+/**
+ * reader-v2.json `resumed` and `resumeRefused`: each resumed case's output is the TypeScript reader's. A refusal's
+ * batches go without their bytes: every refusal is decided before a batch is read, so its outcome is the same (it is
+ * checked here on the input as written).
+ */
+export function resumeVectors(readResult: (input: any, state: any) => J): { resumed: J[]; resumeRefused: J[] } {
+  const resumed = resumeCases.map((c) => {
+    const { state, input } = c.build();
+    return { name: c.name, about: c.about, state, input, output: readResult(input, state) };
+  });
+  const resumeRefused = resumeRefusals.map((c) => {
+    const { state, input } = c.build();
+    for (const b of input.batches) b.payload = null;
+    const got = outcomeOf(input, state);
+    if (got !== c.outcome) throw new Error(`resume refusal ${c.name}: ${got}, not ${c.outcome}, once its batches' bytes are left out`);
+    return { name: c.name, about: c.about, outcome: c.outcome, state, input };
+  });
+  return { resumed, resumeRefused };
+}
