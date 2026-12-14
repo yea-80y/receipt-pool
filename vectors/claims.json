@@ -1,0 +1,745 @@
+{
+  "note": "Receipt Pool first-claim test vectors. Every key here is a TEST key derived from a public label; never use one for anything real.",
+  "layout": "entry (160) = tag (32) || mac (6) || ct (122); pt (122) = slot (4, big-endian) || kind (1) = 1 || flags (1) || owner (20) || ref (32) || sig (64)",
+  "random": "Call j (counting from 0) of the random function returns the first n bytes of keccak256(utf8(label + \"/\" + j)). hiddenKeyPair asks for 32 bytes (the secret x), then 1 byte (the tweak), and asks again for both when the point has no representative; tries counts the draws of x.",
+  "tweak": "tweak bits 0-2 pick the small-order point T added to clamp(x)*G (smallOrderPoint: its ed25519 encoding); bit 3 is signHigh: the representative r is the root in [0, (p-1)/2] of r^2 = -(u+A)/(2u) when set, -u/(2(u+A)) when not; bits 6-7 are the tag's two top bits (topBits)",
+  "reader": "tryOpenClaim(chainId, pool, eventKey, claimSecret, entry): null when S is all zero, the mac fails or kind is not 1; otherwise the fields and the address Paid recovers (null when the signature is not valid)",
+  "context": {
+    "chainId": "31337",
+    "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+    "domainSeparator": "0xf3fb96244abbf2917252073df40856b2dc1735bc03023f61787843a92d2c23a4"
+  },
+  "witness": {
+    "privateKey": "0xe1b234ea149e2ada1dbeb0543dd76e53b0a11ebaf11be908de0c13bf9c18b992",
+    "address": "0x694de258bf43d9f693a602c471a3556984af4d59"
+  },
+  "sizes": {
+    "entry": 160,
+    "tag": 32,
+    "mac": 6,
+    "pt": 122
+  },
+  "positive": [
+    {
+      "name": "slot-0",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "random": {
+        "label": "receipt-pool/test-random/claims/slot-0",
+        "tries": 3
+      },
+      "buyer": {
+        "secret": "0xaea0502541cc23cacbb4ae38b62e8650bce87eeb2dbd14e1c42e543f6cbfc031",
+        "publicKey": "0xb49847c7a4ec13743ec993d77a4a50578be2ee00ca612652b5a9025b65faac67",
+        "tweak": 65,
+        "smallOrderPoint": "0xc7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "signHigh": false,
+        "topBits": 64,
+        "tag": "0xd1857efbdc60b8560b4abd3f402111349a69f93a02bd38303b1b08c55f097569",
+        "revealed": "0x19cbf72a85c9c5cf65a41c2ba4f69bbd3c7fd546e8d6c807febefe642b15fe1a"
+      },
+      "S": "0x7eeaab0dfcc5fd3014ea08cb591ec5aee6b1602827f27959a752e66a55cc9733",
+      "K": "0xcfbb6bfaf1f16182d4ee7246753c2450b372e9d70a63d39fc7705b6993b54a78",
+      "keystream": "0xbd6f44d904fa06c5ec9264f1038f73cc2c7f5e67f5c9c83d17a6a6cc7c5e584a7e43a1383378e0b16466fc4af68d0c2f12282617ea3d941c4370905139cf698ec0427801f54963c9e119824627eff7ef76d0075cd59143045d73905b306bf2aeb2179f39ef18cf3b12569468a5eaec56973564c914371109758d",
+      "paid": {
+        "message": {
+          "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+          "slot": 0,
+          "tag": "0xd1857efbdc60b8560b4abd3f402111349a69f93a02bd38303b1b08c55f097569",
+          "flags": 0,
+          "owner": "0x7ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5",
+          "ref": "0x3cea293b727ef34575d0465a36fab281cb81d948f473d18a0dfa6eaebb340d10"
+        },
+        "structHash": "0x8056028a882201febf2931ac5df0a39ef548960fb16d6764a3148d5a08b75daa",
+        "digest": "0x44a0ca16e68217bc1cfbb67ef3b96294fe6098d7b75fb8ea5976eb577916a0ac",
+        "signerPrivateKey": "0xe1b234ea149e2ada1dbeb0543dd76e53b0a11ebaf11be908de0c13bf9c18b992",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "sig": "0x75a1a1ec1574d432f1537898b12a24aff3d294adefa8b449960687baac0170b145104886ad08c242f5e87ec461363dfc76fbd38f22317c40fd2c551e4de4d049"
+      },
+      "pt": "0x0000000001007ecc0e52c4edea97fe9bb1cdb85843cd5b4705c53cea293b727ef34575d0465a36fab281cb81d948f473d18a0dfa6eaebb340d1075a1a1ec1574d432f1537898b12a24aff3d294adefa8b449960687baac0170b145104886ad08c242f5e87ec461363dfc76fbd38f22317c40fd2c551e4de4d049",
+      "ct": "0xbd6f44d905fa7809e2c0a01ce9188d579db2e63fb604937a12639a2655652a348d06d4e87522d64bd6e737cb2fc5f85cc3a22bed84932f284e60e5f098237cfa147089528dd1d2e3c5b67194b3421847c299915a522bef052dc2d54b78ed5fa670556ad191dcae0d2faae2937665ce67eb7599e541295ceda5c4",
+      "mac": "0x5a11ba400d5e",
+      "entry": "0xd1857efbdc60b8560b4abd3f402111349a69f93a02bd38303b1b08c55f0975695a11ba400d5ebd6f44d905fa7809e2c0a01ce9188d579db2e63fb604937a12639a2655652a348d06d4e87522d64bd6e737cb2fc5f85cc3a22bed84932f284e60e5f098237cfa147089528dd1d2e3c5b67194b3421847c299915a522bef052dc2d54b78ed5fa670556ad191dcae0d2faae2937665ce67eb7599e541295ceda5c4",
+      "ticketSecret": "0xcd17734050bc186daaa27a7bf8d6740ea63db07a9376440cc164851d2c5f942f",
+      "expected": {
+        "slot": 0,
+        "flags": 0,
+        "owner": "0x7ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5",
+        "ref": "0x3cea293b727ef34575d0465a36fab281cb81d948f473d18a0dfa6eaebb340d10",
+        "tag": "0xd1857efbdc60b8560b4abd3f402111349a69f93a02bd38303b1b08c55f097569",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "ticketSecret": "0xcd17734050bc186daaa27a7bf8d6740ea63db07a9376440cc164851d2c5f942f"
+      }
+    },
+    {
+      "name": "slot-max",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "random": {
+        "label": "receipt-pool/test-random/claims/slot-max",
+        "tries": 1
+      },
+      "buyer": {
+        "secret": "0xc75ee236354fb40c4ef048b47c4896e838b2c72388e046d4e6d847bf81b41df8",
+        "publicKey": "0x2ab52a63d81819f34ce047eb54d83654aa041e70983598ccee5b4597b7a19473",
+        "tweak": 9,
+        "smallOrderPoint": "0xc7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "signHigh": true,
+        "topBits": 0,
+        "tag": "0x78fcdacfcfeb28a55122d013dc9bb9643f27b815b386fb0b6d3a6240741b523a",
+        "revealed": "0x3352aa27fe30c8ffbbc31961b999eb3f3de43564683e69671612035c40e2d82c"
+      },
+      "S": "0x79588ccadc56a2475892a4cff4e5684098a676fa5de29a46e212c8fc030acf23",
+      "K": "0xbcd29cf3421ee240136f5ac4f2a6945799b972b2db4914269625e8e762720059",
+      "keystream": "0x86a1ed3f2aba8ef45ce0ac21d9acf9df5b3ecb1af0582c56ee8e1b81942d613a2e722448a248b774a32015b093cda3b51e3dc3db9e3a45219de272d4ec1801e15d188b210ded8d502165f938faa43df8cf3a41a8f1778b6b087f8706521e84061f7399e521d856f98938ed762e575bff532023d600feeededf53",
+      "paid": {
+        "message": {
+          "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+          "slot": 4294967295,
+          "tag": "0x78fcdacfcfeb28a55122d013dc9bb9643f27b815b386fb0b6d3a6240741b523a",
+          "flags": 0,
+          "owner": "0x35fac62f32668962e0d5b80115de61b8966942e1",
+          "ref": "0x953ca6b0e22ff086c4fb890c1e41dc88a053ef474d912ae9dbabd16ea108601e"
+        },
+        "structHash": "0x78c6e4ec28e72def9c59dd9e45eb91c26f2a72511d72771243e0b10e91572563",
+        "digest": "0x4c623656aa3cd1359e7a38ff078dc816f2a20a8801625f21212b9543c40fdc18",
+        "signerPrivateKey": "0xe1b234ea149e2ada1dbeb0543dd76e53b0a11ebaf11be908de0c13bf9c18b992",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "sig": "0x03ec4751c3f5843915d66ab9e83061b5181f7b6dbb871d91d176ced65243bae58f2b0a3b9e3e0738528e8f30674bbb6e96a132ad28defe71491dfe1114c1f386"
+      },
+      "pt": "0xffffffff010035fac62f32668962e0d5b80115de61b8966942e1953ca6b0e22ff086c4fb890c1e41dc88a053ef474d912ae9dbabd16ea108601e03ec4751c3f5843915d66ab9e83061b5181f7b6dbb871d91d176ced65243bae58f2b0a3b9e3e0738528e8f30674bbb6e96a132ad28defe71491dfe1114c1f386",
+      "ct": "0x795e12c02bbabb0e9acf9e4750ce190ae33fdec491e0ba3fac6f8ebd329d8315def4e0b32b44a9357fa8b5e37c8aee2434d418704f54e429fdfc7138ab49c214d9219ef76754656040d0e12781c9867fd2ab90de3fa1d928b29a082d58251a38184bcb6baee831b232567bd71cfa7321ad516acbfeeffa1f2cd5",
+      "mac": "0xb7c0589e2789",
+      "entry": "0x78fcdacfcfeb28a55122d013dc9bb9643f27b815b386fb0b6d3a6240741b523ab7c0589e2789795e12c02bbabb0e9acf9e4750ce190ae33fdec491e0ba3fac6f8ebd329d8315def4e0b32b44a9357fa8b5e37c8aee2434d418704f54e429fdfc7138ab49c214d9219ef76754656040d0e12781c9867fd2ab90de3fa1d928b29a082d58251a38184bcb6baee831b232567bd71cfa7321ad516acbfeeffa1f2cd5",
+      "ticketSecret": "0xdf09c1c5e601b2599f67e5c54fcb5f4c956506e52e98f1284cda9c75109c0ea5",
+      "expected": {
+        "slot": 4294967295,
+        "flags": 0,
+        "owner": "0x35fac62f32668962e0d5b80115de61b8966942e1",
+        "ref": "0x953ca6b0e22ff086c4fb890c1e41dc88a053ef474d912ae9dbabd16ea108601e",
+        "tag": "0x78fcdacfcfeb28a55122d013dc9bb9643f27b815b386fb0b6d3a6240741b523a",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "ticketSecret": "0xdf09c1c5e601b2599f67e5c54fcb5f4c956506e52e98f1284cda9c75109c0ea5"
+      }
+    },
+    {
+      "name": "locked",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "random": {
+        "label": "receipt-pool/test-random/claims/locked",
+        "tries": 1
+      },
+      "buyer": {
+        "secret": "0xad61965ef81ee1da6a61dc1adbe6ba8b1be2906af6df69d0b79fcdaef9d22339",
+        "publicKey": "0x561776df258597931fdaccbd1aeb7aad454d0305eff70e604fe128dfc3b24f35",
+        "tweak": 92,
+        "smallOrderPoint": "0xecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "signHigh": true,
+        "topBits": 64,
+        "tag": "0x86dcf0828c022a69271499606e4ebacde8bdca9026fc82e58d14c7b24dd70778",
+        "revealed": "0xac5b9882a0e25c827a19c1efa713a80dfaa66599802b1fc72a0c765da18b5e78"
+      },
+      "S": "0x51e97899b986359bdeaea5c876b4a736040d4f66eed8611d244ea3991ca5ae67",
+      "K": "0x1af7df61a04538d04ff01039649b29b1da30ad030aeaf7b4fbdaf98d5f0c9af0",
+      "keystream": "0xacd8f2c1ce930691e865d6f5c971e7d0c56d94b777b4aeaf822ef49b20c32ecbcb8141b705c30a60f5532aea0eaf8193142c06089255bca599556570e337f567e64a4ca39a77d04f18c0292400644251004531b35b0a9b381119671d822d589ab86750f3f434f289d697ca6e5e6ff575e10f96df1c5c39968c18",
+      "paid": {
+        "message": {
+          "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+          "slot": 7,
+          "tag": "0x86dcf0828c022a69271499606e4ebacde8bdca9026fc82e58d14c7b24dd70778",
+          "flags": 1,
+          "owner": "0x7ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5",
+          "ref": "0xfad849df25f479e53ec09a3ce93e212f89d3e98ebe1ddbf81f88cfc67366a23b"
+        },
+        "structHash": "0xdd1fa2fabd3707b4caadbf8a0f930556cddf631812a518d7814c682101255f5c",
+        "digest": "0x36b6df4c56837267be00173020aabc0bfef5a6199e7cfdcbd41d60a4e6e49bac",
+        "signerPrivateKey": "0xe1b234ea149e2ada1dbeb0543dd76e53b0a11ebaf11be908de0c13bf9c18b992",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "sig": "0x531ab11f9030995cf0c935c1fcfe46134bf626933d1f6eb5bb4de5c7625ed4fbfe792718bfb2da08fa84c3ede95e83483f2ad25857328e1bec376ed6dfd30230"
+      },
+      "pt": "0x0000000701017ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5fad849df25f479e53ec09a3ce93e212f89d3e98ebe1ddbf81f88cfc67366a23b531ab11f9030995cf0c935c1fcfe46134bf626933d1f6eb5bb4de5c7625ed4fbfe792718bfb2da08fa84c3ede95e83483f2ad25857328e1bec376ed6dfd30230",
+      "ct": "0xacd8f2c6cf92785de637121823e6194b74a02cef3479f5e887eb0e43691c0b3fb2647f779fffe35ed47ca339e7213f8ecfd419805d93cfc33b6e366a522865577f16bc6aafb62cb15ed362d226f77f4e6ef08afebecdf966c5e29964a535e728626faa7737d91bd755dff5448c37a2476f147ae8728ae6458e28",
+      "mac": "0x998429dbd27e",
+      "entry": "0x86dcf0828c022a69271499606e4ebacde8bdca9026fc82e58d14c7b24dd70778998429dbd27eacd8f2c6cf92785de637121823e6194b74a02cef3479f5e887eb0e43691c0b3fb2647f779fffe35ed47ca339e7213f8ecfd419805d93cfc33b6e366a522865577f16bc6aafb62cb15ed362d226f77f4e6ef08afebecdf966c5e29964a535e728626faa7737d91bd755dff5448c37a2476f147ae8728ae6458e28",
+      "ticketSecret": "0x13aab9d866836ed65964c0d0bd3efe3c595f82d9f9631bd5b7903cbf334349b8",
+      "expected": {
+        "slot": 7,
+        "flags": 1,
+        "owner": "0x7ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5",
+        "ref": "0xfad849df25f479e53ec09a3ce93e212f89d3e98ebe1ddbf81f88cfc67366a23b",
+        "tag": "0x86dcf0828c022a69271499606e4ebacde8bdca9026fc82e58d14c7b24dd70778",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "ticketSecret": "0x13aab9d866836ed65964c0d0bd3efe3c595f82d9f9631bd5b7903cbf334349b8"
+      }
+    },
+    {
+      "name": "locked-other-parity",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "random": {
+        "label": "receipt-pool/test-random/claims/locked-other-parity",
+        "tries": 5
+      },
+      "buyer": {
+        "secret": "0xbfcb3b3d54d8ae3da2f6504712554111d99a55ddc74ba41733b3982c6eaf9b92",
+        "publicKey": "0xfe91ef49c47cf9df42c37988f7475cb0696ccffa542495ed6ba4799b92310710",
+        "tweak": 147,
+        "smallOrderPoint": "0x26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "signHigh": false,
+        "topBits": 128,
+        "tag": "0x58a067ef728ec47b8e4fa447e923801a25d91bc9a85e2ffbf47a593a48b61283",
+        "revealed": "0x743edc99be3e59bc65be11b957ec8bbe7e78049c329f4eb6c37a714c00f73936"
+      },
+      "S": "0xfc271b7e86fface0325d5854928cea57f3a297ee24a7d0eed554bff2dfb7d31a",
+      "K": "0x1aa6c5a830a9dad196ca18d1bc22d082dd53128bf936be336b82efd1bc817ebd",
+      "keystream": "0x76a4dd17cd67b275c961f4e717d5f8535f0f966e251c8f34c83e02eaa9be8a638d01c13aa76d5de1a7d81b565091ce8b73b3745a302ecbd9418b2154f430207c2de0e09813151cfbacc952950ebe474a926eae8e56d738ede132eb0a3e2fb439da17747c0afd06975da9f969cb0bc7694a273fde42d7bb864413",
+      "paid": {
+        "message": {
+          "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+          "slot": 9,
+          "tag": "0x58a067ef728ec47b8e4fa447e923801a25d91bc9a85e2ffbf47a593a48b61283",
+          "flags": 1,
+          "owner": "0x6674651562280c6e07f8f5b6d80247dec81c49bf",
+          "ref": "0xe744fb5f710d7a0e383819d7487388533c482c61bb7dbaaebebbba0675b1fb6e"
+        },
+        "structHash": "0xf9fcad0f5f33c652db1b4821f14c7136842d8ad98e31e2f3f838872a322392a7",
+        "digest": "0x45a3046476beaaa4729ab011dcabebe22a8a1a01d1d18fc323fa6c2758e2c706",
+        "signerPrivateKey": "0xe1b234ea149e2ada1dbeb0543dd76e53b0a11ebaf11be908de0c13bf9c18b992",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "sig": "0x3d38bb5052fbcefc269c7b2dc6233baf2d45ca87870c5b549016923e51345d491d18ce8306a3ce9986497d3edceaa9207c062db0ff2544ba1c6a3755c7510470"
+      },
+      "pt": "0x0000000901016674651562280c6e07f8f5b6d80247dec81c49bfe744fb5f710d7a0e383819d7487388533c482c61bb7dbaaebebbba0675b1fb6e3d38bb5052fbcefc269c7b2dc6233baf2d45ca87870c5b549016923e51345d491d18ce8306a3ce9986497d3edceaa9207c062db0ff2544ba1c6a3755c7510470",
+      "ct": "0x76a4dd1ecc66d401ac7496cf1bbbffabaab94e6c62c247288181e5ae52e1fb6ef70ff902beba15922f8b271e7cf075f6c91dcae18a28be68bae51c6c4f607287e31cc6046838dad897667fd0c439c046c93a3e98c4e969d9bc7bf612f0acb29a148ef23577c3da7df489856fe6bb384c0e9d23b475827cd74063",
+      "mac": "0x80200afda02c",
+      "entry": "0x58a067ef728ec47b8e4fa447e923801a25d91bc9a85e2ffbf47a593a48b6128380200afda02c76a4dd1ecc66d401ac7496cf1bbbffabaab94e6c62c247288181e5ae52e1fb6ef70ff902beba15922f8b271e7cf075f6c91dcae18a28be68bae51c6c4f607287e31cc6046838dad897667fd0c439c046c93a3e98c4e969d9bc7bf612f0acb29a148ef23577c3da7df489856fe6bb384c0e9d23b475827cd74063",
+      "ticketSecret": "0xc13b806e5da84d5c35be61763430ef893eb8163c66bca4f6a99ba7d541faf461",
+      "expected": {
+        "slot": 9,
+        "flags": 1,
+        "owner": "0x6674651562280c6e07f8f5b6d80247dec81c49bf",
+        "ref": "0xe744fb5f710d7a0e383819d7487388533c482c61bb7dbaaebebbba0675b1fb6e",
+        "tag": "0x58a067ef728ec47b8e4fa447e923801a25d91bc9a85e2ffbf47a593a48b61283",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "ticketSecret": "0xc13b806e5da84d5c35be61763430ef893eb8163c66bca4f6a99ba7d541faf461"
+      }
+    },
+    {
+      "name": "slot-1-locked",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "random": {
+        "label": "receipt-pool/test-random/claims/slot-1-locked",
+        "tries": 1
+      },
+      "buyer": {
+        "secret": "0xcdd885c9fd9d9b1e8c80a404a90fd6c57773446b447ef674e045c001509d202d",
+        "publicKey": "0xf1a1b55d13e53a4d51620c755b11d032e2b69bb4074ea5782e6af95a33c1461a",
+        "tweak": 15,
+        "smallOrderPoint": "0xc7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "signHigh": true,
+        "topBits": 0,
+        "tag": "0xdf6133c3f121c4a9383d01277acad189d412502846d5448127d0ac37c4dca318",
+        "revealed": "0x29b97f408773eb777e03af6bb3f9cb00c535a1e0ea398eabecdd66f802800f35"
+      },
+      "S": "0xd60b6ae7776ed98ec43e9e2931537563b77eb94b3f50576fcd65ed621e7da44c",
+      "K": "0x3b969d07c73ef270ccb9cdb53c74bfe401624d64659c3193d7427ae8488f241b",
+      "keystream": "0x5e8972d7f89ef803a630aeb2d5593b6f9b801e8a721a41ee7383bee82b7125c3f4bde1826e76da66f39b97a35b6b4dd5e042e21e44b08518479b3cf2c09b3567619f2c7e7934dc50b34e61ce077ca9d2132722792088af35dce59bd0e7f57c80c180756c78a88541e1db7003768d20ef7a7231fcd15688b41e7d",
+      "paid": {
+        "message": {
+          "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+          "slot": 1,
+          "tag": "0xdf6133c3f121c4a9383d01277acad189d412502846d5448127d0ac37c4dca318",
+          "flags": 1,
+          "owner": "0x35fac62f32668962e0d5b80115de61b8966942e1",
+          "ref": "0xc2f1c4f7761c7198bd6ce679a7d7978f777e385ffbd08bbcc36b0d77445ac6a6"
+        },
+        "structHash": "0x1d9480500d5039f772667cdf2c742a5bffed3f855434c17b359b401ffc526d73",
+        "digest": "0x043ab4656414769a5b1978bda10288a2108e6bfec8f189b8169d0d4ce7af5e57",
+        "signerPrivateKey": "0xe1b234ea149e2ada1dbeb0543dd76e53b0a11ebaf11be908de0c13bf9c18b992",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "sig": "0x1cf2f00b6fd1648155fd32de719515beea89905631b6785ccbacf17e0eb1d9983107601fd90febb0ddea1f2d51b5824d2bfb78d5db69a260f89c66264215e289"
+      },
+      "pt": "0x00000001010135fac62f32668962e0d5b80115de61b8966942e1c2f1c4f7761c7198bd6ce679a7d7978f777e385ffbd08bbcc36b0d77445ac6a61cf2f00b6fd1648155fd32de719515beea89905631b6785ccbacf17e0eb1d9983107601fd90febb0ddea1f2d51b5824d2bfb78d5db69a260f89c66264215e289",
+      "ct": "0x5e8972d6f99fcdf9601f9cd45c3bdbba23810b5413a2d78731627c19ef8653df85255cee880f7db16414e0dd6334b6056bfe217549c7c142813d200030905ab6051e79834beaadc5a6f08b47972a98646b7be9d5d1f6a184057daad787eaa58f2a30a8866785d4f463965bf80e58fb86d812c960b770caa1fcf4",
+      "mac": "0x1a77567fa9f9",
+      "entry": "0xdf6133c3f121c4a9383d01277acad189d412502846d5448127d0ac37c4dca3181a77567fa9f95e8972d6f99fcdf9601f9cd45c3bdbba23810b5413a2d78731627c19ef8653df85255cee880f7db16414e0dd6334b6056bfe217549c7c142813d200030905ab6051e79834beaadc5a6f08b47972a98646b7be9d5d1f6a184057daad787eaa58f2a30a8866785d4f463965bf80e58fb86d812c960b770caa1fcf4",
+      "ticketSecret": "0x0e0ce62358cfce3891b93b9e1c3e252786d52c3a9116d46ae03220dbc5e1d84e",
+      "expected": {
+        "slot": 1,
+        "flags": 1,
+        "owner": "0x35fac62f32668962e0d5b80115de61b8966942e1",
+        "ref": "0xc2f1c4f7761c7198bd6ce679a7d7978f777e385ffbd08bbcc36b0d77445ac6a6",
+        "tag": "0xdf6133c3f121c4a9383d01277acad189d412502846d5448127d0ac37c4dca318",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "ticketSecret": "0x0e0ce62358cfce3891b93b9e1c3e252786d52c3a9116d46ae03220dbc5e1d84e"
+      }
+    },
+    {
+      "name": "slot-256",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "random": {
+        "label": "receipt-pool/test-random/claims/slot-256",
+        "tries": 5
+      },
+      "buyer": {
+        "secret": "0xf3018a31b1daaacca052f3195592ffa82ee4ee181621393cb9cb7f797904f4d1",
+        "publicKey": "0x428d20ac9099ac8644d7b8400371533832e02e500a2f1900def664cbbe9ece71",
+        "tweak": 194,
+        "smallOrderPoint": "0x0000000000000000000000000000000000000000000000000000000000000080",
+        "signHigh": false,
+        "topBits": 192,
+        "tag": "0x70c445287b87351cd0d7c9f0a8f68b1f361c4c01c941e36b6feadb737a90efc5",
+        "revealed": "0x5c0623c9c62564c769155ff78f222373b54018cb78f3b2be621fa555eb4f7f30"
+      },
+      "S": "0x5202dd319633153561cc6cabc39fd16e5a918dae2caf90825703a21d9cc75724",
+      "K": "0x00d0e3b4a7cdbeb824b2a910162668a8f06b4857aa75796bc2924ec0ce8d94c3",
+      "keystream": "0x251fb206955ec0814e69d7e58f5e027e95b5d8d6c5897ca94ca22b07e066912f47dac33e8c04ec0533bf39a6969977281350a5dc66188a4d982cd73c8d5bc3d63b6b8bc44dc1db0324ed23240a8c0c529f032e34456f8c10ef6d436d542de02bf2edac4bd6cc404342758e631844925e8ab15d6deeacf7f3042b",
+      "paid": {
+        "message": {
+          "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+          "slot": 256,
+          "tag": "0x70c445287b87351cd0d7c9f0a8f68b1f361c4c01c941e36b6feadb737a90efc5",
+          "flags": 0,
+          "owner": "0x35fac62f32668962e0d5b80115de61b8966942e1",
+          "ref": "0xf200cf5a6a452d22b374b3cf6cf5e7795eed7430e76d25e2cea131834e7a4d18"
+        },
+        "structHash": "0xc729449465b8a8f9082f7baadd5138648b25c7b3e4edb6ebbfa545f9db51a3c7",
+        "digest": "0x09f06e866a171a52d5d2d17b62e31d348cea05e3f6946d16321c82d576344eab",
+        "signerPrivateKey": "0xe1b234ea149e2ada1dbeb0543dd76e53b0a11ebaf11be908de0c13bf9c18b992",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "sig": "0x213f258378e3455a61f91a00602618f9d3ab5cf88c198c119a7a6cc03eff6133494ad5407f1915e36916e0b97afe94eb0ce73e53021405693dd378b665111576"
+      },
+      "pt": "0x00000100010035fac62f32668962e0d5b80115de61b8966942e1f200cf5a6a452d22b374b3cf6cf5e7795eed7430e76d25e2cea131834e7a4d18213f258378e3455a61f91a00602618f9d3ab5cf88c198c119a7a6cc03eff6133494ad5407f1915e36916e0b97afe94eb0ce73e53021405693dd378b665111576",
+      "ct": "0x251fb306945ef57b8846e583063ce2ab2db4cd08a431eac00e43d9072f3cfb6a6af8704a3fcb80f0d4c6674be2a9904536b26b7d579bc437d534f603a8d8bb357e31ea3d57c1bb253c14f08f5674804b1312b44e29afb2ef8e5e0a27816d9f32e70ec55d36753abdd69e82842617904a8fd860be961a92e2115d",
+      "mac": "0x2dcbdbbfbb35",
+      "entry": "0x70c445287b87351cd0d7c9f0a8f68b1f361c4c01c941e36b6feadb737a90efc52dcbdbbfbb35251fb306945ef57b8846e583063ce2ab2db4cd08a431eac00e43d9072f3cfb6a6af8704a3fcb80f0d4c6674be2a9904536b26b7d579bc437d534f603a8d8bb357e31ea3d57c1bb253c14f08f5674804b1312b44e29afb2ef8e5e0a27816d9f32e70ec55d36753abdd69e82842617904a8fd860be961a92e2115d",
+      "ticketSecret": "0x8fe3e0d761f339231c5cb1947a43407c754267232a585079d1cd58df9020a878",
+      "expected": {
+        "slot": 256,
+        "flags": 0,
+        "owner": "0x35fac62f32668962e0d5b80115de61b8966942e1",
+        "ref": "0xf200cf5a6a452d22b374b3cf6cf5e7795eed7430e76d25e2cea131834e7a4d18",
+        "tag": "0x70c445287b87351cd0d7c9f0a8f68b1f361c4c01c941e36b6feadb737a90efc5",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "ticketSecret": "0x8fe3e0d761f339231c5cb1947a43407c754267232a585079d1cd58df9020a878"
+      }
+    },
+    {
+      "name": "slot-high-bit-locked",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "random": {
+        "label": "receipt-pool/test-random/claims/slot-high-bit-locked",
+        "tries": 1
+      },
+      "buyer": {
+        "secret": "0x6d70b0e73620e282a08f6e5c3b8b1d8e3aeb42f4f1ca8a16bf94a311684e6bab",
+        "publicKey": "0x81312d16f40f14fb4f73811d4f3e428bee73e41ad89fc7ba263864ef30a4f649",
+        "tweak": 28,
+        "smallOrderPoint": "0xecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "signHigh": true,
+        "topBits": 0,
+        "tag": "0xcb57f031f0e97f119d4fc5f09ea9a3ab2eef3d40d08ce35f3908714ad0315319",
+        "revealed": "0x7b0c5ed6886d6d561ff87af57c4232fbee597f6b342000b995336980a3acaf2a"
+      },
+      "S": "0xce7904adc5bccdccdf70184f22aa7b6b4eea37490c80dfe212e8606340849525",
+      "K": "0xf7084d35e34c1468c7b29556bf71026e18c2f4e9c3f8f88d23cf9f077694e110",
+      "keystream": "0x1b305d81c5ffd49ba219fa5f36d4750be9f262887415aae2cf95726ec16ed9eb2b80a78805c1136bbe64ffd7464fdc7597ab700084bdd248c17aa3bef41d80e4a49c851619f79e9c8e961de407c3caec0b6ca4f55c7fa41fc8b8e280d07723dfd54ae620821ed7d3870955ee21451d10181295dec7d450c00829",
+      "paid": {
+        "message": {
+          "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+          "slot": 2147483648,
+          "tag": "0xcb57f031f0e97f119d4fc5f09ea9a3ab2eef3d40d08ce35f3908714ad0315319",
+          "flags": 1,
+          "owner": "0x6674651562280c6e07f8f5b6d80247dec81c49bf",
+          "ref": "0x955f821fd0982bac61b07da897d3bee9765dba933e121f4fcba0d293c419cd7f"
+        },
+        "structHash": "0x028b0a49e9e3fc35137785aa3ec0e6ebb017d288b57c8a76554b3ee8b01b24c5",
+        "digest": "0x69305b6182ea0574bf748ec9b30e1cde7e3fe4fa076d5e7cf9967738e921484c",
+        "signerPrivateKey": "0xe1b234ea149e2ada1dbeb0543dd76e53b0a11ebaf11be908de0c13bf9c18b992",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "sig": "0x7c12138d8b19b0d717306ab463bd4611836f80de0b06a330315cf8e59cca6220ee5e688549564f9f8da48b39b303358bd057581d1952fcb528b93709b67dbc3a"
+      },
+      "pt": "0x8000000001016674651562280c6e07f8f5b6d80247dec81c49bf955f821fd0982bac61b07da897d3bee9765dba933e121f4fcba0d293c419cd7f7c12138d8b19b0d717306ab463bd4611836f80de0b06a330315cf8e59cca6220ee5e688549564f9f8da48b39b303358bd057581d1952fcb528b93709b67dbc3a",
+      "ct": "0x9b305d81c4feb2efc70c98773aba72f31c44ba8a33cb62fe862ae73143710973002cc638786984b8008d898afcdce26788e4bba0562e16510c05dface7900bfd144b92267343fd21c8879e8b871dc1eaa85c95a9a49a38d5aa980cdeb8f26a899ad56b84092764d0b28285b979580442e4a7bd67f0dde6bdb413",
+      "mac": "0xf7b9bbe8f300",
+      "entry": "0xcb57f031f0e97f119d4fc5f09ea9a3ab2eef3d40d08ce35f3908714ad0315319f7b9bbe8f3009b305d81c4feb2efc70c98773aba72f31c44ba8a33cb62fe862ae73143710973002cc638786984b8008d898afcdce26788e4bba0562e16510c05dface7900bfd144b92267343fd21c8879e8b871dc1eaa85c95a9a49a38d5aa980cdeb8f26a899ad56b84092764d0b28285b979580442e4a7bd67f0dde6bdb413",
+      "ticketSecret": "0xf6a0e5be81db5cd254fbc2ec9f845925a54787882369b5874d5e06db67639940",
+      "expected": {
+        "slot": 2147483648,
+        "flags": 1,
+        "owner": "0x6674651562280c6e07f8f5b6d80247dec81c49bf",
+        "ref": "0x955f821fd0982bac61b07da897d3bee9765dba933e121f4fcba0d293c419cd7f",
+        "tag": "0xcb57f031f0e97f119d4fc5f09ea9a3ab2eef3d40d08ce35f3908714ad0315319",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "ticketSecret": "0xf6a0e5be81db5cd254fbc2ec9f845925a54787882369b5874d5e06db67639940"
+      }
+    },
+    {
+      "name": "slot-1000",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "random": {
+        "label": "receipt-pool/test-random/claims/slot-1000",
+        "tries": 4
+      },
+      "buyer": {
+        "secret": "0xb3dcc448dd1efdb8d4e46c03d751f035c55cd237b3462a5ee38475d59d100787",
+        "publicKey": "0x54316b116b9beb1ae54901f9370e966e2194f2e167dde3c4afc103e2c558133e",
+        "tweak": 214,
+        "smallOrderPoint": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "signHigh": false,
+        "topBits": 192,
+        "tag": "0xd2a0885914a9e457639f8ff7b92e7d4950ef0fefa9ab5478c66ca74202407cf7",
+        "revealed": "0x905c3826751e127206b2ff49968d800d497b158e65ce55e81954d38da56f3e7d"
+      },
+      "S": "0x3e40d9c03c50f95bc8ffd775b20a9c7d6416f469692fbdb3683b1d547b83f255",
+      "K": "0xead8893485dab1a215dd17f9757e92d8939f6507060f5a75505e906e3056a3fe",
+      "keystream": "0xaad16e45f43943d270f9e8236119c78a6a57ea025e30b8266a7d87bdbdb67db29f5fe20584ee5a4bd2541e5844a6199ee24eaa939245c68cc8e7cc1d4009f423b89dbcd6ca2996225abb76beaa024cbf5e6672b9b47b41fb29c55c4136a86476ef314e8543b6758eab4916f9da7a4c96c980299446a34cb94daf",
+      "paid": {
+        "message": {
+          "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+          "slot": 1000,
+          "tag": "0xd2a0885914a9e457639f8ff7b92e7d4950ef0fefa9ab5478c66ca74202407cf7",
+          "flags": 0,
+          "owner": "0x7ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5",
+          "ref": "0x87a3678d20116d8eced08c8ce228d9afa856a2bc7d367cd38396d29bb9929a0d"
+        },
+        "structHash": "0x3d8462813225ba9760d926e090721b0a94d3ac8c527ebebf8ddd6f9cd68fb9f8",
+        "digest": "0xe3e6c04a6421ec56ca2f85e52d2fe6c542756c767febb8a5a33f9c784b53f680",
+        "signerPrivateKey": "0xe1b234ea149e2ada1dbeb0543dd76e53b0a11ebaf11be908de0c13bf9c18b992",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "sig": "0x976ba16944652f7f383b3f28574c148b1cec9da7e1913420e6eab57451f4581dd1a498758d66bf74b69f504ec13b3ceed9e03298d8493b8ebf6644cfad2dd763"
+      },
+      "pt": "0x000003e801007ecc0e52c4edea97fe9bb1cdb85843cd5b4705c587a3678d20116d8eced08c8ce228d9afa856a2bc7d367cd38396d29bb9929a0d976ba16944652f7f383b3f28574c148b1cec9da7e1913420e6eab57451f4581dd1a498758d66bf74b69f504ec13b3ceed9e03298d8493b8ebf6644cfad2dd763",
+      "ct": "0xaad16dadf5393d1e7eab2cce8b8e3911db9a525a1dfde3616fb8001eda3b5da3f2d12cd50862b8630bfbb60ee61a64a89e9d290540de7f1e52ea5b76e160b04697e284edf501c16e4e306a5237a5ad2e6a469453010f100f71d88de5aedde9105045f81a13f8b4b597a7cf19e8e294dff20e96f2026ce1949acc",
+      "mac": "0xe3bc12ac302a",
+      "entry": "0xd2a0885914a9e457639f8ff7b92e7d4950ef0fefa9ab5478c66ca74202407cf7e3bc12ac302aaad16dadf5393d1e7eab2cce8b8e3911db9a525a1dfde3616fb8001eda3b5da3f2d12cd50862b8630bfbb60ee61a64a89e9d290540de7f1e52ea5b76e160b04697e284edf501c16e4e306a5237a5ad2e6a469453010f100f71d88de5aedde9105045f81a13f8b4b597a7cf19e8e294dff20e96f2026ce1949acc",
+      "ticketSecret": "0xeae255925b332b001118469857406c9e3b5308fe577584b3aca2648eb712c4cc",
+      "expected": {
+        "slot": 1000,
+        "flags": 0,
+        "owner": "0x7ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5",
+        "ref": "0x87a3678d20116d8eced08c8ce228d9afa856a2bc7d367cd38396d29bb9929a0d",
+        "tag": "0xd2a0885914a9e457639f8ff7b92e7d4950ef0fefa9ab5478c66ca74202407cf7",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "ticketSecret": "0xeae255925b332b001118469857406c9e3b5308fe577584b3aca2648eb712c4cc"
+      }
+    },
+    {
+      "name": "slot-65535",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "random": {
+        "label": "receipt-pool/test-random/claims/slot-65535",
+        "tries": 1
+      },
+      "buyer": {
+        "secret": "0xb6cfb06351a5648250f146b1d64f6c76330b282966b185f14fb4037ea411a538",
+        "publicKey": "0x4db52b6e9018bcdaf697fff26d6f1ce15ab0d76551256ae4314a5f4098231675",
+        "tweak": 153,
+        "smallOrderPoint": "0xc7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "signHigh": true,
+        "topBits": 128,
+        "tag": "0xa2054e632472f440974bff777d9b4b3c4f1c60a307dcae56cfedc0271036e690",
+        "revealed": "0x58c858d6bb368f8b81afd81905a2eace55ceeb7f401cc0727b4e716ea768644d"
+      },
+      "S": "0xebc21832160e718a61f80f7d2a4ad3dc5a6544722dbc706fbf145563d859a239",
+      "K": "0xd60c9679104cb7d84b04e6d3d9e13151667dcbc5ec042b6d96848bd2786c34ed",
+      "keystream": "0x733a49f64126174f31836a72ff1b712c3badcfece725eacc40aff0b8f775c6fb58471d856c97ddd6b7c4b71b3093524da5e2622206371068481553653f22c5e57d861be0ba398ab2ba4008598979a836d617e3b69f49d3d8231a71c6f86519ee0acd5a8096bf88a123e667fdc9e136097317240012564f7e1d7d",
+      "paid": {
+        "message": {
+          "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+          "slot": 65535,
+          "tag": "0xa2054e632472f440974bff777d9b4b3c4f1c60a307dcae56cfedc0271036e690",
+          "flags": 0,
+          "owner": "0x6674651562280c6e07f8f5b6d80247dec81c49bf",
+          "ref": "0x46c06bef903fceef1fc1f98fe188bf5aada2516199dadef7dcde43a3ff7473df"
+        },
+        "structHash": "0x7bccd9394c0e8c9ba1f8a6fbb7dedd9fe82d88f7718d9b2974ca1dd366f6850e",
+        "digest": "0x592788b382301e5026e88acb61883b9dbd83800fe4be296be7694f47e14409ed",
+        "signerPrivateKey": "0xe1b234ea149e2ada1dbeb0543dd76e53b0a11ebaf11be908de0c13bf9c18b992",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "sig": "0xaeebe4ef6cddbbba02a408a1d103552e9049f6f7c7ead011ee5454cff818f3a939eaf13f22cf91dfa3eb74f1ae02bf3072a6b43fa6c31fb5f0bde55a385bded5"
+      },
+      "pt": "0x0000ffff01006674651562280c6e07f8f5b6d80247dec81c49bf46c06bef903fceef1fc1f98fe188bf5aada2516199dadef7dcde43a3ff7473dfaeebe4ef6cddbbba02a408a1d103552e9049f6f7c7ead011ee5454cff818f3a939eaf13f22cf91dfa3eb74f1ae02bf3072a6b43fa6c31fb5f0bde55a385bded5",
+      "ct": "0x733ab6094026713b5496085af37576d4ce1b17eea0fb22d00910b6789c9a56c496a8024495183c5e089e1ab961f2cb977b15befc4594ef1c3bcafd8edbcda938c63c1944b2985bb1ef6e98107f8e6fdc06060de2cb862bc0d0b3482c095a3b219b12f96be24e26a39cd6155b7dde90ca6ca2d4bdf70c7725c3a8",
+      "mac": "0xd7ec3658078b",
+      "entry": "0xa2054e632472f440974bff777d9b4b3c4f1c60a307dcae56cfedc0271036e690d7ec3658078b733ab6094026713b5496085af37576d4ce1b17eea0fb22d00910b6789c9a56c496a8024495183c5e089e1ab961f2cb977b15befc4594ef1c3bcafd8edbcda938c63c1944b2985bb1ef6e98107f8e6fdc06060de2cb862bc0d0b3482c095a3b219b12f96be24e26a39cd6155b7dde90ca6ca2d4bdf70c7725c3a8",
+      "ticketSecret": "0x448023135d472d19bc9a40e94344d0c5e6db81561175bf0af5482a4e764c1e7d",
+      "expected": {
+        "slot": 65535,
+        "flags": 0,
+        "owner": "0x6674651562280c6e07f8f5b6d80247dec81c49bf",
+        "ref": "0x46c06bef903fceef1fc1f98fe188bf5aada2516199dadef7dcde43a3ff7473df",
+        "tag": "0xa2054e632472f440974bff777d9b4b3c4f1c60a307dcae56cfedc0271036e690",
+        "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+        "ticketSecret": "0x448023135d472d19bc9a40e94344d0c5e6db81561175bf0af5482a4e764c1e7d"
+      }
+    }
+  ],
+  "negative": [
+    {
+      "name": "mac-byte-flipped",
+      "about": "slot-0 with its first mac byte changed: the mac fails",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0xd1857efbdc60b8560b4abd3f402111349a69f93a02bd38303b1b08c55f0975695b11ba400d5ebd6f44d905fa7809e2c0a01ce9188d579db2e63fb604937a12639a2655652a348d06d4e87522d64bd6e737cb2fc5f85cc3a22bed84932f284e60e5f098237cfa147089528dd1d2e3c5b67194b3421847c299915a522bef052dc2d54b78ed5fa670556ad191dcae0d2faae2937665ce67eb7599e541295ceda5c4",
+      "expected": null
+    },
+    {
+      "name": "ct-byte-flipped",
+      "about": "slot-0 with one ciphertext byte changed: the mac fails",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0xd1857efbdc60b8560b4abd3f402111349a69f93a02bd38303b1b08c55f0975695a11ba400d5ebd6f44d905fa7809e2c0a01ce9188d579db2e63fb604937a12639a2655652a348d06d4e87522d64bd6e737cb2fc5f85cc3a22bed84932f284e60e5f098237dfa147089528dd1d2e3c5b67194b3421847c299915a522bef052dc2d54b78ed5fa670556ad191dcae0d2faae2937665ce67eb7599e541295ceda5c4",
+      "expected": null
+    },
+    {
+      "name": "kind-0",
+      "about": "slot-0 sealed with kind 0 (mac valid): only kind 1 is a claim",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0xd1857efbdc60b8560b4abd3f402111349a69f93a02bd38303b1b08c55f097569498f09e836bbbd6f44d904fa7809e2c0a01ce9188d579db2e63fb604937a12639a2655652a348d06d4e87522d64bd6e737cb2fc5f85cc3a22bed84932f284e60e5f098237cfa147089528dd1d2e3c5b67194b3421847c299915a522bef052dc2d54b78ed5fa670556ad191dcae0d2faae2937665ce67eb7599e541295ceda5c4",
+      "expected": null
+    },
+    {
+      "name": "kind-2",
+      "about": "slot-0 sealed with kind 2 (mac valid): only kind 1 is a claim",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0xd1857efbdc60b8560b4abd3f402111349a69f93a02bd38303b1b08c55f09756975ca84d94509bd6f44d906fa7809e2c0a01ce9188d579db2e63fb604937a12639a2655652a348d06d4e87522d64bd6e737cb2fc5f85cc3a22bed84932f284e60e5f098237cfa147089528dd1d2e3c5b67194b3421847c299915a522bef052dc2d54b78ed5fa670556ad191dcae0d2faae2937665ce67eb7599e541295ceda5c4",
+      "expected": null
+    },
+    {
+      "name": "other-event-claim-key",
+      "about": "a claim sealed to another event's claim key",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0x6fe8e932af222eab0ae33c82dac0b9d0eef5c2bd3f67ed9b7b4f1c5d71e7e314c6ab204ae4f629f816037b9699014292520cd9f0f7fd734194ad5944726106219ee4828d28859039081e064fef3d28a1c0d050358666b65ff74d3289c67b4f041c4b9f8d6498da23063fb85ced0b5ce7de2b48554abcdbf2c9abe5be1fea31ef663cfa50839e6eaa2f7b92b65c381730e7ac44d5d59f3e94fd25d0835f131aa5",
+      "expected": null
+    },
+    {
+      "name": "other-event-key",
+      "about": "a claim sealed to this claim key under another eventKey",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0x467d770e1f37a134feed02978984aa829a910280a8ac83a23356b503f9a29a751c24c328051a320e6d93a399944a516f5636eaf98d25b97effd9f4692d1edcf38d8fdc6e340d5697632e7caff5598f944b857a0d734878b23a8cdcdfd5b69359605653e70dd30320a659811a0dffc80b55447a41b4a37583f5bd87de7f20bd4c3313128f2748d095fe8af2eb37eddb546f980bfa8edae8911d508693b143f988",
+      "expected": null
+    },
+    {
+      "name": "other-chain",
+      "about": "a claim sealed to this claim key under another chainId",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0xea0762df2daa1704a777d4bf0bb55d1994ec97e6fe3b6598b8b03faf61db836b74e46de19b681834a2ebb6d3fbfcdb38b3b8f3e209b719230363702a864f6371e67d32f1dc1f67a847df51325e6863d97e8b1ce91fbbc3c6dee4dbccf6654ad1b1ab93faaac4431ddf31d8e5d261dd522e14c48a9d7732f99b92423afa6fa80ac6deee9c9b36a971cfb5115b95be4c47dadcd9a0892b8226f328c05e7a20e974",
+      "expected": null
+    },
+    {
+      "name": "other-pool",
+      "about": "a claim sealed to this claim key under another stream address",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0xc30a1e80adb7c9dee03724f003ffc57f0019374a4fd6f8ee2cb9e53f4844d41be83640db4e9114c22faf136927c6a02a09a0a2b638fc992162971463accf2866cbe5afb67571cf4b065c36f5092c8dba8e0506c280dee29d24fe01ba6d128b7e8300fe82be480d25734ced242d3afa020b51f5177e70ea5d7ce84a34cf5c9484cdb1d209a6a87a042fddd96f9dff027b2b1c09307727685a737132b575b42f11",
+      "expected": null
+    },
+    {
+      "name": "random-entry",
+      "about": "160 bytes of filler",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0x7cdcea5c3276349652366754c99986acfe6f57cf5f2570884a0ade9af33e165b06c40de6d2456d1ef25a2ad2bd760463e5181139d58c951357aa67b0fa3cbf26810a0e93cf2ee6a5be2f0a65b40356bed18142111417e436f3c9b8af75b4cfeae0d481ee95b73b6326fd0b395d329f31cb56847f88d94bd05de28d90c91c812e64cf44159dd8bce410d89b33f29641b24033f0a85277104f2f380793a23f38cd",
+      "expected": null
+    },
+    {
+      "name": "small-order-u0",
+      "about": "the tag reveals u = 0, a point of small order: S is all zero, so this is not a claim",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0x00000000000000000000000000000000000000000000000000000000000000005a11ba400d5ebd6f44d905fa7809e2c0a01ce9188d579db2e63fb604937a12639a2655652a348d06d4e87522d64bd6e737cb2fc5f85cc3a22bed84932f284e60e5f098237cfa147089528dd1d2e3c5b67194b3421847c299915a522bef052dc2d54b78ed5fa670556ad191dcae0d2faae2937665ce67eb7599e541295ceda5c4",
+      "revealed": "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "S": "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "expected": null
+    },
+    {
+      "name": "small-order-u0-top-bits",
+      "about": "the tag reveals u = 0, a point of small order: S is all zero, so this is not a claim",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0x00000000000000000000000000000000000000000000000000000000000000c05a11ba400d5ebd6f44d905fa7809e2c0a01ce9188d579db2e63fb604937a12639a2655652a348d06d4e87522d64bd6e737cb2fc5f85cc3a22bed84932f284e60e5f098237cfa147089528dd1d2e3c5b67194b3421847c299915a522bef052dc2d54b78ed5fa670556ad191dcae0d2faae2937665ce67eb7599e541295ceda5c4",
+      "revealed": "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "S": "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "expected": null
+    },
+    {
+      "name": "small-order-u1-low",
+      "about": "the tag reveals u = 1, a point of small order: S is all zero, so this is not a claim",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0x0febd3aaa878785101036804ec3fa24df2c6db0200407f055656ac5e2ffd371f5a11ba400d5ebd6f44d905fa7809e2c0a01ce9188d579db2e63fb604937a12639a2655652a348d06d4e87522d64bd6e737cb2fc5f85cc3a22bed84932f284e60e5f098237cfa147089528dd1d2e3c5b67194b3421847c299915a522bef052dc2d54b78ed5fa670556ad191dcae0d2faae2937665ce67eb7599e541295ceda5c4",
+      "revealed": "0x0100000000000000000000000000000000000000000000000000000000000000",
+      "S": "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "expected": null
+    },
+    {
+      "name": "small-order-u1-high-top-bit",
+      "about": "the tag reveals u = 1, a point of small order: S is all zero, so this is not a claim",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0xce396c5424c947d204df287d2c5c1bf41dbb57183ad5ba142c23d35351aea05d5a11ba400d5ebd6f44d905fa7809e2c0a01ce9188d579db2e63fb604937a12639a2655652a348d06d4e87522d64bd6e737cb2fc5f85cc3a22bed84932f284e60e5f098237cfa147089528dd1d2e3c5b67194b3421847c299915a522bef052dc2d54b78ed5fa670556ad191dcae0d2faae2937665ce67eb7599e541295ceda5c4",
+      "revealed": "0x0100000000000000000000000000000000000000000000000000000000000000",
+      "S": "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "expected": null
+    },
+    {
+      "name": "slot-changed-after-signing",
+      "about": "Paid signed for slot 140, sealed as slot 141: it opens, and the signature recovers an address that is not the witness",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0x87715e1f809f1106d15c7afcac18289988fc8510123324da69ba4aaddef3918aedd5e68941d6a13b67cd366b2c84908d8702d0bab284eff4f8093f795c6cb66030caa7cd17a50f8686e3b611e860b85b8f8f961207ac41c82e869e8bdf70dd6b475dfbe90cc4f23f16f979592416d6e56522c481648d2f8236252aaf14600613b5b24b15df23f272bd61b8e35a8eed7a8ee101c23035a525b2490d236dec522e",
+      "expected": {
+        "slot": 141,
+        "flags": 0,
+        "owner": "0x35fac62f32668962e0d5b80115de61b8966942e1",
+        "ref": "0xe41cbe775bb47774e4309730d363c955fbd1c16e9b9d2459356867271a5b68ff",
+        "tag": "0x87715e1f809f1106d15c7afcac18289988fc8510123324da69ba4aaddef3918a",
+        "signer": "0xc538a47b1860a2e28de3e7cf7b60ad58bf43e88a",
+        "ticketSecret": "0x189747fec4539d26b727cd29e25cba0df265a35796f6172d1dfaf83c8668a7fa"
+      }
+    },
+    {
+      "name": "tag-changed-after-signing",
+      "about": "Paid signed for one tag, sealed under another buyer key's tag: it opens, and the signature recovers an address that is not the witness",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0x22dc8335731c57a7377a67bf9388cc34ed3477b6da831d3e56eff8f127b69fb4170998ba7763e5f64bd939ddac6b6cb5f8df6697f46d6289e10fb308a6de1f32d676487a5fff3f2010cbf6a83f14bc0b3c3d1e8f43ee8c40b345601ae3e181c0521f2a3d62f0628c6f4fd4cf918cc82afed25266f524bc3654c784a3fae60f746a57458793965337345e5259b2a5553e91acb2b5b2563de97172f59b293b7468",
+      "expected": {
+        "slot": 142,
+        "flags": 0,
+        "owner": "0x6674651562280c6e07f8f5b6d80247dec81c49bf",
+        "ref": "0x13856fceb3e5d2d02e787b7624a9a41952918957d4528856863070ce9f932d55",
+        "tag": "0x22dc8335731c57a7377a67bf9388cc34ed3477b6da831d3e56eff8f127b69fb4",
+        "signer": "0xe136a82ac1d5b0d525c127162b43d9fcc6fbff4c",
+        "ticketSecret": "0x6b24f00282e86a89e8b06fa359fd16b5dff128e782f7d43da0ad96ef290eadc7"
+      }
+    },
+    {
+      "name": "signature-s-zero",
+      "about": "slot-0 sealed with s = 0 in its signature: it opens, with no valid signer",
+      "chainId": "31337",
+      "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+      "eventKey": "0x9a7953cf04c348f64f1dbe2afaabc89b56e8d88a7d8363999a980376c1e41bb7",
+      "kE": "0xd6066ba744454eb4fa650287b6fe210a6c07134c9e0535c9c299acb7bef4dc8d",
+      "claimSecret": "0x854607560c1fb5d724822f79f6c7bfadea249f2b2d58d2fac9b7371ce52104e1",
+      "claimPublic": "0x913002b95285fc8ebe32f567eca7449f6544181fedcb9f43b23bcfe9682bce68",
+      "entry": "0xd1857efbdc60b8560b4abd3f402111349a69f93a02bd38303b1b08c55f097569baa119beaea9bd6f44d905fa7809e2c0a01ce9188d579db2e63fb604937a12639a2655652a348d06d4e87522d64bd6e737cb2fc5f85cc3a22bed84932f284e60e5f098237cfa147089528dd1d2e3c5b67194b3421847c299915a522bef052dc2905b306bf2aeb2179f39ef18cf3b12569468a5eaec56973564c914371109758d",
+      "expected": {
+        "slot": 0,
+        "flags": 0,
+        "owner": "0x7ecc0e52c4edea97fe9bb1cdb85843cd5b4705c5",
+        "ref": "0x3cea293b727ef34575d0465a36fab281cb81d948f473d18a0dfa6eaebb340d10",
+        "tag": "0xd1857efbdc60b8560b4abd3f402111349a69f93a02bd38303b1b08c55f097569",
+        "signer": null,
+        "ticketSecret": "0xcd17734050bc186daaa27a7bf8d6740ea63db07a9376440cc164851d2c5f942f"
+      }
+    }
+  ]
+}

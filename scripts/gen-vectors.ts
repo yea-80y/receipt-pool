@@ -117,6 +117,7 @@ import { CTX, K, TEST_CHAIN_ID, TEST_POOL, TEST_REGISTRY, fillerFor, ref, testAd
 import { baseTerms, cls, delegate, till, who, withS } from "./lib/build.ts";
 import { readerCases, type Exp } from "./lib/reader-cases.ts";
 import { doorCases, pinsOf } from "./lib/door-cases.ts";
+import { claims, paidPostTypedData } from "./lib/claim-vectors.ts";
 import {
   openingsToJson,
   pinsToJson,
@@ -407,6 +408,7 @@ function typedData(): J {
       digest: h(refuseDigest(CTX, refuse)),
       sig: h(signRefuse(CTX, signer.priv, refuse)),
     },
+    ...paidPostTypedData(ek, signer),
   };
 }
 
@@ -853,6 +855,7 @@ const FILES: Record<string, () => J> = {
   "records.json": records,
   "reader.json": reader,
   "door.json": door,
+  "claims.json": claims,
 };
 
 function main() {

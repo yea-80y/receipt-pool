@@ -16,3 +16,14 @@ export * from "./records.ts";
 export * from "./reader.ts";
 export * from "./checkpoint.ts";
 export * from "./door.ts";
+export * from "./claim.ts";
+// Only the hidden-key API: the file's field helpers (P, mod, sqrt, ...) have names too generic for the top level.
+export {
+  hiddenKeyPair,
+  revealPublic,
+  revealPublicFast,
+  sharedSecret,
+  mapToU,
+  uToRepresentative,
+  type HiddenKey,
+} from "./elligator.ts";
