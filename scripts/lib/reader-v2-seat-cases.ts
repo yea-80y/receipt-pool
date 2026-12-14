@@ -445,6 +445,22 @@ export const seatCases: Case[] = [
     },
   },
   {
+    name: "seat/in-force-first-version-invalid",
+    about: "the first version is invalid and a valid one follows from batch 1: a sale before the block of batch 0 is version-invalid, one at it (the versionBlock) or after is judged under the valid one",
+    run: () => {
+      const w = swBare("seat/in-force-first-version-invalid");
+      w.setKey(W.issuer);
+      invalidVersion(w);
+      w.post(P1, [], undefined, 5n);
+      w.terms(w.termsV2());
+      w.post(P1, [], undefined, 6n);
+      w.purchase([0], A.addr, 3n);
+      w.purchase([1], A.addr, 5n);
+      w.purchase([2], A.addr, 6n);
+      return { input: w.input(), check: (r) => expectVerdicts(r, "version-invalid", "ticket", "ticket") };
+    },
+  },
+  {
     name: "seat/in-force-from-start",
     about: "two versions from batch 0: the later one is in force for every sale (fromBatch <= start)",
     run: () => {
