@@ -1075,9 +1075,11 @@ read wrote one too. Otherwise the device keeps the file it had. A key's head not
 forward from the file. Admissions are not in it: the device keeps them itself.
 
 **How used.** The sync resumes both reads from it: the shown read from the shown state (the pinned one when there is
-none); the pinned read from whichever state the pins continue (the pinned one, or the shown one when the organiser has
-since accepted everything the file showed; when the pins cover everything the chain shows, the pinned read is the
-shown read). The shown read runs first: what the chain shows is what can contradict the file. When the pins continue
+none). When the pins cover everything the chain shows, the pinned read is the shown read and resumes from the shown
+state too, also when the pinned state would fit the pins: only the shown state holds what the device was shown, so
+only it can be contradicted by the chain. Otherwise the pinned read resumes from whichever state the pins continue
+(the pinned one, or the shown one when the organiser has since accepted everything the file showed). The shown read
+runs first: what the chain shows is what can contradict the file. When the pins continue
 neither state (the organiser accepted part of it), or the reader finds the file not resumable, the event is read from
 the start and the sync says why. A contradiction fails the sync ("checkpoint contradicted"): shown, never silently
 replaced. A finalised block of the sync below the file's atBlock is an operator lagging, not a contradiction: the

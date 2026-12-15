@@ -217,7 +217,8 @@ export interface DoorStatesV2 {
  * cover is reported (unpinnedFrom) and never used until the organiser accepts it.
  *
  * With `from`, both reads resume from the checkpoint's states, and the sync holds only what came after it. The read
- * under everything shown resumes from the shown state, the read under the pins from whichever state the pins
+ * under everything shown resumes from the shown state. When the pins cover everything the chain shows, the read under
+ * the pins is that same read and resumes from the shown state too. Otherwise it resumes from whichever state the pins
  * continue: the pinned one, or, when the organiser has since accepted everything the checkpoint showed, the shown one.
  * When the pins continue neither (the organiser accepted part of it), that throws CheckpointNotResumable: read from
  * the start. Whatever the reader refuses throws as the reader throws it.
@@ -252,10 +253,11 @@ export function buildDoorViewV2(pins: DoorPins, sync: DoorSyncV2, claimSecret: B
   const shownSide = showsMore ? sideOf(ev, ev.versions, ev.keys, sync, claimSecret, shownState) : null;
   let pinnedState: ReaderStateV2 | null = null;
   if (from !== null) {
-    pinnedState = [from.pinned, shownState!].find((s) => listsFit(s, pinnedVersions, pinnedKeys)) ?? null;
-    // Pinning everything shown, the pinned read is the read of everything shown: the reader judges the shown state
-    // against what the chain shows now.
-    if (pinnedState === null && !showsMore) pinnedState = shownState;
+    // Pinning everything shown, the pinned read is the read of everything shown, and it always resumes from the
+    // shown state: the reader then judges what the checkpoint showed against what the chain shows now. Resuming it
+    // from the pinned state instead (which can fit the pins too) would never compare the shown state with the chain,
+    // and a chain that rewrote what the device was shown would pass unreported.
+    pinnedState = showsMore ? ([from.pinned, shownState!].find((s) => listsFit(s, pinnedVersions, pinnedKeys)) ?? null) : shownState;
     if (pinnedState === null) throw new CheckpointNotResumable("the pass accepts part of what it showed");
   }
   const pinned = sideOf(ev, pinnedVersions, pinnedKeys, sync, claimSecret, pinnedState);

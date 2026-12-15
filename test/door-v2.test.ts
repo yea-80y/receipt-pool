@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import {
   BATCH_ENTRIES,
   CLAIM_KEY_X25519,
+  CheckpointMismatch,
   DoorV2,
   MOVE_MODE,
   PAY_MODE,
@@ -666,6 +667,45 @@ test("the notes a verdict carries: a list that is not final, a stale sync, the d
   const earlierCutoff = eventOf([{ terms: terms(), fromBatch: 0 }, { terms: terms({ transferCutoff: 4000n }), fromBatch: 1 }]);
   assert.deepEqual([at(earlierCutoff, 4500n), at(earlierCutoff, 5001n)], [true, false]);
   assert.equal(at(broken, 9000n), true);
+});
+
+test("a chain that rewrote what the checkpoint showed is reported, also once the pass pins everything shown", () => {
+  // The review's case D1. At the checkpoint: one batch (count 1); version 0, and version 1 registered at count 1. The
+  // pass pins version 0 only, so the checkpoint holds two states: pinned (version 0) and shown (versions 0 and 1).
+  const syncOf = (event: EventSnapshot, batches: PosterBatch[], atBlock: bigint): DoorSyncV2 => ({
+    event,
+    count: 1,
+    atBlock,
+    batches,
+    covered: null,
+    seats: seatsOf(event, [], 1),
+    syncTime: NOW - 10n,
+    deviceTimeAtSync: NOW - 5n,
+    latestBlockTime: NOW - 5n,
+  });
+  const b0 = batch(0, A.poster, []);
+  const first = eventOf([{ terms: terms(), fromBatch: 0 }, { terms: terms({ transferCutoff: 6000n }), fromBatch: 1 }]);
+  const view1 = buildDoorViewV2(pinsOf(first, { versions: 1 }), syncOf(first, [b0], 500n), CLAIM.secret);
+  assert.ok(view1.read.resume !== null && view1.snapshot.read.resume !== null);
+  const from = { pinned: view1.read.resume!, shown: view1.snapshot.read.resume! };
+  assert.deepEqual([from.pinned.versions.length, from.shown.versions.length], [1, 2]);
+
+  // Later the chain shows ANOTHER version 1 (same fromBatch, other terms): finalised history the device was shown.
+  const other = eventOf([{ terms: terms(), fromBatch: 0 }, { terms: terms({ transferCutoff: 7000n }), fromBatch: 1 }]);
+  const contradicted = (e: unknown) => e instanceof CheckpointMismatch && /version 1 differs from the one it holds/.test(e.message);
+  // The pass still pins version 0 only: the read of everything shown resumes from the shown state and says so.
+  assert.throws(() => buildDoorViewV2(pinsOf(other, { versions: 1 }), syncOf(other, [], 600n), CLAIM.secret, from), contradicted);
+  // The pass pins both now (the organiser accepted what the chain shows): the pinned read is the read of everything
+  // shown, and it resumes from the shown state too, never from the pinned state, which fits these pins as well.
+  assert.throws(() => buildDoorViewV2(pinsOf(other), syncOf(other, [], 600n), CLAIM.secret, from), contradicted);
+
+  // On the chain the device was shown, pinning both reads on from the shown state and gives what a read from the
+  // start gives.
+  const resumed = buildDoorViewV2(pinsOf(first), syncOf(first, [], 600n), CLAIM.secret, from);
+  const fresh = buildDoorViewV2(pinsOf(first), syncOf(first, [b0], 600n), CLAIM.secret);
+  assert.deepEqual([resumed.read.from, fresh.read.from], [1, 0]);
+  assert.deepEqual(resumed.read.resume, fresh.read.resume);
+  assert.deepEqual([resumed.unpinnedFrom, resumed.hidden], [null, false]);
 });
 
 test("a view is built only for the pinned event, from a version the pass pins", () => {
