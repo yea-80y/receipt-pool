@@ -867,7 +867,7 @@ Input.      read(input, state). The input is as for a full read, at the same or 
             only batches with index >= the state's count; seats.sales holds only the sales with index >= k0 = the
             number of the state's sales when seats.book is the state's book (another book's sales are that book's own,
             from index 0, as a full read takes them; check 4 then finds the book differs). With covered none, batches
-            is every batch from the state's count to count.
+            is every batch from the state's count to count. hints none.
 Checks, in this order. The first that fails decides the outcome.
  1. A STATE NO READER WRITES -> contradiction. Any of: chainId not a whole number >= 0; pool not 20 bytes; eventKey,
     root or claimKey not 32; N not a whole number 0 .. 2^32 - 1; count or atBlock not a whole number >= 0; book given
