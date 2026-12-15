@@ -335,8 +335,8 @@ signed types, secret domains and module contracts on the same stream and registr
      Unsupported shows no state as current. A door answers "cannot confirm" for it: never "no ticket", never the
      last state it knew.
 Every terms schema keeps its number in the second 32-byte word of the bytes. Schema 1 is unsupported.
-An INVALID version is different: no entry, claim or sale is valid while it is in force, every reader agrees, and
-state continues from the next valid version.
+An INVALID version is different: no entry or claim is valid while it is in force, every reader agrees, and state
+continues from the next valid version. A seat sale is judged under the last VALID version in force (§6.7).
 ```
 Rooms left on purpose: the claim-key type byte (a stronger key form), the pay mode (a group of witnesses, a contract
 as witness, sale modules), the poster kind (a poster contract that says who counts), the entry kind byte and the
@@ -723,8 +723,17 @@ Refused.    book not 20 bytes; versionBlocks not one per version; a value given 
             two sales.
 In force.   The first version, in list order, is in force for every sale. A later version j is in force for a sale
             of block B when versionBlocks(j) is given and <= B: its first batch is in the sale's block or an
-            earlier one. A sale is judged under T = the last version, in list order, in force for it. A version
-            whose first batch is not posted yet is in force for no sale, whenever it was registered.
+            earlier one. A version whose first batch is not posted yet is in force for no sale, whenever it was
+            registered. The versions in force for a sale are the first k of the list, for some k >= 1: versionBlocks
+            never go back, and every version with none comes after every version with one.
+T.          A sale is judged under T = the last VALID version, in list order, in force for it. By verdict (§4.14,
+            §6.3), a version in force for the sale is:
+              UNSUPPORTED, or VALID with a claim key not known: it is the stop version or comes after it, so the
+                                 stop version is in force and the verdict is not-read (below), before T is asked;
+              INVALID:           passed over: never T, whatever its fields;
+              VALID:             a candidate; the last one is T.
+            What the verdict takes from T is its seatBook and class ranges, which the class root fixes alike for
+            every VALID version (§4.14), and the class's payMode, which can differ between them.
 Place.      A sale of block B is judged after every batch given with blockNumber <= B and before the first batch
             given with blockNumber > B, before anything is decided about that batch, including whether it counts.
             Sales of one block are judged in index order. "Batch given" is every batch of the input, also one
@@ -733,7 +742,7 @@ Place.      A sale of block B is judged after every batch given with blockNumber
             sale is judged.
 Judging.    Each sale is judged once. Its verdict is the first of these that holds:
               not-read           the stop version (§6.3) is in force for the sale; or the sale was not judged
-              version-invalid    T is not VALID
+              version-invalid    no version in force for the sale is VALID (there is no T)
               other-book         T.seatBook is not `book`
               no-class           the slot is in no class range of T
               class-unsupported  the slot's class has a classUnsupportedFrom version, and that version is in force
@@ -751,8 +760,12 @@ A read never changes its mind. A version is in force for a sale by the block of 
 registered its first batch does not exist, so every sale up to then keeps its version, and the version takes hold for
 sales from the block of the next batch on the stream (anyone's). A new version therefore does not reach seat sales
 until the next batch lands: it is not the lever for stopping sales; the seat book's `closeSales` is, and it works at
-once. A sale judged under a version that is not VALID is no claim for good (unlike a hidden claim, it cannot be
-posted again).
+once. An INVALID version (a mistake in the terms) does not reach a sale: a sale made while it is the last version in
+force is judged under the last VALID version before it, so the seats the book sells meanwhile are not lost (unlike a
+hidden claim, a sale cannot be posted again once a corrected version lands). This gives the organiser nothing new:
+every VALID version names the same book and class ranges, and what T decides beyond them, the class's payMode, a
+VALID version could have decided anyway. Only a sale with no VALID version in force at all (the event's versions in
+force for it are all INVALID) is version-invalid, and that is no claim for good.
 
 A ticket made by a sale is in no `applied` list, does not change `tried`, has lastTouch none at the sale, and reports
 its class's unsupportedFrom as any ticket does. Its owner is needed from the batch after the last batch given that

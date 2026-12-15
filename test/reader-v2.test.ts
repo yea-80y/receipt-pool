@@ -794,11 +794,16 @@ test("a version registered later never changes what an earlier read said of a sa
   const [s2] = buy(112n, [4], A.b);
   const third = read(one, { event: changed, atBlock: 113n, seats: sold([s!.sale, s2!.sale], { versionBlocks: [100n, null] }) });
   assert.deepEqual(verdicts(third), ["ticket", "ticket"]);
-  // The next batch lands in block 120: the new version governs sales from that block on, and neither earlier one.
+  // The next batch lands in block 120: the new version is in force for sales from that block on, and for neither
+  // earlier one. It is not valid, so the sale of block 120 is judged under the first version too.
   const [s3] = buy(120n, [5], A.b);
   const two = [...one, batch(1, A.poster, [], T0, 120n)];
   const fourth = read(two, { event: changed, atBlock: 121n, seats: sold([s!.sale, s2!.sale, s3!.sale], { versionBlocks: [100n, 120n] }) });
-  assert.deepEqual([verdicts(fourth), fourth.tickets.map((t) => t.slot)], [["ticket", "ticket", "version-invalid"], [3, 4]]);
+  assert.deepEqual([verdicts(fourth), fourth.tickets.map((t) => t.slot)], [["ticket", "ticket", "ticket"], [3, 4, 5]]);
+  // A valid version from batch 1 that sells class 1 by hidden claim does reach that sale, and only that one.
+  const flipped = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: hidden(), fromBatch: 1 }]);
+  const fifth = read(two, { event: flipped, atBlock: 121n, seats: sold([s!.sale, s2!.sale, s3!.sale], { versionBlocks: [100n, 120n] }) });
+  assert.deepEqual(verdicts(fifth), ["ticket", "ticket", "not-seated"]);
 });
 
 test("a sale made before the event's first version stands at the event's start", () => {
@@ -821,18 +826,27 @@ test("a sale made before the event's first version stands at the event's start",
   assert.deepEqual([verdicts(r3), r3.tickets.length], [["not-read"], 0]);
 });
 
-test("a sale under a version that is not valid is no claim, for good", () => {
+test("a sale is judged under the last VALID version in force: an invalid one is passed over", () => {
   const broken = encodeTermsV2(seated({ witnesses: [{ key: A.witness, notAfter: 2000n, firstSlot: 0, slotCount: 0 }] }));
   const event = eventOf([{ terms: seated(), fromBatch: 0 }, { terms: broken, fromBatch: 1 }, { terms: seated(), fromBatch: 2 }]);
-  // Batches 0, 1, 2 are in blocks 100, 110, 120: the broken version governs sales of blocks 110 to 119.
+  // Batches 0, 1, 2 are in blocks 100, 110, 120: the broken version is the last in force for sales of blocks 110 to
+  // 119, and the first version, valid, is in force for them too.
   const sales = [buy(109n, [3], A.a)[0]!.sale, buy(110n, [4], A.a)[0]!.sale, buy(119n, [5], A.a)[0]!.sale, buy(120n, [6], A.a)[0]!.sale];
   const stream = [batch(0, A.poster, []), batch(1, A.poster, []), batch(2, A.poster, [])];
   const r = read(stream, { event, seats: sold(sales, { versionBlocks: [100n, 110n, 120n] }) });
-  assert.deepEqual(verdicts(r), ["ticket", "version-invalid", "version-invalid", "ticket"]);
-  assert.deepEqual(r.tickets.map((t) => t.slot), [3, 6]);
-  // The invalid version's own reason comes before any other: it names no book this reader could compare.
+  assert.deepEqual(verdicts(r), ["ticket", "ticket", "ticket", "ticket"]);
+  assert.deepEqual(r.tickets.map((t) => t.slot), [3, 4, 5, 6]);
+  // Judged under the valid one, they are judged against its book.
   const r2 = read(stream, { event, seats: sold(sales, { versionBlocks: [100n, 110n, 120n], book: A.other }) });
-  assert.deepEqual(verdicts(r2), ["other-book", "version-invalid", "version-invalid", "other-book"]);
+  assert.deepEqual(verdicts(r2), ["other-book", "other-book", "other-book", "other-book"]);
+  // With no valid version in force at all (the first is the broken one), a sale is no claim, for good; and the
+  // invalid version's reason comes before any other: there is no book to compare.
+  // (Given as terms, not bytes, so the registered root is the seated table's: the broken version fails on its witness.)
+  const late = eventOf([{ terms: seated({ witnesses: [{ key: A.witness, notAfter: 2000n, firstSlot: 0, slotCount: 0 }] }), fromBatch: 0 }, { terms: seated(), fromBatch: 1 }]);
+  const r3 = read(stream, { event: late, seats: sold(sales, { versionBlocks: [100n, 110n] }) });
+  assert.deepEqual([verdicts(r3), r3.tickets.map((t) => t.slot)], [["version-invalid", "ticket", "ticket", "ticket"], [4, 5, 6]]);
+  const r4 = read(stream, { event: late, seats: sold(sales, { versionBlocks: [100n, 110n], book: A.other }) });
+  assert.deepEqual(verdicts(r4), ["version-invalid", "other-book", "other-book", "other-book"]);
 });
 
 test("a sale in a class this reader does not read is no claim, and the class stays unread", () => {

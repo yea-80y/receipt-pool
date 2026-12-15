@@ -195,7 +195,7 @@ export const seatCases: Case[] = [
   },
   {
     name: "seat/verdict-version-invalid",
-    about: "the last version in force is not VALID: version-invalid; a later valid version takes over for a sale in the block of its first batch",
+    about: "an INVALID version is the last in force for the sale of block 6, after a VALID one: the sale is judged under the VALID one, a ticket (no seat is lost to a mistake in the terms); a later valid version takes over in the block of its first batch",
     run: () => {
       const w = sw("seat/verdict-version-invalid");
       w.post(P1, [], undefined, 5n);
@@ -206,7 +206,71 @@ export const seatCases: Case[] = [
       w.purchase([0], A.addr, 5n);
       w.purchase([1], A.addr, 6n);
       w.purchase([2], A.addr, 7n);
-      return { input: w.input(), check: (r) => expectVerdicts(r, "ticket", "version-invalid", "ticket") };
+      return { input: w.input(), check: (r) => (expectVerdicts(r, "ticket", "ticket", "ticket"), ownedBy(r, 1, A.addr, 0, 0), expect(ticket(r, 1)!.saleBlock === 6n, "sold in block 6")) };
+    },
+  },
+  {
+    name: "seat/verdict-version-invalid-none-valid",
+    about: "no version in force for the sale is VALID (the event's first version is INVALID, the valid one's first batch is in block 6): version-invalid, also for a sale in the block of the INVALID version's own batch",
+    run: () => {
+      const w = swBare("seat/verdict-version-invalid-none-valid");
+      w.setKey(W.issuer);
+      invalidVersion(w);
+      w.post(P1, [], undefined, 5n);
+      invalidVersion(w);
+      w.post(P1, [], undefined, 6n);
+      w.terms(w.termsV2());
+      w.post(P1, [], undefined, 7n);
+      w.purchase([0], A.addr, 5n);
+      w.purchase([1], A.addr, 6n);
+      w.purchase([2], A.addr, 7n);
+      return { input: w.input(), check: (r) => (expectVerdicts(r, "version-invalid", "version-invalid", "ticket"), expect(same(r.tickets.map((t) => t.slot), [2]), "one ticket")) };
+    },
+  },
+  {
+    name: "seat/invalid-version-last-valid-is-t",
+    about: "VALID (seat book), VALID (class 1 by hidden claim, block 6), INVALID (block 7), VALID (seat book, block 8): a sale of block 7 is judged under the LAST VALID version in force (not-seated), not the first, nor one not in force yet; a sale of block 8 under the newest (a ticket)",
+    run: () => {
+      const w = sw("seat/invalid-version-last-valid-is-t");
+      w.post(P1, [], undefined, 5n);
+      w.terms(w.termsV2({}, { 1: HIDDEN }));
+      w.post(P1, [], undefined, 6n);
+      invalidVersion(w);
+      w.post(P1, [], undefined, 7n);
+      w.terms(w.termsV2());
+      w.post(P1, [], undefined, 8n);
+      w.purchase([0], A.addr, 7n);
+      w.purchase([1], A.addr, 8n);
+      return { input: w.input(), check: (r) => (expectVerdicts(r, "not-seated", "ticket"), expect(same(r.tickets.map((t) => t.slot), [1]), "one ticket")) };
+    },
+  },
+  {
+    name: "seat/invalid-version-no-detour",
+    about: "the review's detour case: a seat sold while an INVALID version is in force is a ticket at once (judged under the VALID version before it); the detour (pay mode 1, a hidden claim of the slot, back to pay mode 2) then finds the slot claimed and changes nothing",
+    run: () => {
+      const w = sw("seat/invalid-version-no-detour");
+      w.post(P1, [], undefined, 5n);
+      invalidVersion(w);
+      w.post(P1, [], undefined, 6n);
+      const b = w.purchase([0], A.addr, 6n);
+      w.terms(w.termsV2());
+      w.post(P1, [], undefined, 7n);
+      w.purchase([1], A.addr, 7n);
+      w.terms(w.termsV2({}, { 1: HIDDEN }));
+      w.post(P1, [w.claim(0, A.addr, W.witness).entry], undefined, 8n);
+      w.terms(w.termsV2());
+      w.post(P1, [], undefined, 9n);
+      w.purchase([2], B.addr, 9n);
+      return {
+        input: w.input(),
+        check: (r) => {
+          expectVerdicts(r, "ticket", "ticket", "ticket");
+          const t0 = ticket(r, 0)!;
+          expect(t0.saleBlock === 6n && t0.claimBatch === null && equal(t0.secret, b.secrets.get(0)!) && rules(r).length === 0, "the sale's ticket; the hidden claim is not applied");
+          ownedBy(r, 0, A.addr, 0, 0);
+          expect(r.settled, "settled");
+        },
+      };
     },
   },
   {
@@ -354,14 +418,43 @@ export const seatCases: Case[] = [
     },
   },
   {
+    name: "seat/order-not-read-before-version-invalid-none-valid",
+    about: "no version in force is VALID (INVALID, then an unsupported one in force): not-read, before version-invalid",
+    run: () => {
+      const w = swBare("seat/order-not-read-before-version-invalid-none-valid");
+      w.setKey(W.issuer);
+      invalidVersion(w);
+      w.post(P1, [], undefined, 5n);
+      w.terms(w.termsV2({ claimKey: unsupportedKey }));
+      w.post(P1, [], undefined, 6n);
+      w.purchase([0], A.addr, 5n);
+      w.purchase([1], A.addr, 7n);
+      return { input: w.input(), check: (r) => (expectVerdicts(r, "version-invalid", "not-read"), expect(r.eventUnsupportedFrom === 1, "stop")) };
+    },
+  },
+  {
     name: "seat/order-version-invalid-before-other-book",
-    about: "the last version in force is invalid (but names this event's book) and the sales come from another book: version-invalid",
+    about: "the last version in force is INVALID, a VALID one before it is in force, and the sales come from another book: judged under the VALID one, other-book",
     run: () => {
       const w = sw("seat/order-version-invalid-before-other-book");
       w.post(P1, [], undefined, 5n);
       invalidVersion(w);
       w.post(P1, [], undefined, 6n);
       w.purchase([0], A.addr, 7n);
+      return { input: w.input({ seats: { book: W.book2.addr } }), check: (r) => expectVerdicts(r, "other-book") };
+    },
+  },
+  {
+    name: "seat/order-version-invalid-before-other-book-none-valid",
+    about: "no version in force is VALID and the sales come from another book: version-invalid (with no VALID version there is no book to compare)",
+    run: () => {
+      const w = swBare("seat/order-version-invalid-before-other-book-none-valid");
+      w.setKey(W.issuer);
+      invalidVersion(w);
+      w.post(P1, [], undefined, 5n);
+      w.terms(w.termsV2());
+      w.post(P1, [], undefined, 6n);
+      w.purchase([0], A.addr, 5n);
       return { input: w.input({ seats: { book: W.book2.addr } }), check: (r) => expectVerdicts(r, "version-invalid") };
     },
   },
@@ -543,7 +636,7 @@ export const seatCases: Case[] = [
   },
   {
     name: "seat/new-version-takes-hold-with-its-first-batch",
-    about: "the next batch lands in block 5: a sale in that block or after is under the new (not VALID) version, earlier sales keep theirs",
+    about: "the next batch lands in block 5: from that block the new version is in force; it is not VALID, so those sales are judged under the first version as the earlier ones were (tickets)",
     run: () => {
       const w = sw("seat/new-version-takes-hold-with-its-first-batch");
       w.post(P1, [], undefined, 1n);
@@ -554,7 +647,7 @@ export const seatCases: Case[] = [
       w.post(P1, [], undefined, 5n);
       w.purchase([3], A.addr, 5n);
       w.purchase([4], A.addr, 7n);
-      return { input: w.input(), check: (r) => expectVerdicts(r, "ticket", "ticket", "ticket", "version-invalid", "version-invalid") };
+      return { input: w.input(), check: (r) => expectVerdicts(r, "ticket", "ticket", "ticket", "ticket", "ticket") };
     },
   },
   // ------------------------------------------------------------------ placement

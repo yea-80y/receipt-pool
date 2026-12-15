@@ -287,9 +287,9 @@ export async function syncSeatSales(
 
 /**
  * For each version, in order: the block of stream batch fromBatch, the first batch the version governs, or null when
- * that batch is not on the stream yet (fromBatch = count) (SeatSalesInput.versionBlocks). A sale is judged under the
- * version of the last batch that stands before it. The records come from both operators byte for byte (recordsAt) at
- * the agreed block, like the registry's answers. The registry stamps a version with the stream's count, so no
+ * that batch is not on the stream yet (fromBatch = count) (SeatSalesInput.versionBlocks). A version is in force for a
+ * sale from that block on; the sale is judged under the last VALID one. The records come from both operators byte
+ * for byte (recordsAt) at the agreed block, like the registry's answers. The registry stamps a version with the stream's count, so no
  * version starts past the stream's count at a later block: one that does is an operator's fault ("rpc"). Internal.
  */
 async function versionBlocksAt(

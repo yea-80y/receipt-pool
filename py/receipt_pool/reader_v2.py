@@ -727,10 +727,12 @@ class _Read:
         """The verdict of one sale judged in its place; a ticket is made as a side effect."""
         if self.stop_version is not None and self.in_force(self.stop_version, s.block):
             return "not-read"
-        forced = [v for v in self.versions if self.in_force(v, s.block)]
-        t_ver = forced[-1]  # the first version is always in force
-        if t_ver.verdict != "valid":
+        # T is the last VALID version in force; an INVALID one is passed over. (In force is a prefix of the list and the
+        # stop version is not in it here, so every version in force is valid or invalid.)
+        forced = [v for v in self.versions if v.verdict == "valid" and self.in_force(v, s.block)]
+        if not forced:
             return "version-invalid"
+        t_ver = forced[-1]
         if t_ver.terms.seat_book != self.book:
             return "other-book"
         cls = self.class_of(t_ver, s.slot)

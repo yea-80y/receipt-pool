@@ -9,8 +9,9 @@
 //
 // A class sold through a seat book (pay mode 2) has no hidden claims: the book's record of a sale is the first claim
 // of that slot. A sale recorded in block B takes its place in the stream after every batch of block B or earlier
-// and before any later batch, and is judged once, under the terms version of the last batch that stands before it
-// (the event's first version when none does). Nothing registered or posted later changes that judgement.
+// and before any later batch, and is judged once, under the last VALID terms version in force there: a version is in
+// force from the block of its first batch (the event's first version always). An INVALID version is passed over, so a
+// mistake in the terms costs no seat sold while it stood. Nothing registered or posted later changes that judgement.
 
 import { x25519 } from "@noble/curves/ed25519.js";
 import { assertLength, equal, isZero, toHex, type Bytes } from "./bytes.ts";
@@ -52,10 +53,10 @@ export interface SeatSalesInput {
   book: Bytes;
   /**
    * For each version of `event.versions`, in order: the block of its first batch (stream index `fromBatch`), or
-   * null while the stream has not reached that index (fromBatch >= count). A version after the first governs a
-   * sale exactly when that batch is in the sale's block or an earlier one; the first version governs every sale
-   * no later version does. So a sale is judged under the version of the last batch that stands before it, and a
-   * version registered later can never reach back to a sale already judged: its first batch is not posted yet.
+   * null while the stream has not reached that index (fromBatch >= count). A version after the first is in force
+   * for a sale exactly when that batch is in the sale's block or an earlier one; the first version is in force for
+   * every sale. A sale is judged under the last VALID version in force for it, and a version registered later can
+   * never reach back to a sale already judged: its first batch is not posted yet.
    */
   versionBlocks: (bigint | null)[];
   /**
@@ -102,11 +103,11 @@ export interface ReadInputV2 {
 /**
  * What became of one sale, the first reason that holds, in this order:
  * not-read          at or past the place where the read stops; a later read may judge it
- * version-invalid   the version in force at its place is not VALID
- * other-book        that version names another seat book
+ * version-invalid   no version in force at its place is VALID (it is judged under the last VALID one, T)
+ * other-book        T names another seat book
  * no-class          the slot is in no class
  * class-unsupported the slot's class is unsupported by this reader at its place
- * not-seated        the slot's class is not sold through a seat book in that version
+ * not-seated        the slot's class is not sold through a seat book in T
  * slot-claimed      the slot already has a first claim
  * bad-owner         the owner is zero or the return address
  * bad-ref           the ref is zero
@@ -886,9 +887,9 @@ export function readEventV2(input: ReadInputV2, checkpoint?: ReaderStateV2): Rea
   const sales = seats === null ? [] : seats.sales;
   const saleVerdicts: SaleVerdict[] = sales.map(() => "not-read");
   /**
-   * Version j governs a sale of block B when its first batch is in block B or earlier; the first version, when no
-   * later one does. Never by the version's registration alone: a version with no batch yet reaches no sale, so a
-   * read at a later block judges every earlier sale as a read at an earlier block did.
+   * Version j is in force for a sale of block B when its first batch is in block B or earlier; the first version
+   * always. Never by the version's registration alone: a version with no batch yet reaches no sale, so a read at a
+   * later block judges every earlier sale as a read at an earlier block did.
    */
   const inForceFor = (j: number, B: bigint): boolean => {
     if (j === 0) return true;
@@ -901,11 +902,17 @@ export function readEventV2(input: ReadInputV2, checkpoint?: ReaderStateV2): Rea
    */
   const judgeSale = (s: SeatSale, after: number): SaleVerdict => {
     if (stopVersion !== -1 && inForceFor(stopVersion, s.block)) return "not-read";
-    let j = 0;
-    for (let k = 1; k < versions.length; k++) if (inForceFor(k, s.block)) j = k;
-    const vinfo = versions[j]!;
-    if (vinfo.verdict.verdict !== "valid") return "version-invalid";
-    const terms = vinfo.verdict.terms;
+    // T = the last VALID version in force for the sale; an INVALID one is passed over, never the sale's terms: a sale,
+    // unlike a hidden claim, cannot be posted again once a fixed version lands. The versions in force are a prefix of
+    // the list (the first always; a later one by the block of its first batch, and those blocks never go back), and
+    // the stop version is not among them here, so each is VALID or INVALID. Which VALID one is T changes only the
+    // class's pay mode: every VALID version has the same book and class ranges (the class root fixes both).
+    let terms: TermsV2 | null = null;
+    for (let k = 0; k < versions.length; k++) {
+      const v = versions[k]!.verdict;
+      if (v.verdict === "valid" && inForceFor(k, s.block)) terms = v.terms;
+    }
+    if (terms === null) return "version-invalid";
     if (!equal(terms.seatBook, seats!.book)) return "other-book";
     const cls = classOf(terms, s.slot);
     if (!cls) return "no-class";

@@ -347,6 +347,27 @@ export const resumeCases: ResumeCase[] = [
         ? null
         : `uncoveredFrom ${r.uncoveredFrom} (state count ${state.count}), needPosters ${r.needPosters}`,
   },
+  {
+    name: "resume/invalid-version-held",
+    about:
+      "a version the state holds as invalid is the last in force for a sale after the checkpoint: the sale is judged under the valid version before it (a ticket), as the full read judges it",
+    build: () => {
+      const w = new WorldV2("resume/invalid-version-held", { classes: SEAT_CLASSES, seatBook: W.book.addr });
+      w.setKey(W.issuer);
+      w.terms(w.termsV2());
+      w.post(P1, [], undefined, 1n);
+      w.purchase([SEAT.seat], B.addr, 2n);
+      // Invalid: a poster listed twice. Its first batch is in block 3.
+      w.terms(w.termsV2({ posters: [{ kind: 0, key: P1.addr }, { kind: 0, key: P1.addr }] }));
+      w.post(P1, [], undefined, 3n);
+      w.purchase([SEAT.seat2], C.addr, 4n);
+      return at(readInputV2ToJson(w.input()), 3n);
+    },
+    expect: (r, state) =>
+      state.versions[1]?.verdict === "invalid" && r.sales.length === 2 && r.sales[1].verdict === "ticket" && r.tickets.length === 2
+        ? null
+        : `held ${state.versions[1]?.verdict}, sales ${JSON.stringify(r.sales)}`,
+  },
 ];
 
 // ------------------------------------------------------------------ refused
