@@ -99,7 +99,13 @@ export type SyncFailure =
    * The chain as read now contradicts the checkpoint the sync resumed from (the reader rule's contradiction): shown,
    * never silently replaced by a read from the start.
    */
-  | "checkpoint-contradicted";
+  | "checkpoint-contradicted"
+  /**
+   * The finalised block both operators show is below the checkpoint's block: an operator lags (load-balanced backends
+   * differ by a few blocks, and the sync takes the lower). Nothing was read and nothing contradicts the checkpoint:
+   * not an alarm. Keep the view and the checkpoint, and try again later.
+   */
+  | "behind-checkpoint";
 
 export class SyncError extends Error {
   constructor(

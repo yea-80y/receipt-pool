@@ -9,6 +9,7 @@ import { decodeFunctionResult, encodeFunctionData, type Hex } from "viem";
 import {
   BATCH_ENTRIES,
   CLAIM_KEY_X25519,
+  DoorV2,
   MOVE_MODE,
   PAY_MODE,
   SALES_START,
@@ -1269,10 +1270,11 @@ test("resume: what the sync cannot carry on from is read from the start and says
     "checkpoint-contradicted",
     "fewer batches",
   );
+  // A checkpoint of a later block than the operators' finalised one: they lag, nothing contradicts it (the reader
+  // alone would call it a contradiction; the sync never hands it such a read).
   await fails(
     at((c) => ({ ...c, pinned: { ...c.pinned, atBlock: c.pinned.atBlock + 1n } })),
-    "checkpoint-contradicted",
-    "earlier block",
+    "behind-checkpoint",
   );
   // A key's records that do not continue from its head there: the posters' read's own failures.
   const posterAt = c1.posters.findIndex((x) => toHex(x.key) === toHex(POSTER.addr));
@@ -1407,4 +1409,58 @@ test("resume: no checkpoint while the read of everything shown is open, though t
   assert.equal(d.view.snapshot.read.claimKeyUnknownFrom, 1);
   assert.equal(d.view.snapshot.read.resume, null);
   assert.equal(d.checkpoint, null);
+});
+
+test("resume: operators whose finalised block is below the checkpoint's are behind it, before anything else is asked; the door keeps its view and carries on later", async () => {
+  const ev = await eventOn("door-behind");
+  const claim = claimOf(ev, 3, K.holderA.addr);
+  await postBatch(POSTER, [claim.entry]); // batch 0
+  await buy(ev, bought(ev, [12], [K.holderB]));
+  await postBatch(POSTER); // batch 1
+  await a.finalise();
+  const pins = await pinsOf(ev);
+  const t1 = (await a.time()) + 5n;
+  const d1 = await syncDoorV2(ops(), pins, ev.claim.secret, t1);
+  const cp = await kept(d1.checkpoint!, pins, ev.claim.secret);
+  // With a book, the head of sales would be the first thing read after the registry.
+  assert.notEqual(cp.pinned.book, null);
+  const door = new DoorV2(d1.view);
+  assert.equal(says(door.view, qr(ev, 3, K.holderA), t1), "admit/on-chain");
+  assert.equal(door.scan(qr(ev, 3, K.holderA), t1).result, "admit");
+
+  // After it: A gives slot 3 to C, and C buys seat 14.
+  const gift = buildMove(CTX, ev.eventKey, claim.secret, { n: 0, v: 0 }, { newOwner: K.holderC.addr, ref: testBytes32("behind/gift/3") }, K.holderA.priv);
+  await postBatch(K.holderA, [gift]); // batch 2
+  await buy(ev, bought(ev, [14], [K.holderC]));
+  await a.finalise();
+  const t2 = (await a.time()) + 5n;
+
+  // An operator whose finalised block is `n`: the sync reads at the lower of the two operators' blocks.
+  const finalisedAt = (n: bigint): Transport =>
+    lying(a.url, (req, res) =>
+      req.method === "eth_getBlockByNumber" && req.params[0] === "finalized" ? a.rpc("eth_getBlockByNumber", [quantity(n), false]) : res,
+    );
+  const behind = cp.pinned.atBlock - 1n;
+  const w = watched(finalisedAt(behind));
+  await fails(syncDoorV2(w.ops, pins, ev.claim.secret, t2, { checkpoint: cp }), "behind-checkpoint", `is ${behind},`, `checkpoint's ${cp.pinned.atBlock}`);
+  // Nothing was asked but the chain id and the blocks: no registry, no stream, no key's records, no seat book.
+  assert.deepEqual([...new Set([...w.a(), ...w.b()].map((r) => r.method))].sort(), ["eth_chainId", "eth_getBlockByNumber"]);
+  await fails(syncDoorV2(ops(undefined, finalisedAt(behind)), pins, ev.claim.secret, t2, { checkpoint: cp }), "behind-checkpoint");
+  // At the checkpoint's own block it is not behind: the sync carries on, with nothing new.
+  const same = await syncDoorV2(ops(finalisedAt(cp.pinned.atBlock)), pins, ev.claim.secret, t2, { checkpoint: cp });
+  assert.deepEqual([same.block.number, same.restarted, same.sync.batches.length], [cp.pinned.atBlock, null, 0]);
+
+  // The door keeps its last view, and says how old it is: what came after the checkpoint is not in it.
+  assert.equal(door.view, d1.view);
+  const kept12 = door.scan(qr(ev, 12, K.holderB), t2);
+  assert.deepEqual([kept12.result, kept12.reason, kept12.syncAge], ["admit", "on-chain", t2 - t1]);
+  assert.equal(says(door.view, qr(ev, 14, K.holderC), t2), "refuse/no-ticket");
+
+  // Later, the operators caught up: the same checkpoint carries on and gives what a sync from the start gives.
+  const d2 = await syncDoorV2(ops(), pins, ev.claim.secret, t2, { checkpoint: cp });
+  assert.equal(d2.restarted, null);
+  const codes = [qr(ev, 3, K.holderA), qr(ev, 3, K.holderC), qr(ev, 12, K.holderB), qr(ev, 14, K.holderC)];
+  sameAsFull(d2, await syncDoorV2(ops(), pins, ev.claim.secret, t2), cp.pinned.count, codes, t2);
+  door.view = d2.view;
+  assert.equal(door.scan(qr(ev, 14, K.holderC), t2).reason, "on-chain");
 });

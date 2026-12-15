@@ -366,7 +366,9 @@ const posterBatch = (b: StreamBatchRecord): PosterBatch => ({
  * before its count are never read. When it cannot be resumed (the reader that wrote it judged something otherwise,
  * the sales now come from another book, or the pass accepts part of what it showed), the event is read from the
  * start and `restarted` says why. When the chain contradicts it, or a key's records or the sales do not continue from
- * its points, the sync throws: shown, never silently replaced.
+ * its points, the sync throws: shown, never silently replaced. When the finalised block the operators agree on is
+ * below its block, the sync throws "behind-checkpoint" before reading anything else: no alarm, the caller keeps its
+ * view and its checkpoint and tries again later.
  */
 export async function syncDoorV2(
   ops: [Operator, Operator],
@@ -389,6 +391,11 @@ export async function syncDoorV2(
   }
 
   const ab = await agreedBlock(ops, pins.chainId, "finalized");
+  // A lagging operator, not a chain that rewrote history: the reader would call a read below the checkpoint's block a
+  // contradiction, and a key's or the book's head there may read as below the checkpoint's. Ask nothing more.
+  if (cp !== null && ab.at.number < cp.pinned.atBlock) {
+    throw new SyncError("behind-checkpoint", `the finalised block both operators show is ${ab.at.number}, the checkpoint's ${cp.pinned.atBlock}`);
+  }
   const { head, event } = await snapshotAt(ops, ab.call, {
     chainId: pins.chainId,
     stream: pins.pool,
