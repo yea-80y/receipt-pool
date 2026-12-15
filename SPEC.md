@@ -1126,7 +1126,9 @@ binding    chainId (32) || pool (20) || registry (20) || eventKey (32) || N u32 
 file       header || AES-256-GCM(key, iv, plaintext = the checkpoint bytes, AAD = header || binding)  (16-byte tag)
 ```
 A fresh salt gives a fresh key per file, so an IV never repeats under a key. The count and block stand in the clear,
-so a device can tell which of two files is later without opening either. Opening fails, and the device reads from
+so a device can tell which of two files is later without opening either. They are authenticated only when the file
+opens: a device steered by changed header bytes picks a file that does not open, or the older of two, which costs a
+read from the start (or again from the older point), never a wrong answer. Opening fails, and the device reads from
 the start, on any failure: another format, another event or registry, another device or claim secret, bytes changed,
 or content whose pinned state is not of the binding's event or whose count or atBlock differ from the header's.
 Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.

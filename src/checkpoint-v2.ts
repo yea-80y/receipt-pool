@@ -399,7 +399,13 @@ function sameEvent(s: ReaderStateV2, b: CheckpointBinding): boolean {
   return s.chainId === b.chainId && equal(s.pool, b.pool) && equal(s.eventKey, b.eventKey) && s.N === b.N && equal(s.root, b.root);
 }
 
-/** The count and block a sealed checkpoint states in the clear (not yet authenticated); null when it is not one. */
+/**
+ * The count and block a sealed checkpoint states in the clear; null when it is not one. These header bytes are NOT
+ * authenticated until the file opens (openCheckpointV2 checks them against the content), and nothing in this library
+ * trusts them before that. A caller that picks "the later of two files" by them can be steered to a file that does
+ * not open, or to the older of two good ones: that costs a read from the start (or of what came after the older
+ * one), never a wrong answer, since every resume is judged against the chain.
+ */
 export function sealedCheckpointPoint(sealed: Bytes): { count: number; atBlock: bigint } | null {
   if (!(sealed instanceof Uint8Array) || sealed.length < HEADER_SIZE + TAG_SIZE || sealed[0] !== SEALED_FORMAT) return null;
   const count = readUintBE(sealed, 1 + SALT_SIZE, 8);
