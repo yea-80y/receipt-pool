@@ -868,7 +868,8 @@ Checks, in this order. The first that fails decides the outcome.
     number 0 .. 2^32 - 1 or is the slot of an earlier sale; whose block is not a whole number >= 0, is below the
     block of the sale before it or is above atBlock; whose verdict is not-read or not a verdict. A ticket whose slot
     is not a whole number below N or not above the slot of the ticket before it; whose classId is not a whole number
-    0 .. 2^32 - 1; whose secret, claimTag or ref is not 32 bytes; whose ref is zero. A ticket with no saleBlock (a
+    0 .. 2^32 - 1; whose secret, claimTag or ref is not 32 bytes; whose ref is zero; whose secret is the secret of an
+    earlier ticket (b hashes in its slot, §4.7, so two tickets never share one). A ticket with no saleBlock (a
     hidden claim) whose claimBatch is not a whole number from the first version's fromBatch to count - 1, whose
     claimPlace is not a whole number 0 .. 24, or whose slot has a sale with verdict ticket. A ticket with a saleBlock
     whose claimBatch or claimPlace is given, or for which no sale of its slot has verdict ticket and block =
@@ -879,10 +880,12 @@ Checks, in this order. The first that fails decides the outcome.
     number 0 .. A, or above 0 for a ticket that is not owned. A sale with verdict ticket and no ticket of its slot.
  2. THE INPUT ITSELF -> refused, as a full read refuses it (§6.2, §6.7), and also: a batch with index below the
     state's count; with seats.book the state's book, a sale whose index is not k0 + its place in the list; with
-    covered none, batches that are not every batch from the state's count to count.
+    covered none, batches that are not every batch from the state's count to count; hints given, also an empty set
+    (a state holds what the full search found below its count, which a read with hints does not make).
  3. CONTRADICTION (the chain as read now is not the history the state was read from: shown, never silently
     replaced). Any of: chainId, pool, eventKey, N or root not the state's; the X25519 public key of claimSecret not
-    the state's claimKey; count below the state's count; atBlock below the state's atBlock. The state's versions not
+    the state's claimKey; count below the state's count; atBlock below the state's atBlock; atBlock equal to the
+    state's atBlock and count above the state's count (a block has one count). The state's versions not
     a prefix of the input's: fewer versions than the state's, or a held version whose fromBatch or pin differs from
     the input's version at the same place; or a further version with fromBatch below the state's count. The same for
     keys (key and fromBatch). The cancel: the state cancelled and the input not, or cancelled from another batch;
@@ -1063,7 +1066,9 @@ since accepted everything the file showed; when the pins cover everything the ch
 shown read). The shown read runs first: what the chain shows is what can contradict the file. When the pins continue
 neither state (the organiser accepted part of it), or the reader finds the file not resumable, the event is read from
 the start and the sync says why. A contradiction fails the sync ("checkpoint contradicted"): shown, never silently
-replaced. Each key's records are fetched from its head in the file, the sales from the head of sales in the file when
+replaced. A finalised block of the sync below the file's atBlock is an operator lagging, not a contradiction: the
+sync fails before anything else is read ("behind checkpoint"), and the device keeps its view and its file and syncs
+again later. Each key's records are fetched from its head in the file, the sales from the head of sales in the file when
 the book is the state's; a head below the file's fails the sync ("head below checkpoint"), and records or sales that
 do not fold from the file's point to the chain's head fail it ("own records do not reach head", "sales not proven").
 
