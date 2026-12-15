@@ -290,6 +290,11 @@ function oneRead(a: ReaderStateV2, b: ReaderStateV2): boolean {
 function checkCheckpoint(c: CheckpointV2): void {
   if (c.shown !== null && !oneRead(c.pinned, c.shown)) throw new Error("both reads must be of one event, claim key, count, block and book");
   if ((c.sales === null) !== (c.pinned.book === null)) throw new Error("a sales head goes with a book, and only with one");
+  // Both reads judged every sale of the book up to their block, so the head of sales counts exactly their sales. A
+  // file that says otherwise would ask the next sync for sales from the wrong index and stop every sync until it is
+  // removed: only a writer's bug makes one (the seal authenticates the file), and this refuses to write or read it.
+  if (c.sales !== null && c.sales.count !== c.pinned.sales.length) throw new Error("the head of sales must count the states' sales");
+  if (c.shown !== null && c.shown.sales.length !== c.pinned.sales.length) throw new Error("both reads must hold the same number of sales");
   for (const [k, p] of c.posters.entries()) {
     if (k > 0 && compareBytes(c.posters[k - 1]!.key, p.key) >= 0) throw new Error("posters must be strictly ascending by key");
   }

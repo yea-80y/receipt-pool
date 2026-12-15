@@ -1110,7 +1110,9 @@ checkpoint (0x22)
                maybe (sales count u64, fingerprint (26)), the pinned state, maybe the shown state
 ```
 A decoder refuses another format byte, a count larger than the bytes left, bytes left over, and a checkpoint whose two
-states are not one read, whose sales head does not go with a book, or whose keys do not strictly ascend.
+states are not one read, whose sales head does not go with a book, whose sales head counts other than the pinned
+state's sales, whose shown state holds another number of sales than the pinned one, or whose keys do not strictly
+ascend. The encoder refuses to write the same.
 
 **Seal (0x23).** AES-256-GCM under a key from a secret of the device's own (never the pass secret, which the organiser
 and every door hold) and the event's claim secret:

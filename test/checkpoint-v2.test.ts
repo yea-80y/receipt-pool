@@ -166,6 +166,32 @@ test("a checkpoint's bytes: both reads, the keys' heads and the head of sales; o
   swapped.set(b.slice(5 + 54, 5 + 108), 5);
   swapped.set(b.slice(5, 5 + 54), 5 + 54);
   assert.equal(decodeCheckpointV2(swapped), null);
+
+  // A head of sales that counts other than the states' sales, or two reads holding different numbers of sales (the
+  // review's case B3): each refused to write, and refused when read, the other field left as a door writes it.
+  assert.ok(c.pinned.sales.length >= 1 && c.sales !== null);
+  const headOf = (count: number) => ({ ...c, sales: { ...c.sales!, count } });
+  for (const count of [c.pinned.sales.length + 5, c.pinned.sales.length + 1, c.pinned.sales.length - 1]) {
+    assert.throws(() => encodeCheckpointV2(headOf(count)), /^Error: the head of sales must count the states' sales$/);
+  }
+  const fewer = { ...c, shown: { ...c.shown!, sales: c.pinned.sales.slice(0, -1) } };
+  const more = { ...c, shown: { ...c.shown!, sales: [...c.pinned.sales, c.pinned.sales[0]!] } };
+  // Also with no book and so no head of sales: the two reads are compared with each other, not with a head.
+  const bookless = { ...c, sales: null, pinned: { ...c.pinned, book: null, sales: [] }, shown: { ...c.shown!, book: null, sales: c.pinned.sales.slice(0, 1) } };
+  for (const bad of [fewer, more, bookless]) assert.throws(() => encodeCheckpointV2(bad), /^Error: both reads must hold the same number of sales$/);
+  assert.ok(encodeCheckpointV2({ ...bookless, shown: { ...bookless.shown, sales: [] } }).length > 0);
+  // The bytes: the head's count is the u64 after the posters and the maybe flag; a shown state is written with one
+  // sale fewer by encoding the pinned state again under it and cutting nothing else.
+  const countAt = 5 + 54 * c.posters.length + 1;
+  const offByOne = b.slice();
+  offByOne.set(new Uint8Array([0, 0, 0, 0, 0, 0, 0, c.pinned.sales.length + 1]), countAt);
+  assert.equal(decodeCheckpointV2(offByOne), null);
+  const asWritten = b.slice();
+  asWritten.set(new Uint8Array([0, 0, 0, 0, 0, 0, 0, c.pinned.sales.length]), countAt);
+  sameCheckpoint(decodeCheckpointV2(asWritten), c);
+  const fewerBytes = concat(b.slice(0, b.length - encodeReaderStateV2(c.shown!).length), encodeReaderStateV2(fewer.shown));
+  assert.equal(decodeCheckpointV2(fewerBytes), null);
+  assert.ok(decodeCheckpointV2(concat(b.slice(0, b.length - encodeReaderStateV2(c.shown!).length), encodeReaderStateV2(c.shown!))) !== null);
 });
 
 const BINDING = (s: ReaderStateV2): CheckpointBinding => ({
