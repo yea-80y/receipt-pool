@@ -1287,6 +1287,12 @@ const baseThrowCases: ThrowCase[] = [
   },
   { name: "refuse/gap", about: "covered null and batch 1 not given", input: () => { const j = baseJson("refuse/9", false); j.batches = [j.batches[0], j.batches[2]]; return j; } },
   { name: "refuse/short", about: "covered null and the last batch not given", input: () => { const j = baseJson("refuse/10", false); j.batches = j.batches.slice(0, 2); return j; } },
+  {
+    name: "refuse/first-missing",
+    about: "covered null and the first batch (index from) not given, every later one given",
+    reason: /^with covered = null, batches must hold every batch/,
+    input: () => { const j = baseJson("refuse/33", false); j.batches = j.batches.slice(1); return j; },
+  },
 ];
 
 export const readerV2ThrowCases: ThrowCase[] = [...baseThrowCases, ...seatThrowCases];
