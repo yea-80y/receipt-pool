@@ -73,7 +73,14 @@ export type SyncFailure =
   | "operators-disagree"
   /** The registry is not this stream's, the event is not registered, or another account holds it. */
   | "not-this-event"
-  /** The stream (or a poster) shows fewer batches than the checkpoint already read; or a seat book fewer sales. */
+  /**
+   * The stream (or a poster) shows fewer batches than the checkpoint already read; or a seat book fewer sales. A
+   * starting point given alone (syncStream's `from`, syncPosters' points, syncSeatSales' head) carries no block, so
+   * this is also what an honest operator lagging below the block the point was read at gives (the sync reads at the
+   * lower of the two finalised blocks): the same point carries on once both are past it. Such a caller should try
+   * again before treating it as a contradiction. syncDoorV2 compares its checkpoint's block first, and answers a lag
+   * with "behind-checkpoint" instead.
+   */
   | "head-below-checkpoint"
   /** No source gave records that continue from the starting pair to the head. */
   | "records-do-not-reach-head"
