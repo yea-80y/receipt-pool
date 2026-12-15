@@ -400,14 +400,16 @@ function validateInput(input: ReadInputV2, from: ReaderStateV2 | null): void {
   }
   if (!Number.isInteger(event.N) || event.N < 1 || event.N > 0xffffffff) throw new Error("N is not a whole number from 1 to 2^32 - 1");
   if (typeof event.cancelled !== "boolean") throw new Error("cancelled is not true or false");
-  if (!Number.isInteger(event.cancelledFromBatch) || event.cancelledFromBatch < 0) throw new Error("cancelledFromBatch is not a batch number");
-  if (!Number.isInteger(count) || count < 0) throw new Error("count is not a whole number");
-  if (event.versions.length === 0) throw new Error("the event has no version");
-  // Every batch number is a whole number of 0 or more and every fixed-size field has its size: an input that is
-  // not what its type says is refused, never read some other way, so two readers cannot differ on it.
+  // Every batch number is a whole number from 0 to 2^53 - 1 and every fixed-size field has its size: an input that is
+  // not what its type says is refused, never read some other way, so two readers cannot differ on it. 2^53 - 1 is
+  // the most a JSON number holds exactly in JavaScript, and the checkpoint's own limit (7.8); the registry keeps a
+  // fromBatch as a uint48 and no stream reaches either.
   const batchNumber = (n: number, what: string) => {
-    if (!Number.isInteger(n) || n < 0) throw new Error(`${what} is not a batch number`);
+    if (!Number.isSafeInteger(n) || n < 0) throw new Error(`${what} is not a batch number`);
   };
+  batchNumber(event.cancelledFromBatch, "cancelledFromBatch");
+  batchNumber(count, "count");
+  if (event.versions.length === 0) throw new Error("the event has no version");
   // A time is a uint256 wherever it is signed or hashed (a version's pin holds it as one): checked here, not left to
   // whichever later step happens to encode it, so a read that writes no checkpoint refuses it too.
   const time = (t: bigint, what: string) => {

@@ -1173,6 +1173,27 @@ const baseCases: Case[] = [
       };
     },
   },
+  {
+    name: "result/batch-numbers-at-the-top",
+    about:
+      "a second version and a second account key from batch 2^53 - 1, the largest a batch number can be (one more is refused), never reached: read, and the checkpoint holds the version's pin over that fromBatch",
+    run: () => {
+      const w = std("result/batch-numbers-at-the-top");
+      w.post(P1, []);
+      w.post(P1, []);
+      const input = w.input();
+      const top = 2 ** 53 - 1;
+      input.event.versions = [input.event.versions[0]!, { ...input.event.versions[0]!, fromBatch: top }];
+      input.event.keys = [...input.event.keys, { ...input.event.keys[0]!, fromBatch: top }];
+      return {
+        input,
+        check: (r) => {
+          expect(r.evaluatedTo === 2 && r.settled && r.resume !== null, "read to the end, with a checkpoint");
+          expect(equal(r.resume!.versions[1]!.pin, versionPin(input.event.versions[1]!)), "the pin is over the top fromBatch");
+        },
+      };
+    },
+  },
 ];
 
 export const readerV2Cases: Case[] = [...baseCases, ...seatCases];
@@ -1281,9 +1302,34 @@ const baseThrowCases: ThrowCase[] = [
   },
   {
     name: "refuse/count-far-past-batches",
-    about: "covered null, three batches given and count 2^53: refused by their number, before anything of count's size is built",
+    about: "covered null, three batches given and count 2^53 - 1: refused by their number, before anything of count's size is built",
     reason: /^with covered = null, batches must hold every batch/,
-    input: () => ({ ...baseJson("refuse/32", false), count: 2 ** 53 }),
+    input: () => ({ ...baseJson("refuse/32", false), count: 2 ** 53 - 1 }),
+  },
+  // A batch number is at most 2^53 - 1 (6.2): above it a JavaScript reader cannot hold the value exactly.
+  {
+    name: "refuse/count-too-wide",
+    about: "count 2^53",
+    reason: /^count is not a batch number$/,
+    input: () => ({ ...baseJson("refuse/34", true), count: 2 ** 53 }),
+  },
+  {
+    name: "refuse/version-from-too-wide",
+    about: "a second version from batch 2^53",
+    reason: /^version 1's fromBatch is not a batch number$/,
+    input: () => { const j = baseJson("refuse/35", true); j.event.versions = [j.event.versions[0], { ...j.event.versions[0], fromBatch: 2 ** 53 }]; return j; },
+  },
+  {
+    name: "refuse/account-key-from-too-wide",
+    about: "an account key from batch 2^53",
+    reason: /^account key 0's fromBatch is not a batch number$/,
+    input: () => { const j = baseJson("refuse/36", true); j.event.keys[0].fromBatch = 2 ** 53; return j; },
+  },
+  {
+    name: "refuse/cancelled-from-too-wide",
+    about: "cancelledFromBatch 2^53",
+    reason: /^cancelledFromBatch is not a batch number$/,
+    input: () => { const j = baseJson("refuse/37", true); j.event.cancelledFromBatch = 2 ** 53; return j; },
   },
   { name: "refuse/gap", about: "covered null and batch 1 not given", input: () => { const j = baseJson("refuse/9", false); j.batches = [j.batches[0], j.batches[2]]; return j; } },
   { name: "refuse/short", about: "covered null and the last batch not given", input: () => { const j = baseJson("refuse/10", false); j.batches = j.batches.slice(0, 2); return j; } },

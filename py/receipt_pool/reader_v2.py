@@ -186,6 +186,18 @@ def _whole(x, what: str) -> int:
     return x
 
 
+BATCH_MAX = (1 << 53) - 1
+
+
+def _batch(x, what: str) -> int:
+    """A batch number: a whole number from 0 to 2^53 - 1, the most a JSON number holds exactly in JavaScript and the
+    checkpoint's own limit (SPEC 7.8). Refused above it, so the two readers never read one value two ways."""
+    n = _whole(x, what)
+    if n > BATCH_MAX:
+        raise InputError(f"{what} is not a batch number")
+    return n
+
+
 def _uint(x, what: str) -> int:
     """A whole number >= 0 that may be too wide for a JSON number, so written as a decimal string or a number."""
     # ASCII only: str.isdigit also takes other scripts' digits (and int() reads some of them), which no writer emits.
@@ -437,9 +449,9 @@ class _Read:
         if not isinstance(ev["cancelled"], bool):
             raise InputError("cancelled is not true or false")
         self.cancelled = ev["cancelled"]
-        self.cancelled_from_batch = _whole(ev["cancelledFromBatch"], "cancelledFromBatch")
+        self.cancelled_from_batch = _batch(ev["cancelledFromBatch"], "cancelledFromBatch")
         self.separator = domain_separator(self.chain_id, self.pool)
-        self.count = _whole(inp["count"], "count")
+        self.count = _batch(inp["count"], "count")
         # The block the snapshot, the count and any sales were read at: required with or without sales, because a
         # checkpoint is a point on the chain whether or not the event sells through a seat book.
         if "atBlock" not in inp:
@@ -453,9 +465,9 @@ class _Read:
             raw = _b(v["terms"])
             verdict = check_terms_v2(raw, self.n_slots, self.event_key, self.root)["verdict"]
             terms = decode_terms_v2_canonical(raw) if verdict == "valid" else None
-            self.versions.append(Version(_whole(v["fromBatch"], "fromBatch"), _u256(v["time"], "version time"), verdict,
+            self.versions.append(Version(_batch(v["fromBatch"], "fromBatch"), _u256(v["time"], "version time"), verdict,
                                          terms, len(self.versions), keccak256(raw)))
-        self.keys = [(_whole(k["fromBatch"], "fromBatch"), _sized(k["key"], 20, "account key")) for k in ev["keys"]]
+        self.keys = [(_batch(k["fromBatch"], "fromBatch"), _sized(k["key"], 20, "account key")) for k in ev["keys"]]
         for seq, what in ((self.versions, "versions"), (self.keys, "account keys")):
             froms = [x.from_batch if isinstance(x, Version) else x[0] for x in seq]
             if any(a > b for a, b in zip(froms, froms[1:])):
@@ -466,10 +478,10 @@ class _Read:
         self.batches = []
         for b in inp["batches"]:
             payload = b.get("payload")
-            # A batch index is a batch number, like count and fromBatch: a whole number >= 0.
+            # A batch index is a batch number, like count and fromBatch: a whole number from 0 to 2^53 - 1.
             if "blockNumber" not in b:
                 raise SeatInputError("a batch carries its blockNumber")
-            self.batches.append(Batch(_whole(b["index"], "batch index"), _sized(b["root"], 32, "batch root"),
+            self.batches.append(Batch(_batch(b["index"], "batch index"), _sized(b["root"], 32, "batch root"),
                                       _sized(b["poster"], 20, "batch poster"), _u256(b["time"], "batch time"),
                                       None if payload is None else _b(payload),
                                       _seat_uint(b["blockNumber"], "batch blockNumber")))
