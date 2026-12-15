@@ -10,6 +10,9 @@ import {
   CLAIM_KEY_X25519,
   DOM,
   DOM_SEAT_BOOK,
+  SEAT_BOOK_TYPES,
+  SEAT_BOOK_TYPEHASH,
+  seatBookDomainSeparator,
   OWNER_ALLOWANCE,
   PAY_MODE,
   POSTER_KIND_PLAIN,
@@ -114,7 +117,15 @@ test("constants", () => {
   assert.equal(h(DOM.tag), v.domains.tag);
   // Schema 2: the seat book's labels and the terms' numbered rooms are the library's own.
   assert.equal(h(DOM.sbSecret), v.domains["sb-secret"]);
-  for (const k of ["pass", "paid", "reserve", "buy"] as const) assert.equal(h(DOM_SEAT_BOOK[k]), v.domains[`sb-${k}`], k);
+  for (const k of ["reserve", "buy"] as const) assert.equal(h(DOM_SEAT_BOOK[k]), v.domains[`sb-${k}`], k);
+  // The seat book's witnesses: typed data in the book's own domain (the retired sb-pass, sb-paid stay listed above).
+  assert.deepEqual(v.eip712.seatBook.types, SEAT_BOOK_TYPES);
+  assert.deepEqual(Object.keys(v.eip712.seatBook.typehashes), ["SeatPass", "SeatPaid"]);
+  for (const [name, value] of Object.entries(v.eip712.seatBook.typehashes)) {
+    assert.equal(h(SEAT_BOOK_TYPEHASH[name as keyof typeof SEAT_BOOK_TYPEHASH]), value, name);
+  }
+  const sb = v.eip712.seatBook.testDomain;
+  assert.equal(h(seatBookDomainSeparator(BigInt(sb.chainId), b(sb.verifyingContract))), v.eip712.seatBook.testDomainSeparator);
   assert.deepEqual(
     { hiddenClaim: v.payModes.hiddenClaim, seatBook: v.payModes.seatBook },
     { hiddenClaim: PAY_MODE.HIDDEN_CLAIM, seatBook: PAY_MODE.SEAT_BOOK },

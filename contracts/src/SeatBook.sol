@@ -15,7 +15,8 @@ pragma solidity 0.8.33;
 ///
 /// An event here has the key the pool's registry gives the same account and salt, so a seat event is the pool event
 /// of that key, and only that event's account can register it. The book never calls the registry: it repeats the
-/// registry's formula. The key no longer names this book, so every witness digest names it instead.
+/// registry's formula. The key does not name this book, so every signed message names it instead: the witnesses sign
+/// EIP-712 typed data in the book's own domain, and the buyer's preimages carry the chain id and the book.
 ///
 /// Each event keeps a head of its sales, packed like a poster's head on the stream: a fingerprint over every sale in
 /// order, and their count. A sale's record (owner, ref, key part) is in the Sold log only; with the head, a reader can
@@ -26,8 +27,14 @@ contract SeatBook {
     uint256 private constant LOW48 = (1 << 48) - 1;
     /// @dev The registry's own constant, so an event key here is the registry's key for the same account and salt.
     bytes32 private constant DOM_EVENT_KEY = keccak256("receipt-pool/v1/event-key");
-    bytes32 private constant DOM_PASS = keccak256("receipt-pool/v1/sb-pass");
-    bytes32 private constant DOM_PAID = keccak256("receipt-pool/v1/sb-paid");
+    /// @dev The witnesses' EIP-712 domain: {name "Receipt Pool", version "1", chainId, verifyingContract = this book},
+    /// the name and version of the stream's own domain. Built from block.chainid at every call, never cached, so a
+    /// signature for one chain works on no other, also after a fork that keeps the book's address.
+    bytes32 private constant DOMAIN_TYPEHASH = keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    bytes32 private constant NAME_HASH = keccak256("Receipt Pool");
+    bytes32 private constant VERSION_HASH = keccak256("1");
+    bytes32 private constant SEAT_PASS_TYPEHASH = keccak256("SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)");
+    bytes32 private constant SEAT_PAID_TYPEHASH = keccak256("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)");
     bytes32 private constant DOM_RESERVE = keccak256("receipt-pool/v1/sb-reserve");
     bytes32 private constant DOM_BUY = keccak256("receipt-pool/v1/sb-buy");
     /// @dev RETURN: the low 20 bytes of keccak256("receipt-pool/v1/return"). Nobody holds its key, so a seat sold to it
@@ -231,8 +238,11 @@ contract SeatBook {
     }
 
     /// @notice Buys seats that are free or under this key's own live reservation: all of them, or none. Each seat
-    /// needs the pay witness's signature naming this key, that seat and `paidUntil`, after which it buys nothing:
-    /// a payment that was refunded, or whose seat went elsewhere, cannot be used later.
+    /// needs the pay witness's signature naming this key, that seat and `paidUntil`, after which it buys nothing.
+    /// Until then the signed call buys its seats whenever they are free, whoever sends it: the book cannot tell one
+    /// payment from another, and the key id is the only payment id it has. So the pay witness keeps a payment tied to
+    /// its key id until `paidUntil` has passed: it signs for another seat only under the same key id (a key buys
+    /// once), and refunds only after `paidUntil`, or once the seat is sold to another key (SPEC 5.4).
     /// Refused as well: an owner that is zero or RETURN, a ref that is zero, and a key part of small order (no ticket
     /// could come from any of them, and the seat could never be sold again).
     function buy(bytes32 eventKey, Purchase calldata p, Key calldata k) external {
@@ -282,26 +292,51 @@ contract SeatBook {
         }
     }
 
+    /// @dev Pass i: SeatPass(eventKey, keyId, place = i, passesUntil) by passWitness.
     function _checkPasses(address passWitness, bytes32 eventKey, bytes32 keyId, bytes[] calldata passes, uint48 passesUntil) private view {
+        bytes32 domain = _domain();
         for (uint256 i = 0; i < passes.length; i++) {
-            bytes32 digest = keccak256(abi.encode(DOM_PASS, address(this), eventKey, keyId, i, passesUntil));
+            bytes32 digest = _typed(domain, keccak256(abi.encode(SEAT_PASS_TYPEHASH, eventKey, keyId, i, passesUntil)));
             if (!_signed(passWitness, digest, passes[i])) revert BadToken();
         }
     }
 
-    /// @dev Checks each seat's owner, ref and payment, and folds the purchase's sales onto the head `head` in the
-    /// order of the seats: fingerprint' = the first 26 bytes of keccak256(abi.encode(fingerprint as a word, index,
-    /// seat, owner, ref, keyPart, block)), index = the count before; count' = count + 1. Returns the new head.
+    /// @dev The witnesses' domain separator, from block.chainid now (see DOMAIN_TYPEHASH).
+    function _domain() private view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, NAME_HASH, VERSION_HASH, block.chainid, address(this)));
+    }
+
+    /// @dev Seat i of a purchase, checked: its owner and ref (BadGroup), then its payment, SeatPaid(eventKey, keyId,
+    /// seat, paidUntil) by payWitness (BadToken). Its own function only to keep `_sell` within the stack the pinned
+    /// build (no via-IR) allows.
+    function _seatOf(address payWitness, bytes32 domain, bytes32 eventKey, bytes32 keyId, Purchase calldata p, uint256 i)
+        private
+        pure
+        returns (uint32 q, address owner, bytes32 ref)
+    {
+        (q, owner, ref) = (p.seats[i], p.owners[i], p.refs[i]);
+        if (owner == address(0) || owner == RETURN || ref == bytes32(0)) revert BadGroup();
+        bytes32 digest = _typed(domain, keccak256(abi.encode(SEAT_PAID_TYPEHASH, eventKey, keyId, q, p.paidUntil)));
+        if (!_signed(payWitness, digest, p.paid[i])) revert BadToken();
+    }
+
+    /// @dev The EIP-712 digest of a struct hash: keccak256(0x1901 || domain separator || struct hash).
+    function _typed(bytes32 domain, bytes32 structHash) private pure returns (bytes32) {
+        return keccak256(abi.encodePacked(hex"1901", domain, structHash));
+    }
+
+    /// @dev Checks each seat's owner, ref and payment (SeatPaid(eventKey, keyId, seat, paidUntil) by payWitness), and
+    /// folds the purchase's sales onto the head `head` in the order of the seats: fingerprint' = the first 26 bytes of
+    /// keccak256(abi.encode(fingerprint as a word, index, seat, owner, ref, keyPart, block)), index = the count before;
+    /// count' = count + 1. Returns the new head.
     /// A count cannot reach 2^48 (each sale writes a storage word), so it never carries into the fingerprint, and an
     /// index always fits its 48 bits in the seat's word.
     function _sell(address payWitness, bytes32 eventKey, bytes32 keyId, Purchase calldata p, uint256 head) private view returns (uint256) {
         uint256 index = head & LOW48;
         uint256 fingerprint = head & ~LOW48;
+        bytes32 domain = _domain();
         for (uint256 i = 0; i < p.seats.length; i++) {
-            (uint32 q, address owner, bytes32 ref) = (p.seats[i], p.owners[i], p.refs[i]);
-            if (owner == address(0) || owner == RETURN || ref == bytes32(0)) revert BadGroup();
-            bytes32 digest = keccak256(abi.encode(DOM_PAID, address(this), eventKey, keyId, q, p.paidUntil));
-            if (!_signed(payWitness, digest, p.paid[i])) revert BadToken();
+            (uint32 q, address owner, bytes32 ref) = _seatOf(payWitness, domain, eventKey, keyId, p, i);
             fingerprint = uint256(keccak256(abi.encode(fingerprint, index, q, owner, ref, p.keyPart, uint48(block.number)))) & ~LOW48;
             index++;
         }

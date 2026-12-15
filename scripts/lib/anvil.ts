@@ -333,7 +333,7 @@ export function p256Key(label: string): P256Key {
   return { d, x, y, keyId: seatKeyId(x, y) };
 }
 
-/** A witness's signature as the book takes it: 65 bytes, r || s || v (27 or 28), over the raw digest. */
+/** A witness's signature as the book takes it: 65 bytes, r || s || v (27 or 28), over the typed-data digest. */
 function witnessSig(signer: TestKey, digest: Bytes): Hex {
   const sig = secp256k1.sign(digest, signer.priv, { prehash: false, format: "recovered", lowS: true });
   return bytesHex(concat(sig.slice(1, 65), new Uint8Array([27 + sig[0]!]))) as Hex;
@@ -347,7 +347,7 @@ function signedKey(buyer: P256Key, digest: Bytes) {
 
 /** The book's reserve call for `seats` (ascending), one pass a place, signed by the buyer's key. */
 export function reserveCalldata(ev: SeatEvent, seats: number[], buyer: P256Key, passesUntil: bigint = NEVER): Hex {
-  const passes = seats.map((_, place) => witnessSig(ev.pass, seatPassDigest(ev.book, ev.eventKey, buyer.keyId, place, passesUntil)));
+  const passes = seats.map((_, place) => witnessSig(ev.pass, seatPassDigest(TEST_CHAIN_ID, ev.book, ev.eventKey, buyer.keyId, place, passesUntil)));
   const key = signedKey(buyer, seatReserveDigest(TEST_CHAIN_ID, ev.book, ev.eventKey, seats));
   return encodeFunctionData({ abi: SEAT_BOOK.abi, functionName: "reserve", args: [bytesHex(ev.eventKey), seats, key, passes, passesUntil] });
 }
@@ -362,7 +362,7 @@ export interface SeatPurchase {
 
 /** The book's buy call for `p`, with the pay witness's payment for each seat, signed by the buyer's key. */
 export function buyCalldata(ev: SeatEvent, p: SeatPurchase, buyer: P256Key, paidUntil: bigint = NEVER): Hex {
-  const paid = p.seats.map((q) => witnessSig(ev.pay, seatPaidDigest(ev.book, ev.eventKey, buyer.keyId, q, paidUntil)));
+  const paid = p.seats.map((q) => witnessSig(ev.pay, seatPaidDigest(TEST_CHAIN_ID, ev.book, ev.eventKey, buyer.keyId, q, paidUntil)));
   const key = signedKey(buyer, seatBuyDigest(TEST_CHAIN_ID, ev.book, ev.eventKey, p.seats, p.owners, p.refs, p.keyPart));
   const purchase = {
     seats: p.seats,

@@ -17,8 +17,12 @@ contract SeatBookTest is SeatBookBase {
     uint8 internal constant MAX = 4;
     uint256 internal constant T0 = 1_800_000_000;
     bytes32 internal constant DOM_EVENT_KEY = keccak256("receipt-pool/v1/event-key");
+    /// The labels of the witnesses' messages before they became typed data: what a signature over the OLD digest used.
     bytes32 internal constant DOM_PASS = keccak256("receipt-pool/v1/sb-pass");
     bytes32 internal constant DOM_PAID = keccak256("receipt-pool/v1/sb-paid");
+    bytes32 internal constant DOMAIN_TYPEHASH = keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    bytes32 internal constant SEAT_PASS = keccak256("SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)");
+    bytes32 internal constant SEAT_PAID = keccak256("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)");
     bytes32 internal constant DOM_RESERVE = keccak256("receipt-pool/v1/sb-reserve");
     bytes32 internal constant DOM_BUY = keccak256("receipt-pool/v1/sb-buy");
     address internal constant RETURN = address(uint160(uint256(keccak256("receipt-pool/v1/return"))));
@@ -73,8 +77,15 @@ contract SeatBookTest is SeatBookBase {
         return SeatBook.Key(bytes32(x), bytes32(y), r, s);
     }
 
-    function _passDigest(address at, bytes32 e, uint256 pk, uint256 i, uint48 until) internal pure returns (bytes32) {
-        return keccak256(abi.encode(DOM_PASS, at, e, _keyId(pk), i, until));
+    /// The EIP-712 digest of a witness's message for the book at `at`, in its domain {"Receipt Pool", "1", the chain
+    /// the test is on now, at}, written here from the documented formula.
+    function _typedAt(address at, bytes32 structHash) internal view returns (bytes32) {
+        bytes32 domain = keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256("Receipt Pool"), keccak256("1"), block.chainid, at));
+        return keccak256(abi.encodePacked("\x19\x01", domain, structHash));
+    }
+
+    function _passDigest(address at, bytes32 e, uint256 pk, uint256 i, uint48 until) internal view returns (bytes32) {
+        return _typedAt(at, keccak256(abi.encode(SEAT_PASS, e, _keyId(pk), i, until)));
     }
 
     function _passBy(uint256 signer, bytes32 e, uint256 pk, uint256 i) internal view returns (bytes memory) {
@@ -90,8 +101,8 @@ contract SeatBookTest is SeatBookBase {
         for (uint256 i = 0; i < n; i++) p[i] = _pass(e, pk, i);
     }
 
-    function _paidDigest(address at, bytes32 e, uint256 pk, uint32 seat, uint48 until) internal pure returns (bytes32) {
-        return keccak256(abi.encode(DOM_PAID, at, e, _keyId(pk), seat, until));
+    function _paidDigest(address at, bytes32 e, uint256 pk, uint32 seat, uint48 until) internal view returns (bytes32) {
+        return _typedAt(at, keccak256(abi.encode(SEAT_PAID, e, _keyId(pk), seat, until)));
     }
 
     function _paidBy(uint256 signer, bytes32 e, uint256 pk, uint32 seat) internal view returns (bytes memory) {
@@ -409,13 +420,14 @@ contract SeatBookTest is SeatBookBase {
         bytes[] memory p = _passes(ev, A, 2);
         bytes memory good0 = p[0];
         bytes memory good1 = p[1];
-        bytes[14] memory wrong = [
+        bytes[15] memory wrong = [
             good0, // one pass used for two seats
             _pass(ev, B, 1), // another key's pass
             _passBy(PAY, ev, A, 1), // signed by the pay witness
             _passBy(STRANGER, ev, A, 1),
             _pass(bytes32("other"), A, 1), // a pass for another event
-            _sig(PASS, keccak256(abi.encode(DOM_PAID, address(book), ev, _keyId(A), uint256(1), FAR))), // the pass witness over a paid message
+            _sig(PASS, _paidDigest(address(book), ev, A, 1, FAR)), // the pass witness over a paid message
+            _sig(PASS, keccak256(abi.encode(DOM_PASS, address(book), ev, _keyId(A), uint256(1), FAR))), // this pass's OLD raw digest
             _sig(PASS, _passDigest(address(0xB00C), ev, A, 1, FAR)), // B: a pass for another book
             _sig(PASS, keccak256(abi.encode(DOM_PASS, ev, _keyId(A), uint256(1), FAR))), // B: the prototype's message, which named no book
             _sig(PASS, _passDigestUnder(keccak256("receipt-pool/proto-seat5/hold-pass"), 1)), // E: the prototype's label
@@ -558,14 +570,15 @@ contract SeatBookTest is SeatBookBase {
         SeatBook.Key memory k = _buyKey(ev, A, p);
         bytes memory t0 = p.paid[0];
         bytes memory t1 = p.paid[1];
-        bytes[14] memory wrong = [
+        bytes[15] memory wrong = [
             t1, // paid for the other seat of the group
             _paid(ev, A, 58), // paid for a seat not asked for
             _paid(ev, B, 59), // another buyer's
             _paidBy(PASS, ev, A, 59), // the pass witness cannot sell
             _paidBy(STRANGER, ev, A, 59),
             _pass(ev, A, 0), // a reservation pass as payment
-            _sig(PAY, keccak256(abi.encode(DOM_PASS, address(book), ev, _keyId(A), uint256(59), FAR))), // the pay witness over a pass message
+            _sig(PAY, _passDigest(address(book), ev, A, 59, FAR)), // the pay witness over a pass message
+            _sig(PAY, keccak256(abi.encode(DOM_PAID, address(book), ev, _keyId(A), uint32(59), FAR))), // this payment's OLD raw digest
             _paid(bytes32("other"), A, 59), // another event's
             _sig(PAY, _paidDigest(address(0xB00C), ev, A, 59, FAR)), // B: a payment for another book
             _sig(PAY, keccak256(abi.encode(DOM_PAID, ev, _keyId(A), uint32(59), FAR))), // B: the prototype's message, which named no book

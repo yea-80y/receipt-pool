@@ -584,8 +584,8 @@ contract SeatBookMoreTest is SeatBookKit {
         passes[0] = _paidSig(PASS, ev, A, 0, FAR); // even signed by the pass witness
         vm.expectRevert(_sel(SeatBook.BadToken.selector));
         book.reserve(ev, _s(5), k, passes, FAR);
-        // place 0 and seat 0 are the same number: the labels are what keep the two messages apart
-        assertTrue(_paidDigest(ev, A, 0, FAR) != keccak256(abi.encode(DOM_PASS, address(book), ev, _kid(A), uint256(0), FAR)));
+        // place 0 and seat 0 are the same number: the type names are what keep the two messages apart
+        assertTrue(_paidDigest(ev, A, 0, FAR) != _passDigest(ev, A, 0, FAR));
     }
 
     // ---------- k: heads ----------

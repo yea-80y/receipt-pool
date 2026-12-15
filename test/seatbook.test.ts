@@ -1,5 +1,6 @@
 // The seat book's bytes (src/seatbook.ts) against a second implementation written here with viem straight from the
-// contract's formulas, and against the two fixtures the contract test replays. Plus the proof that the contract's
+// contract's formulas (the witnesses' messages through viem's own EIP-712), and against the two fixtures the contract
+// test replays. Plus the proof that the contract's
 // seven constants are exactly the 32-byte keys X25519 reads as a small-order u.
 
 import { test } from "node:test";
@@ -7,15 +8,29 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { encodeAbiParameters, encodePacked, keccak256 as viemKeccak, sha256 as viemSha256, slice, toBytes, type Hex } from "viem";
+import {
+  domainSeparator as viemDomainSeparator,
+  encodeAbiParameters,
+  encodePacked,
+  hashStruct as viemHashStruct,
+  hashTypedData,
+  keccak256 as viemKeccak,
+  sha256 as viemSha256,
+  slice,
+  toBytes,
+  type Hex,
+} from "viem";
 import {
   RETURN_ADDRESS,
   SALES_FINGERPRINT_SIZE,
   SALES_START,
   SEAT_BOOK_LABELS,
+  SEAT_BOOK_TYPEHASH,
+  SEAT_BOOK_TYPES,
   DOM_SEAT_BOOK,
   SEAT_BOOK_SMALL_ORDER_KEYS,
   X25519_SMALL_ORDER_U,
+  domainSeparator,
   eventKey as deriveEventKey,
   foldSale,
   foldSales,
@@ -25,11 +40,14 @@ import {
   keccakString,
   salesHeadOfWord,
   salesHeadWord,
+  seatBookDomainSeparator,
   seatBuyDigest,
   seatBuyPreimage,
   seatKeyId,
   seatPaidDigest,
+  seatPaidStructHash,
   seatPassDigest,
+  seatPassStructHash,
   seatReserveDigest,
   seatReservePreimage,
   toHex,
@@ -56,19 +74,24 @@ const withTop = (k: Bytes): Bytes => {
 };
 const label = (s: string): Bytes => keccakString(`receipt-pool/test/seatbook-unit/${s}`);
 
-// ---------- labels ----------
+// ---------- labels and types ----------
 
-test("seat book: the four labels and their domain separators", () => {
+test("seat book: the buyer's two labels, and the witnesses' two types", () => {
   assert.deepEqual(SEAT_BOOK_LABELS, {
-    pass: "receipt-pool/v1/sb-pass",
-    paid: "receipt-pool/v1/sb-paid",
     reserve: "receipt-pool/v1/sb-reserve",
     buy: "receipt-pool/v1/sb-buy",
   });
-  for (const name of ["pass", "paid", "reserve", "buy"] as const) {
+  for (const name of ["reserve", "buy"] as const) {
     assert.equal(toHex(DOM_SEAT_BOOK[name]), viemKeccak(toBytes(SEAT_BOOK_LABELS[name])));
   }
-  assert.equal(new Set(Object.values(DOM_SEAT_BOOK).map(toHex)).size, 4);
+  assert.notEqual(toHex(DOM_SEAT_BOOK.reserve), toHex(DOM_SEAT_BOOK.buy));
+  assert.deepEqual(SEAT_BOOK_TYPES, {
+    SeatPass: "SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)",
+    SeatPaid: "SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)",
+  });
+  for (const name of ["SeatPass", "SeatPaid"] as const) {
+    assert.equal(toHex(SEAT_BOOK_TYPEHASH[name]), viemKeccak(toBytes(SEAT_BOOK_TYPES[name])));
+  }
 });
 
 // ---------- the seven small-order encodings ----------
@@ -136,31 +159,81 @@ const keyX = label("x");
 const keyY = label("y");
 const keyId = seatKeyId(keyX, keyY);
 
-test("seat book: key id, pass and paid digests as the contract builds them", () => {
+/** The witnesses' typed data, written here for viem from the contract's type strings. */
+const SB_TYPES = {
+  SeatPass: [
+    { name: "eventKey", type: "bytes32" },
+    { name: "keyId", type: "bytes32" },
+    { name: "place", type: "uint256" },
+    { name: "passesUntil", type: "uint48" },
+  ],
+  SeatPaid: [
+    { name: "eventKey", type: "bytes32" },
+    { name: "keyId", type: "bytes32" },
+    { name: "seat", type: "uint32" },
+    { name: "paidUntil", type: "uint48" },
+  ],
+} as const;
+const sbDomain = (chainId: bigint, at: Bytes) => ({ name: "Receipt Pool", version: "1", chainId, verifyingContract: toHex(at) as Hex });
+const viemPass = (chainId: bigint, at: Bytes, e: Bytes, k: Bytes, place: number, until: bigint): Hex =>
+  hashTypedData({
+    domain: sbDomain(chainId, at),
+    types: SB_TYPES,
+    primaryType: "SeatPass",
+    message: { eventKey: toHex(e) as Hex, keyId: toHex(k) as Hex, place: BigInt(place), passesUntil: Number(until) },
+  });
+const viemPaid = (chainId: bigint, at: Bytes, e: Bytes, k: Bytes, seat: number, until: bigint): Hex =>
+  hashTypedData({
+    domain: sbDomain(chainId, at),
+    types: SB_TYPES,
+    primaryType: "SeatPaid",
+    message: { eventKey: toHex(e) as Hex, keyId: toHex(k) as Hex, seat, paidUntil: Number(until) },
+  });
+
+test("seat book: key id, and the pass and paid typed-data digests, against viem's EIP-712", () => {
   assert.equal(toHex(keyId), viemKeccak(encodeAbiParameters([{ type: "bytes32" }, { type: "bytes32" }], [toHex(keyX), toHex(keyY)])));
-  for (const [place, until] of [[0, 0n], [3, 1_800_000_000n], [255, (1n << 48n) - 1n]] as const) {
-    const want = viemKeccak(
-      encodeAbiParameters(
-        [{ type: "bytes32" }, { type: "address" }, { type: "bytes32" }, { type: "bytes32" }, { type: "uint256" }, { type: "uint48" }],
-        [toHex(DOM_SEAT_BOOK.pass), toHex(book), toHex(ev), toHex(keyId), BigInt(place), Number(until)],
-      ),
-    );
-    assert.equal(toHex(seatPassDigest(book, ev, keyId, place, until)), want);
+  for (const chainId of [1n, 8453n, 31337n, (1n << 64n) + 7n]) {
+    assert.equal(toHex(seatBookDomainSeparator(chainId, book)), viemDomainSeparator({ domain: sbDomain(chainId, book) }));
+    for (const [place, until] of [[0, 0n], [3, 1_800_000_000n], [255, (1n << 48n) - 1n]] as const) {
+      assert.equal(toHex(seatPassDigest(chainId, book, ev, keyId, place, until)), viemPass(chainId, book, ev, keyId, place, until));
+    }
+    for (const [seat, until] of [[0, 1n], [7, 1_800_000_000n], [2 ** 32 - 1, (1n << 48n) - 1n]] as const) {
+      assert.equal(toHex(seatPaidDigest(chainId, book, ev, keyId, seat, until)), viemPaid(chainId, book, ev, keyId, seat, until));
+    }
   }
-  for (const [seat, until] of [[0, 1n], [7, 1_800_000_000n], [2 ** 32 - 1, (1n << 48n) - 1n]] as const) {
-    const want = viemKeccak(
-      encodeAbiParameters(
-        [{ type: "bytes32" }, { type: "address" }, { type: "bytes32" }, { type: "bytes32" }, { type: "uint32" }, { type: "uint48" }],
-        [toHex(DOM_SEAT_BOOK.paid), toHex(book), toHex(ev), toHex(keyId), seat, Number(until)],
-      ),
-    );
-    assert.equal(toHex(seatPaidDigest(book, ev, keyId, seat, until)), want);
-  }
-  // The two witnesses' messages never share a digest: other domains.
-  assert.notEqual(toHex(seatPassDigest(book, ev, keyId, 5, 9n)), toHex(seatPaidDigest(book, ev, keyId, 5, 9n)));
-  assert.throws(() => seatPaidDigest(book, ev, keyId, 2 ** 32, 1n));
-  assert.throws(() => seatPassDigest(book, ev, keyId, 0, 1n << 48n));
-  assert.throws(() => seatPassDigest(book.slice(1), ev, keyId, 0, 1n));
+  const msg = { eventKey: toHex(ev) as Hex, keyId: toHex(keyId) as Hex };
+  assert.equal(
+    toHex(seatPassStructHash(ev, keyId, 3, 9n)),
+    viemHashStruct({ types: SB_TYPES, primaryType: "SeatPass", data: { ...msg, place: 3n, passesUntil: 9 } }),
+  );
+  assert.equal(
+    toHex(seatPaidStructHash(ev, keyId, 3, 9n)),
+    viemHashStruct({ types: SB_TYPES, primaryType: "SeatPaid", data: { ...msg, seat: 3, paidUntil: 9 } }),
+  );
+  // The two witnesses' messages never share a digest for the same numbers: other types.
+  assert.notEqual(toHex(seatPassDigest(8453n, book, ev, keyId, 5, 9n)), toHex(seatPaidDigest(8453n, book, ev, keyId, 5, 9n)));
+  // The book's domain is the pool's domain with the book as verifyingContract: one stream and one book never share it.
+  assert.equal(toHex(seatBookDomainSeparator(8453n, book)), toHex(domainSeparator({ chainId: 8453n, pool: book })));
+  // Neither is the raw digest the book took before (DOM_sb-pass / DOM_sb-paid, no chain id): those are refused now.
+  const rawPass = viemKeccak(
+    encodeAbiParameters(
+      [{ type: "bytes32" }, { type: "address" }, { type: "bytes32" }, { type: "bytes32" }, { type: "uint256" }, { type: "uint48" }],
+      [viemKeccak(toBytes("receipt-pool/v1/sb-pass")), toHex(book), toHex(ev), toHex(keyId), 5n, 9],
+    ),
+  );
+  const rawPaid = viemKeccak(
+    encodeAbiParameters(
+      [{ type: "bytes32" }, { type: "address" }, { type: "bytes32" }, { type: "bytes32" }, { type: "uint32" }, { type: "uint48" }],
+      [viemKeccak(toBytes("receipt-pool/v1/sb-paid")), toHex(book), toHex(ev), toHex(keyId), 5, 9],
+    ),
+  );
+  assert.notEqual(toHex(seatPassDigest(31337n, book, ev, keyId, 5, 9n)), rawPass);
+  assert.notEqual(toHex(seatPaidDigest(31337n, book, ev, keyId, 5, 9n)), rawPaid);
+  assert.throws(() => seatPaidDigest(1n, book, ev, keyId, 2 ** 32, 1n));
+  assert.throws(() => seatPassDigest(1n, book, ev, keyId, 0, 1n << 48n));
+  assert.throws(() => seatPaidDigest(1n, book, ev, keyId, 0, 1n << 48n));
+  assert.throws(() => seatPassDigest(1n, book.slice(1), ev, keyId, 0, 1n));
+  assert.throws(() => seatPassDigest(1n << 256n, book, ev, keyId, 0, 1n));
 });
 
 test("seat book: the two P-256 preimages and their SHA-256, as the contract builds them", () => {
@@ -309,14 +382,19 @@ test("seat book: the sales fixture's event key, digests, preimages and heads agr
     ),
   );
   assert.deepEqual(eventKey, deriveEventKey(chainId, fromHex(sales.registry), fromHex(sales.account), fromHex(sales.salt)));
+  assert.equal(sales.domainSeparator, viemDomainSeparator({ domain: sbDomain(chainId, bookAt) }));
+  assert.deepEqual(sales.typehashes, {
+    SeatPass: viemKeccak(toBytes("SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)")),
+    SeatPaid: viemKeccak(toBytes("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)")),
+  });
   let fingerprint = toHex(SALES_START.fingerprint);
   let count = 0;
   let groups = 0;
   for (const p of sales.purchases) {
     const keyIdHere = fromHex(p.buyer.keyId, 32);
     assert.deepEqual(keyIdHere, seatKeyId(fromHex(p.buyer.x), fromHex(p.buyer.y)));
-    p.passDigests.forEach((d: Hex, i: number) => assert.equal(toHex(seatPassDigest(bookAt, eventKey, keyIdHere, i, BigInt(p.passesUntil))), d));
-    p.paidDigests.forEach((d: Hex, i: number) => assert.equal(toHex(seatPaidDigest(bookAt, eventKey, keyIdHere, p.seats[i], BigInt(p.paidUntil))), d));
+    p.passDigests.forEach((d: Hex, i: number) => assert.equal(viemPass(chainId, bookAt, eventKey, keyIdHere, i, BigInt(p.passesUntil)), d));
+    p.paidDigests.forEach((d: Hex, i: number) => assert.equal(viemPaid(chainId, bookAt, eventKey, keyIdHere, p.seats[i], BigInt(p.paidUntil)), d));
     assert.equal(p.reserveDigest, viemSha256(p.reservePreimage));
     assert.equal(p.buyDigest, viemSha256(p.buyPreimage));
     assert.equal(p.firstIndex, count);

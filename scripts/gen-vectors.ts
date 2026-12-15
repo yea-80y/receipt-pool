@@ -113,7 +113,10 @@ import {
   OWNER_ALLOWANCE,
   PAY_MODE,
   POSTER_KIND_PLAIN,
+  SEAT_BOOK_TYPES,
+  SEAT_BOOK_TYPEHASH,
   X25519_SMALL_ORDER_U,
+  seatBookDomainSeparator,
   checkClassTable,
   checkTermsV2,
   classOfSlot,
@@ -187,6 +190,9 @@ const DOMAIN_NAMES = [
   "sb-buy",
 ];
 
+/** The seat book's TEST address: the contract fixtures' book (scripts/gen-contract-fixtures.ts). */
+const SEAT_BOOK_TEST = testAddress("seat-book");
+
 const NOTE =
   "Receipt Pool v1 test vectors. Every key here is a TEST key derived from a public label; never use one for anything real.";
 
@@ -203,6 +209,13 @@ function constants(): J {
       typehashes: Object.fromEntries(Object.entries(TYPEHASH).map(([k, v]) => [k, h(v)])),
       testDomain: { chainId: TEST_CHAIN_ID.toString(), verifyingContract: h(TEST_POOL) },
       testDomainSeparator: h(domainSeparator(CTX)),
+      // The seat book's witnesses sign these two types under the same name and version, verifyingContract = the book.
+      seatBook: {
+        types: { ...SEAT_BOOK_TYPES },
+        typehashes: Object.fromEntries(Object.entries(SEAT_BOOK_TYPEHASH).map(([k, v]) => [k, h(v)])),
+        testDomain: { chainId: TEST_CHAIN_ID.toString(), verifyingContract: h(SEAT_BOOK_TEST) },
+        testDomainSeparator: h(seatBookDomainSeparator(TEST_CHAIN_ID, SEAT_BOOK_TEST)),
+      },
     },
     sizes: {
       entry: ENTRY_SIZE,
