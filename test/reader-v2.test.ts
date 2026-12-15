@@ -577,6 +577,11 @@ test("input that is not a stream is refused", () => {
   assert.throws(() => read([b0], { event: { ...bare, N: 2 ** 32 } }), /^Error: N /);
   assert.throws(() => read([b0], { event: { ...bare, N: 1.5 } }), /^Error: N /);
   assert.throws(() => read([b0], { event: { ...good, cancelled: 1 as unknown as boolean } }), /^Error: cancelled is/);
+  // A time that is not a bigint (a JS number compares with bigints, so only the type check stops it): refused, for a
+  // batch and for a version, also in a read that writes no checkpoint.
+  assert.throws(() => read([{ ...b0, time: 5 as unknown as bigint }]), /^Error: batch 0's time is not a whole number/);
+  assert.throws(() => read([b0], { event: { ...good, versions: [{ ...good.versions[0]!, time: 5 as unknown as bigint }] } }), /^Error: version 0's time is not a whole number/);
+  assert.equal(read([{ ...b0, time: 5n }], { event: { ...good, versions: [{ ...good.versions[0]!, time: 5n }] } }).tickets.length, 0);
   assert.throws(() => read([b0], { event: { ...good, cancelledFromBatch: -1 } }), /^Error: cancelledFromBatch/);
   assert.throws(() => read([b0], { event: { ...good, cancelledFromBatch: 0.5 } }), /^Error: cancelledFromBatch/);
   assert.throws(() => read([b0], { hints: new Set([toHex(b0.root).slice(0, -2)]) }), /hint/);
