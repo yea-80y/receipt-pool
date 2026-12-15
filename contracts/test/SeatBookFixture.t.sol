@@ -16,8 +16,9 @@ contract SeatBookFixtureTest is SeatBookBase {
     string constant KEYS = "test/fixtures/seat-key-parts.json";
     uint256 constant PAY = 0xA11CE; // the witnesses' secp256k1 test keys: the digests name no witness
     uint256 constant PASS = 0xB0B;
-    bytes32 constant DOM_PASS = keccak256("receipt-pool/v1/sb-pass");
-    bytes32 constant DOM_PAID = keccak256("receipt-pool/v1/sb-paid");
+    bytes32 constant DOMAIN_TYPEHASH = keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    bytes32 constant SEAT_PASS = keccak256("SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)");
+    bytes32 constant SEAT_PAID = keccak256("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)");
     bytes32 constant DOM_RESERVE = keccak256("receipt-pool/v1/sb-reserve");
     bytes32 constant DOM_BUY = keccak256("receipt-pool/v1/sb-buy");
 
@@ -61,6 +62,18 @@ contract SeatBookFixtureTest is SeatBookBase {
             uint8(vm.parseJsonUint(j, ".maxGroup"))
         );
         assertEq(ev, vm.parseJsonBytes32(j, ".eventKey"), "the registry's key, as the library computes it");
+        assertEq(_domain(), vm.parseJsonBytes32(j, ".domainSeparator"), "the book's EIP-712 domain, as the library computes it");
+        assertEq(SEAT_PASS, vm.parseJsonBytes32(j, ".typehashes.SeatPass"));
+        assertEq(SEAT_PAID, vm.parseJsonBytes32(j, ".typehashes.SeatPaid"));
+    }
+
+    /// The book's EIP-712 domain separator, {"Receipt Pool", "1", chainId, the book}, written from the documented formula.
+    function _domain() internal view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256("Receipt Pool"), keccak256("1"), block.chainid, address(book)));
+    }
+
+    function _typed(bytes32 structHash) internal view returns (bytes32) {
+        return keccak256(abi.encodePacked("\x19\x01", _domain(), structHash));
     }
 
     function test_sales_fixture_replays() public {
@@ -110,7 +123,7 @@ contract SeatBookFixtureTest is SeatBookBase {
         bytes32[] memory digests = vm.parseJsonBytes32Array(j, _at(i, "passDigests"));
         bytes[] memory passes = new bytes[](seats.length);
         for (uint256 k = 0; k < seats.length; k++) {
-            assertEq(digests[k], keccak256(abi.encode(DOM_PASS, address(book), ev, keyId, k, until)));
+            assertEq(digests[k], _typed(keccak256(abi.encode(SEAT_PASS, ev, keyId, k, until))));
             passes[k] = _sig(PASS, digests[k]);
         }
         bytes memory preimage = vm.parseJsonBytes(j, _at(i, "reservePreimage"));
@@ -129,7 +142,7 @@ contract SeatBookFixtureTest is SeatBookBase {
         bytes32[] memory digests = vm.parseJsonBytes32Array(j, _at(i, "paidDigests"));
         p.paid = new bytes[](p.seats.length);
         for (uint256 k = 0; k < p.seats.length; k++) {
-            assertEq(digests[k], keccak256(abi.encode(DOM_PAID, address(book), ev, keyId, p.seats[k], p.paidUntil)));
+            assertEq(digests[k], _typed(keccak256(abi.encode(SEAT_PAID, ev, keyId, p.seats[k], p.paidUntil))));
             p.paid[k] = _sig(PAY, digests[k]);
         }
     }
@@ -213,6 +226,6 @@ contract SeatBookFixtureTest is SeatBookBase {
         p.refs[0] = bytes32("ref");
         p.paidUntil = type(uint48).max;
         p.paid = new bytes[](1);
-        p.paid[0] = _sig(PAY, keccak256(abi.encode(DOM_PAID, address(book), ev, keyId, uint32(0), p.paidUntil)));
+        p.paid[0] = _sig(PAY, _typed(keccak256(abi.encode(SEAT_PAID, ev, keyId, uint32(0), p.paidUntil))));
     }
 }

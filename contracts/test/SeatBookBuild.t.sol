@@ -9,7 +9,7 @@ import {SeatBook} from "../src/SeatBook.sol";
 /// This test needs no P-256 check, so it runs under BOTH profiles. The seat book's other tests run only under the
 /// osaka profile; this pin passing under both is what shows they test the very bytes the default profile builds.
 contract SeatBookBuildTest is Test {
-    bytes32 constant SEATBOOK_INIT = 0x5ac6014124fad56b53b2f98ab7e0445238836a4ce2d70ff89488506671486726;
+    bytes32 constant SEATBOOK_INIT = 0xa494828432a0bf21fc8fdcf53f60a44bb5958136c2b263b6522742230be015f1;
 
     function test_printHash() public view {
         console.log("SeatBook init code hash (without its argument), evm version", vm.getEvmVersion());

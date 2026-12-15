@@ -56,7 +56,22 @@
       "chainId": "31337",
       "verifyingContract": "0x37db583211244824d381b7a12b066d57af5e2afc"
     },
-    "testDomainSeparator": "0xf3fb96244abbf2917252073df40856b2dc1735bc03023f61787843a92d2c23a4"
+    "testDomainSeparator": "0xf3fb96244abbf2917252073df40856b2dc1735bc03023f61787843a92d2c23a4",
+    "seatBook": {
+      "types": {
+        "SeatPass": "SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)",
+        "SeatPaid": "SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)"
+      },
+      "typehashes": {
+        "SeatPass": "0x4efe645c688a117a662513bcc97858a21d5298c9269c9e98823c210c4bc7c997",
+        "SeatPaid": "0xc30fe8214dc5b0906d677f2e6ed591c0c9cce43436fb1456dd40aa6c278f42bd"
+      },
+      "testDomain": {
+        "chainId": "31337",
+        "verifyingContract": "0x447904c1e9b6380f04e184d768c62b2f9839163e"
+      },
+      "testDomainSeparator": "0x14ddc4859e68d5c89fe10f9432e2a876cdb2971b2862cb85c75ecd5febce846f"
+    }
   },
   "sizes": {
     "entry": 160,

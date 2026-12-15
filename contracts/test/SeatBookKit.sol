@@ -15,8 +15,12 @@ abstract contract SeatBookKit is SeatBookBase {
     uint32 internal constant WINDOW = 600;
     uint32 internal constant NOTICE = WINDOW + 15 minutes;
     address internal constant ORGANISER = address(0x0A11);
+    /// The labels of the witnesses' messages before they became typed data: what a signature over the OLD digest used.
     bytes32 internal constant DOM_PASS = keccak256("receipt-pool/v1/sb-pass");
     bytes32 internal constant DOM_PAID = keccak256("receipt-pool/v1/sb-paid");
+    bytes32 internal constant DOMAIN_TYPEHASH = keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    bytes32 internal constant SEAT_PASS = keccak256("SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)");
+    bytes32 internal constant SEAT_PAID = keccak256("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)");
     bytes32 internal constant DOM_RESERVE = keccak256("receipt-pool/v1/sb-reserve");
     bytes32 internal constant DOM_BUY = keccak256("receipt-pool/v1/sb-buy");
     uint256 internal constant PAY = 0xA11CE; // the witnesses' secp256k1 test keys
@@ -54,12 +58,25 @@ abstract contract SeatBookKit is SeatBookBase {
         return SeatBook.Key(bytes32(x), bytes32(y), r, s);
     }
 
+    /// The book's EIP-712 domain separator, {"Receipt Pool", "1", chainId, at}, on the chain the test is on now.
+    function _domainOf(address at) internal view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256("Receipt Pool"), keccak256("1"), block.chainid, at));
+    }
+
+    function _typedAt(address at, bytes32 structHash) internal view returns (bytes32) {
+        return keccak256(abi.encodePacked("\x19\x01", _domainOf(at), structHash));
+    }
+
+    function _passDigest(bytes32 e, uint256 pk, uint256 i, uint48 until) internal view returns (bytes32) {
+        return _typedAt(address(book), keccak256(abi.encode(SEAT_PASS, e, _kid(pk), i, until)));
+    }
+
     function _passSig(uint256 signer, bytes32 e, uint256 pk, uint256 i, uint48 until) internal view returns (bytes memory) {
-        return _sig(signer, keccak256(abi.encode(DOM_PASS, address(book), e, _kid(pk), i, until)));
+        return _sig(signer, _passDigest(e, pk, i, until));
     }
 
     function _paidDigest(bytes32 e, uint256 pk, uint32 seat, uint48 until) internal view returns (bytes32) {
-        return keccak256(abi.encode(DOM_PAID, address(book), e, _kid(pk), seat, until));
+        return _typedAt(address(book), keccak256(abi.encode(SEAT_PAID, e, _kid(pk), seat, until)));
     }
 
     function _paidSig(uint256 signer, bytes32 e, uint256 pk, uint32 seat, uint48 until) internal view returns (bytes memory) {

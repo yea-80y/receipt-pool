@@ -1,4 +1,4 @@
-// The seat book (contracts/src/SeatBook.sol), as bytes: its four domain labels, the digests its two witnesses sign,
+// The seat book (contracts/src/SeatBook.sol), as bytes: the EIP-712 typed data its two witnesses sign, the labels and
 // the two messages a buyer's P-256 key signs, the head of an event's sales, and the key parts it refuses. A mirror
 // of the contract, so a witness, a buyer and a reader build the same bytes; the contract's tests replay fixtures
 // this file makes (scripts/gen-contract-fixtures.ts).
@@ -8,23 +8,43 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { assertLength, concat, equal, readUintBE, uintBE, type Bytes } from "./bytes.ts";
 import { DOMAIN_PREFIX, domain } from "./domains.ts";
-import { H, addr, b32, keccak256, u256, u32, u48 } from "./hash.ts";
+import { domainSeparator, typedDigest } from "./eip712.ts";
+import { H, addr, b32, keccak256, keccakString, u256, u32, u48 } from "./hash.ts";
 import { X25519_SMALL_ORDER_U } from "./x25519.ts";
 
-/** The seat book's labels. Its domain separators are keccak256 of these strings (DOM_SEAT_BOOK). */
+/**
+ * The labels of the buyer's two P-256 messages. Their domain separators are keccak256 of these strings
+ * (DOM_SEAT_BOOK). `sb-pass` and `sb-paid` labelled the witnesses' messages before those became typed data: retired,
+ * never given another meaning.
+ */
 export const SEAT_BOOK_LABELS = {
-  pass: DOMAIN_PREFIX + "sb-pass",
-  paid: DOMAIN_PREFIX + "sb-paid",
   reserve: DOMAIN_PREFIX + "sb-reserve",
   buy: DOMAIN_PREFIX + "sb-buy",
 } as const;
 
 export const DOM_SEAT_BOOK = {
-  pass: domain("sb-pass"),
-  paid: domain("sb-paid"),
   reserve: domain("sb-reserve"),
   buy: domain("sb-buy"),
 } as const;
+
+/**
+ * The witnesses' two types. They are signed in the book's own EIP-712 domain: the pool's name and version
+ * ("Receipt Pool", "1", eip712.ts), the chain id, and verifyingContract = the book.
+ */
+export const SEAT_BOOK_TYPES = {
+  SeatPass: "SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)",
+  SeatPaid: "SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)",
+} as const;
+
+export const SEAT_BOOK_TYPEHASH = {
+  SeatPass: keccakString(SEAT_BOOK_TYPES.SeatPass),
+  SeatPaid: keccakString(SEAT_BOOK_TYPES.SeatPaid),
+} as const;
+
+/** The book's EIP-712 domain separator on chain `chainId`: the pool's domain with verifyingContract = the book. */
+export function seatBookDomainSeparator(chainId: bigint, book: Bytes): Bytes {
+  return domainSeparator({ chainId, pool: book });
+}
 
 /**
  * One seat sold, as the event's head of sales covers it. `owner` and `ref` are the purchase's for that seat,
@@ -99,20 +119,30 @@ export function seatKeyId(x: Bytes, y: Bytes): Bytes {
   return H(b32(x), b32(y));
 }
 
-/**
- * What the pass witness signs (secp256k1, the raw digest) for place `place` of a reservation by key `keyId`:
- * keccak256(abi.encode(DOM_sb-pass, book, eventKey, keyId, uint256 place, uint48 passesUntil)).
- */
-export function seatPassDigest(book: Bytes, eventKey: Bytes, keyId: Bytes, place: number, passesUntil: bigint): Bytes {
-  return H(DOM_SEAT_BOOK.pass, addr(book), b32(eventKey), b32(keyId), u256(place), u48(passesUntil));
+/** hashStruct(SeatPass(eventKey, keyId, place, passesUntil)). */
+export function seatPassStructHash(eventKey: Bytes, keyId: Bytes, place: number, passesUntil: bigint): Bytes {
+  return H(SEAT_BOOK_TYPEHASH.SeatPass, b32(eventKey), b32(keyId), u256(place), u48(passesUntil));
+}
+
+/** hashStruct(SeatPaid(eventKey, keyId, seat, paidUntil)). */
+export function seatPaidStructHash(eventKey: Bytes, keyId: Bytes, seat: number, paidUntil: bigint): Bytes {
+  return H(SEAT_BOOK_TYPEHASH.SeatPaid, b32(eventKey), b32(keyId), u32(seat), u48(paidUntil));
 }
 
 /**
- * What the pay witness signs (secp256k1, the raw digest) for `seat` bought by key `keyId`:
- * keccak256(abi.encode(DOM_sb-paid, book, eventKey, keyId, uint32 seat, uint48 paidUntil)).
+ * What the pass witness signs (secp256k1, 65 bytes r || s || v) for place `place` of a reservation by key `keyId`:
+ * the EIP-712 digest of SeatPass(eventKey, keyId, place, passesUntil) in the book's domain on chain `chainId`.
  */
-export function seatPaidDigest(book: Bytes, eventKey: Bytes, keyId: Bytes, seat: number, paidUntil: bigint): Bytes {
-  return H(DOM_SEAT_BOOK.paid, addr(book), b32(eventKey), b32(keyId), u32(seat), u48(paidUntil));
+export function seatPassDigest(chainId: bigint, book: Bytes, eventKey: Bytes, keyId: Bytes, place: number, passesUntil: bigint): Bytes {
+  return typedDigest({ chainId, pool: book }, seatPassStructHash(eventKey, keyId, place, passesUntil));
+}
+
+/**
+ * What the pay witness signs (secp256k1, 65 bytes r || s || v) for `seat` bought by key `keyId`: the EIP-712 digest
+ * of SeatPaid(eventKey, keyId, seat, paidUntil) in the book's domain on chain `chainId`.
+ */
+export function seatPaidDigest(chainId: bigint, book: Bytes, eventKey: Bytes, keyId: Bytes, seat: number, paidUntil: bigint): Bytes {
+  return typedDigest({ chainId, pool: book }, seatPaidStructHash(eventKey, keyId, seat, paidUntil));
 }
 
 /** keccak256(abi.encodePacked(list)) of a Solidity array: every item is padded to a 32-byte word, as in abi.encode. */
