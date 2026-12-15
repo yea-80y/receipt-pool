@@ -564,6 +564,21 @@ test("input that is not a stream is refused", () => {
   assert.throws(() => read([b0], { event: { ...good, keys: [{ ...good.keys[0]!, fromBatch: -1 }] } }), /batch number/);
   assert.throws(() => read([b0], { event: { ...good, versions: [{ ...good.versions[0]!, fromBatch: -1 }] } }), /batch number/);
   assert.throws(() => read([b0], { event: { ...good, versions: [{ ...good.versions[0]!, fromBatch: 0.5 }] } }), /batch number/);
+  // The event's own fields too: a reader that takes them as typed would differ from one that checks them.
+  assert.throws(() => read([b0], { event: { ...good, chainId: -1n } }), /^Error: chainId/);
+  assert.throws(() => read([b0], { event: { ...good, chainId: 1n << 256n } }), /^Error: chainId/);
+  assert.throws(() => read([b0], { event: { ...good, chainId: 1 as unknown as bigint } }), /^Error: chainId/);
+  assert.equal(read([b0], { event: { ...good, chainId: (1n << 256n) - 1n } }).tickets.length, 0);
+  // N alone: the only version is unsupported (empty terms read as schema 0), so no class table is checked against N.
+  const bare = { ...good, versions: [{ ...good.versions[0]!, terms: new Uint8Array(0) }] };
+  assert.equal(read([b0], { event: bare }).eventUnsupportedFrom, 0);
+  assert.equal(read([b0], { event: { ...bare, N: 2 ** 32 - 1 } }).eventUnsupportedFrom, 0);
+  assert.throws(() => read([b0], { event: { ...bare, N: 0 } }), /^Error: N /);
+  assert.throws(() => read([b0], { event: { ...bare, N: 2 ** 32 } }), /^Error: N /);
+  assert.throws(() => read([b0], { event: { ...bare, N: 1.5 } }), /^Error: N /);
+  assert.throws(() => read([b0], { event: { ...good, cancelled: 1 as unknown as boolean } }), /^Error: cancelled is/);
+  assert.throws(() => read([b0], { event: { ...good, cancelledFromBatch: -1 } }), /^Error: cancelledFromBatch/);
+  assert.throws(() => read([b0], { event: { ...good, cancelledFromBatch: 0.5 } }), /^Error: cancelledFromBatch/);
   assert.throws(() => read([b0], { hints: new Set([toHex(b0.root).slice(0, -2)]) }), /hint/);
   assert.throws(() => read([b0], { hints: new Set([toHex(b0.root).toUpperCase()]) }), /hint/);
   assert.equal(read([b0], { hints: new Set([toHex(b0.root)]) }).tried, 0);

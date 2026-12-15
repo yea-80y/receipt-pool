@@ -412,11 +412,17 @@ class _Read:
         resume takes: batches from the state's count, sales after the state's (the resume's check 2)."""
         ev = inp["event"]
         self.chain_id = _uint(ev["chainId"], "chainId")
+        if self.chain_id >= 1 << 256:
+            raise InputError("chainId is not a whole number below 2^256")
         self.pool = _sized(ev["pool"], 20, "pool")
         self.event_key = _sized(ev["eventKey"], 32, "eventKey")
         self.n_slots = _whole(ev["N"], "N")
+        if not 1 <= self.n_slots <= 0xFFFFFFFF:
+            raise InputError("N is not a whole number from 1 to 2^32 - 1")
         self.root = _sized(ev["root"], 32, "the class root")
-        self.cancelled = bool(ev["cancelled"])
+        if not isinstance(ev["cancelled"], bool):
+            raise InputError("cancelled is not true or false")
+        self.cancelled = ev["cancelled"]
         self.cancelled_from_batch = _whole(ev["cancelledFromBatch"], "cancelledFromBatch")
         self.separator = domain_separator(self.chain_id, self.pool)
         self.count = _whole(inp["count"], "count")

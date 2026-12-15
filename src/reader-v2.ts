@@ -391,6 +391,12 @@ function validateInput(input: ReadInputV2, from: ReaderStateV2 | null): void {
   assertLength(event.root, 32, "root");
   assertLength(event.pool, 20, "pool");
   assertLength(input.claimSecret, 32, "claim secret");
+  if (typeof event.chainId !== "bigint" || event.chainId < 0n || event.chainId >= 1n << 256n) {
+    throw new Error("chainId is not a whole number below 2^256");
+  }
+  if (!Number.isInteger(event.N) || event.N < 1 || event.N > 0xffffffff) throw new Error("N is not a whole number from 1 to 2^32 - 1");
+  if (typeof event.cancelled !== "boolean") throw new Error("cancelled is not true or false");
+  if (!Number.isInteger(event.cancelledFromBatch) || event.cancelledFromBatch < 0) throw new Error("cancelledFromBatch is not a batch number");
   if (!Number.isInteger(count) || count < 0) throw new Error("count is not a whole number");
   if (event.versions.length === 0) throw new Error("the event has no version");
   // Every batch number is a whole number of 0 or more and every fixed-size field has its size: an input that is

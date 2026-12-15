@@ -21,7 +21,12 @@
     "hc-key": "0x3544d7667da1a5a80d7e03c9e2cd16494767b2408f6d5a1178ad48efb563607e",
     "hc-ks": "0xb71290db8f0fe3605e85000154bb2f53913233fc077902b88895d0c82ec92595",
     "hc-mac": "0xd52c9c0b34af0fc435ace601c66634f4e841ca4ee785d078ece372ad22106278",
-    "hc-secret": "0x550abedb52bc6dc5aa5dfadefa900084eb7bf4382955af14a0c75bb4011d6142"
+    "hc-secret": "0x550abedb52bc6dc5aa5dfadefa900084eb7bf4382955af14a0c75bb4011d6142",
+    "sb-secret": "0x17ec0b8ab2f161aba9b97eb345d57870f1ea4c8039097e864990d6928cf67439",
+    "sb-pass": "0x7894e34c23c3242f91c2238fc1795ca85b0e911324c7562bce02baddf750288f",
+    "sb-paid": "0xed046bce3bda2078b40275519b6d5363cbd40b1005efb6ba19aa13eb75a1eec6",
+    "sb-reserve": "0x295cad4374853f8e42b010018e20fbec5cf328242234a117509f650be9902c2d",
+    "sb-buy": "0x81a05d31f5d1d73874fc9686dc021eb0e28bb48c47c3fdbe8cd43a735390b2d7"
   },
   "RETURN": "0x97737585ff200596a8d1118c78388eee918db445",
   "eip712": {
@@ -86,8 +91,17 @@
     "GIFT": 2
   },
   "payModes": {
-    "till": 0
+    "till": 0,
+    "hiddenClaim": 1,
+    "seatBook": 2
   },
+  "claimKeyTypes": {
+    "x25519": 1
+  },
+  "posterKinds": {
+    "plain": 0
+  },
+  "ownerAllowance": 2,
   "scopes": {
     "VOID": 1,
     "REISSUE": 2,

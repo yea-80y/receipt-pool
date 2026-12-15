@@ -110,6 +110,9 @@ import {
   uintBE,
   utf8,
   CLAIM_KEY_X25519,
+  OWNER_ALLOWANCE,
+  PAY_MODE,
+  POSTER_KIND_PLAIN,
   X25519_SMALL_ORDER_U,
   checkClassTable,
   checkTermsV2,
@@ -177,6 +180,11 @@ const DOMAIN_NAMES = [
   "hc-ks",
   "hc-mac",
   "hc-secret",
+  "sb-secret",
+  "sb-pass",
+  "sb-paid",
+  "sb-reserve",
+  "sb-buy",
 ];
 
 const NOTE =
@@ -216,7 +224,10 @@ function constants(): J {
     kinds: { ...KIND },
     flags: { locked: FLAG_LOCKED, reservedMask: FLAGS_RESERVED_MASK },
     moveModes: { ...MOVE_MODE },
-    payModes: { till: PAY_MODE_TILL },
+    payModes: { till: PAY_MODE_TILL, hiddenClaim: PAY_MODE.HIDDEN_CLAIM, seatBook: PAY_MODE.SEAT_BOOK },
+    claimKeyTypes: { x25519: CLAIM_KEY_X25519 },
+    posterKinds: { plain: POSTER_KIND_PLAIN },
+    ownerAllowance: OWNER_ALLOWANCE,
     scopes: { ...SCOPE, reservedMask: SCOPES_RESERVED_MASK },
     delegateMaxSeconds: DELEGATE_MAX_SECONDS.toString(),
     stampOffset: STAMP_OFFSET,

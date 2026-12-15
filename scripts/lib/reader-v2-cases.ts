@@ -1164,6 +1164,14 @@ function baseJson(name: string, covered: boolean): any {
   return readInputV2ToJson(w.input(covered ? { covered: [] } : {}));
 }
 
+/** The base input with its one version's terms emptied (schema 0, unsupported) and the given N. */
+function unsupportedWithN(name: string, N: number): any {
+  const j = baseJson(name, true);
+  j.event.versions = [{ ...j.event.versions[0], terms: "0x" }];
+  j.event.N = N;
+  return j;
+}
+
 const baseThrowCases: ThrowCase[] = [
   { name: "refuse/count-negative", about: "count -1", input: () => ({ ...baseJson("refuse/1", true), count: -1, batches: [] }) },
   { name: "refuse/count-fraction", about: "count 2.5", input: () => ({ ...baseJson("refuse/2", true), count: 2.5, batches: [] }) },
@@ -1194,6 +1202,35 @@ const baseThrowCases: ThrowCase[] = [
   { name: "refuse/version-from-negative", about: "a version from batch -1", input: () => { const j = baseJson("refuse/17", true); j.event.versions[0].fromBatch = -1; return j; } },
   { name: "refuse/version-from-fraction", about: "a version from batch 0.5", input: () => { const j = baseJson("refuse/18", true); j.event.versions[0].fromBatch = 0.5; return j; } },
   { name: "refuse/hint-length", about: "a hint of 31 bytes", input: () => { const j = baseJson("refuse/19", false); j.hints = [j.batches[0].root.slice(0, -2)]; return j; } },
+  { name: "refuse/chain-id-negative", about: "chainId -1", reason: /^chainId/, input: () => { const j = baseJson("refuse/20", true); j.event.chainId = "-1"; return j; } },
+  {
+    name: "refuse/chain-id-too-wide",
+    about: "chainId 2^256: the domain carries it as a uint256",
+    reason: /^chainId/,
+    input: () => { const j = baseJson("refuse/21", true); j.event.chainId = (1n << 256n).toString(); return j; },
+  },
+  // N alone: the only version is unsupported (empty terms read as schema 0), so no class table is checked against N.
+  { name: "refuse/n-zero", about: "N 0: an event has at least one slot", reason: /^N /, input: () => unsupportedWithN("refuse/22", 0) },
+  { name: "refuse/n-too-wide", about: "N 2^32: a slot number is a uint32", reason: /^N /, input: () => unsupportedWithN("refuse/23", 2 ** 32) },
+  { name: "refuse/n-fraction", about: "N 1.5", reason: /^N /, input: () => unsupportedWithN("refuse/24", 1.5) },
+  {
+    name: "refuse/cancelled-not-boolean",
+    about: "cancelled 1 (not true or false)",
+    reason: /^cancelled is/,
+    input: () => { const j = baseJson("refuse/25", true); j.event.cancelled = 1; return j; },
+  },
+  {
+    name: "refuse/cancelled-from-negative",
+    about: "cancelledFromBatch -1",
+    reason: /^cancelledFromBatch/,
+    input: () => { const j = baseJson("refuse/26", true); j.event.cancelledFromBatch = -1; return j; },
+  },
+  {
+    name: "refuse/cancelled-from-fraction",
+    about: "cancelledFromBatch 0.5",
+    reason: /^cancelledFromBatch/,
+    input: () => { const j = baseJson("refuse/27", true); j.event.cancelledFromBatch = 0.5; return j; },
+  },
   { name: "refuse/gap", about: "covered null and batch 1 not given", input: () => { const j = baseJson("refuse/9", false); j.batches = [j.batches[0], j.batches[2]]; return j; } },
   { name: "refuse/short", about: "covered null and the last batch not given", input: () => { const j = baseJson("refuse/10", false); j.batches = j.batches.slice(0, 2); return j; } },
 ];
@@ -1228,8 +1265,12 @@ export function readerV2(): J {
     let threw = false;
     try {
       readEventV2(readInputV2FromJson(input));
-    } catch {
+    } catch (e) {
       threw = true;
+      const message = e instanceof Error ? e.message : String(e);
+      if (c.reason !== undefined && !c.reason.test(message)) {
+        throw new Error(`reader-v2 refusal ${c.name}: refused for another reason: ${message}`);
+      }
     }
     if (!threw) throw new Error(`reader-v2 refusal ${c.name}: the reader did not refuse it`);
     return { name: c.name, about: c.about, input };

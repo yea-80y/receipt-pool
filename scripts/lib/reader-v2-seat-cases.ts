@@ -34,6 +34,8 @@ export interface ThrowCase {
   name: string;
   about: string;
   input: () => J;
+  /** This reader's refusal must match it, so the case breaks the clause it names and not another one. */
+  reason?: RegExp;
 }
 export class CaseFailure extends Error {}
 export function expect(ok: boolean, what: string): void {

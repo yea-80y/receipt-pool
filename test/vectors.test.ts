@@ -7,7 +7,12 @@ import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  CLAIM_KEY_X25519,
   DOM,
+  DOM_SEAT_BOOK,
+  OWNER_ALLOWANCE,
+  PAY_MODE,
+  POSTER_KIND_PLAIN,
   RETURN_ADDRESS,
   TYPEHASH,
   accChain,
@@ -107,6 +112,16 @@ test("constants", () => {
   const v = load("constants.json");
   for (const [name, value] of Object.entries(v.domains)) assert.equal(h(domain(name)), value, name);
   assert.equal(h(DOM.tag), v.domains.tag);
+  // Schema 2: the seat book's labels and the terms' numbered rooms are the library's own.
+  assert.equal(h(DOM.sbSecret), v.domains["sb-secret"]);
+  for (const k of ["pass", "paid", "reserve", "buy"] as const) assert.equal(h(DOM_SEAT_BOOK[k]), v.domains[`sb-${k}`], k);
+  assert.deepEqual(
+    { hiddenClaim: v.payModes.hiddenClaim, seatBook: v.payModes.seatBook },
+    { hiddenClaim: PAY_MODE.HIDDEN_CLAIM, seatBook: PAY_MODE.SEAT_BOOK },
+  );
+  assert.equal(v.claimKeyTypes.x25519, CLAIM_KEY_X25519);
+  assert.equal(v.posterKinds.plain, POSTER_KIND_PLAIN);
+  assert.equal(v.ownerAllowance, OWNER_ALLOWANCE);
   assert.equal(h(RETURN_ADDRESS), v.RETURN);
   for (const [name, value] of Object.entries(v.eip712.typehashes)) {
     assert.equal(h(TYPEHASH[name as keyof typeof TYPEHASH]), value, name);

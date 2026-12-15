@@ -6,8 +6,7 @@ schema 2 reader reads a schema 1 version as unsupported (§4.15); its text is in
 Numbers marked (P) are proposed and freeze with the test vectors in this repository; the contracts freeze at their
 first deployment (immutable, no admin). The seat book (§5.4) is a DRAFT: specified as built, it freezes after review.
 Sections marked *informative* describe practice; the rest is normative. Practice marked *(not yet built)* has no
-implementation in this repository. A bracketed `[CHECK: ...]` marks a clause written as the code does it where an
-earlier design text said otherwise: it is to be confirmed before anything freezes.
+implementation in this repository.
 
 ## 1. What it is
 
@@ -85,8 +84,8 @@ hash and every signature names both.
 Domain names: `event-key`, `tag`, `org-tag`, `body-key`, `body-iv`, `body-ks`, `stamp-tag`, `stamp-key`, `stamp-ks`,
 `class-root`, `claim-key`, `hc-key`, `hc-ks`, `hc-mac`, `hc-secret`, `sb-secret`, and the seat book's `sb-pass`,
 `sb-paid`, `sb-reserve`, `sb-buy`. Schema 1's `slot-secret`, `slot-hash`, `leaf`, `pad` and `node` are not used and
-are never given another meaning. Vectors: `constants.json` (all but `sb-secret` and the seat book's labels, which
-§5.4 and `seat-secret.json` give).
+are never given another meaning. Vectors: `constants.json` (every name above, with schema 2's pay modes, claim-key
+type, poster kind and the allowance A of §6.4).
 
 ### 4.2 Event key and k_E
 
@@ -313,8 +312,8 @@ Terms are the bytes of `abi.encode(t)` for ONE argument t of type TermsV2, so th
    has payMode 2                                                                    -> INVALID
 6. otherwise                                                                        -> VALID
 ```
-[CHECK: an earlier design text required a 33-byte claim key not of small order only "whenever a class has payMode 1
-or 2"; the code refuses a malformed non-empty claim key in every version.] A VALID version's classes whose payMode
+A claim key of a known type is well formed in every version that has one, whether or not a class uses it: a reader
+never keeps a malformed key on the chance that no class needs it. A VALID version's classes whose payMode
 is not 1 or 2 are unsupported classes (§4.15). Nothing in metaRef, modules or orderKey is read by the reader rule.
 Fields the registry holds (eventKey, N, R_E) are never repeated in the terms. Because every VALID version's class
 table and seat book must give R_E, no version can move a slot to another class or name another seat book.
@@ -618,10 +617,9 @@ before it or not below count; whose root is not 32 bytes or poster not 20; with 
 whole number >= 0, is below the blockNumber of the batch before it (equal is allowed) or is above atBlock. A covered
 key not 20 bytes. With covered none: the batches with index >= `from` (§6.10) not exactly `from` .. count - 1
 (batches below `from` may be given and are not judged). With `seats`, the refusals of §6.7. A resumed read adds the
-refusals of §6.11 check 2. The event's chainId, N and cancelledFromBatch are taken as the registry gives them (N from
-1 to 2^32 - 1). [CHECK: the second reader also refuses a chainId, N or cancelledFromBatch that is not a whole number
->= 0; this library's reader takes them as typed and refuses an N out of range only where it checks a class table; no
-vector gives such a value.] Vectors: `reader-v2.json` `refused`.
+refusals of §6.11 check 2. The event's own fields: chainId not a whole number below 2^256; N not a whole number from
+1 to 2^32 - 1 (refused even when no version's class table is checked against it); cancelled not true or false;
+cancelledFromBatch not a whole number >= 0. Vectors: `reader-v2.json` `refused`.
 
 ### 6.3 Versions: verdicts, stops, unsupported
 
@@ -831,7 +829,8 @@ other field is the rule. A start beyond count is not an error: nothing is read.
 Part of the reader rule: a door may run on another implementation than the one that wrote its checkpoint's content.
 The bytes and their sealing are each implementation's own (§7.8 is this library's); a door that cannot read another
 maker's file reads from the start, which costs time, never correctness. A resumed read gives exactly what a full read
-of the whole input gives, except `applied` (its own batches only), `tried` (its own count) and `from`.
+of the whole input gives, except `applied` (its own batches only), `tried` (its own count), `from`, and the coverage
+fields `needPosters` and `uncoveredFrom`, which can be tighter (see Then, below).
 ```
 State.      Written as `resume` only by a read that is settled, has evaluatedTo = count, has start <= count, and has
             no sale with verdict not-read. Fields:
@@ -949,8 +948,9 @@ state         otherwise: its state (unclaimed when it has no ticket), with
                 deadSeat  = a sale of the slot has a final verdict other than ticket and other-book: the book sells a
                             seat once, so nothing can still land for it.
 ```
-[CHECK: an earlier design text made every final verdict but ticket a dead seat; the code leaves out other-book, a
-verdict about the input (sales of another book), not about the seat.]
+`other-book` is left out because it says something about the input, not the seat. Every VALID version names the
+event's one book (the class root fixes it), so a sale judged other-book came from another book's list, and the
+event's own book may still sell that seat.
 
 ### 7.4 Changes the pass does not pin
 
