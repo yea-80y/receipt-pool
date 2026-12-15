@@ -613,10 +613,10 @@ An input that is not what its type says is refused, never read some other way, s
 Refused: pool not 20 bytes; eventKey, root or claimSecret not 32; count not a whole number >= 0; no version; a
 version's or a key's fromBatch not a whole number >= 0, or below the one before it; an account key not 20 bytes; a
 hint not a 32-byte tag; atBlock not a whole number >= 0; a batch's time, or a version's time, not a whole number from
-0 to 2^256 - 1 (also when nothing in the read would encode it). A batch whose index is not a whole number, not above the index
-before it or not below count; whose root is not 32 bytes or poster not 20; with no blockNumber, or one that is not a
-whole number >= 0, is below the blockNumber of the batch before it (equal is allowed) or is above atBlock. A covered
-key not 20 bytes. With covered none: the batches with index >= `from` (§6.10) not exactly `from` .. count - 1
+0 to 2^256 - 1 (also when nothing in the read would encode it). A batch whose index is not a whole number, not above
+the index before it or not below count; whose root is not 32 bytes or poster not 20; with no blockNumber, or one that
+is not a whole number >= 0, is below the blockNumber of the batch before it (equal is allowed) or is above atBlock. A
+covered key not 20 bytes. With covered none: the batches with index >= `from` (§6.10) not exactly `from` .. count - 1
 (batches below `from` may be given and are not judged). With `seats`, the refusals of §6.7. A resumed read adds the
 refusals of §6.11 check 2. The event's own fields: chainId not a whole number below 2^256; N not a whole number from
 1 to 2^32 - 1 (refused even when no version's class table is checked against it); cancelled not true or false;
