@@ -9,7 +9,7 @@ durations in seconds, schema numbers, secp256k1 scalars) are decimal strings; sm
 
 | File | What it pins |
 |---|---|
-| `constants.json` | domain hashes, `RETURN`, EIP-712 type hashes and a domain separator, sizes, enum numbers |
+| `constants.json` | domain hashes, `RETURN`, EIP-712 type hashes and a domain separator (and, under `eip712.seatBook`, the seat book witnesses' two types in the book's own domain), sizes, enum numbers |
 | `derivations.json` | event key, slot secrets, slotHash, leaves, pad leaves, root, every slot path, holder and organiser tags, the leaf list, tree depth at the edges (N = 1, 2, 3, 4, 5, 8, 9, 1024, 1025, 65536, 2^32 - 1); one slot's class id uses all four bytes and its attrs bytes 4-31 are not zero |
 | `entries.json` | one entry of each kind: struct hash, digest, signature, plaintext, body key, iv, keystream, the 160 bytes |
 | `signatures.json` | the strict signature rule: valid, both parities, s at n/2 and n/2 + 1, r = 0 / n / n + 1 / off the curve, and so on (`recovered: null` = refused) |
