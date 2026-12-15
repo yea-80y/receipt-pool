@@ -87,7 +87,10 @@ export interface ReadInputV2 {
   covered: Bytes[] | null;
   /** The secret half of the event's claim key. */
   claimSecret: Bytes;
-  /** Hex tags to try as first claims; null = try every entry of every batch of a poster (the settling search). */
+  /**
+   * Hex tags to try as first claims; null = try every entry of every batch of a poster (the settling search). A
+   * resumed read takes none.
+   */
   hints: Set<string> | null;
   /**
    * The seat book's sales, or null when they were not read. An event with a seat-book class needs them: without,
@@ -383,7 +386,7 @@ export function applyRuleV2(st: SlotState, c: Candidate, ctx: RuleContext): { st
 /**
  * Refuses an input that is not what its type says, so two readers cannot differ on it. With a checkpoint (`from`,
  * already checked by `checkStateShape`), also what the resumed read may be given: batches from its count on and
- * sales from its sale count on, all in blocks after its block.
+ * sales from its sale count on, all in blocks after its block; and no hints.
  */
 function validateInput(input: ReadInputV2, from: ReaderStateV2 | null): void {
   const { event, count, batches } = input;
@@ -415,6 +418,9 @@ function validateInput(input: ReadInputV2, from: ReaderStateV2 | null): void {
   }
   if (input.hints !== null) {
     for (const h of input.hints) if (!/^0x[0-9a-f]{64}$/.test(h)) throw new Error("a hint is not a 32-byte tag in lower-case hex");
+    // A state holds every claim a full search found below its count; with hints, a full read would not have tried
+    // them, so a resumed read with hints could give what no full read of the same input gives.
+    if (from !== null) throw new Error("a resumed read takes no hints");
   }
   const blockNumber = (n: bigint, what: string) => {
     if (typeof n !== "bigint" || n < 0n) throw new Error(`${what} is not a block number`);
@@ -563,12 +569,18 @@ function checkStateShape(s: ReaderStateV2): void {
 
   let slotBefore = -1;
   const ticketSlots = new Set<number>();
+  const secrets = new Set<string>();
   for (const t of s.tickets) {
     if (!u32(t.slot) || t.slot <= slotBefore || t.slot >= s.N) bad("ticket slots: not ascending, or outside the event");
     slotBefore = t.slot;
     ticketSlots.add(t.slot);
     const what = `ticket ${t.slot}`;
     if (!u32(t.classId) || !bytes(t.secret, 32) || !bytes(t.claimTag, 32) || !bytes(t.ref, 32) || isZero(t.ref)) bad(what);
+    // A ticket's secret hashes in its slot (§4.7), so no read gives two tickets one secret; held, they would await the
+    // same tags, and readers that index tickets by tag would part ways on which one an entry is for.
+    const secret = toHex(t.secret);
+    if (secrets.has(secret)) bad(`${what}'s secret, the secret of an earlier ticket`);
+    secrets.add(secret);
     const sale = saleOf.get(t.slot);
     if (t.saleBlock === null) {
       // A hidden claim: found in a batch the read judged, at one of its places; its slot was not sold by the book.
@@ -607,6 +619,8 @@ function checkContradictions(input: ReadInputV2, s: ReaderStateV2, claimPublic: 
   if (!equal(s.claimKey, claimPublic)) throw new CheckpointMismatch("it was read with another claim key");
   if (input.count < c) throw new CheckpointMismatch("the stream holds fewer batches than it");
   if (input.atBlock < s.atBlock) throw new CheckpointMismatch("this read is of an earlier block than it");
+  // A block has one count.
+  if (input.atBlock === s.atBlock && input.count > c) throw new CheckpointMismatch("the stream holds more batches than it at its own block");
   // What it holds of the registry is a prefix of what the read is given, field by field: anything after was
   // registered after it, so starts at its count or later.
   if (ev.versions.length < s.versions.length) throw new CheckpointMismatch("a version it holds is gone");

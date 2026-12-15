@@ -345,6 +345,7 @@ def _load_checkpoint(st) -> Checkpoint:
         sold[slot] = block if verdict == "ticket" else None
 
     tickets = []
+    secrets = set()
     for x in _listed(st["tickets"], "tickets"):
         slot = _whole(x["slot"], "a ticket's slot")
         if slot >= n_slots:
@@ -353,6 +354,10 @@ def _load_checkpoint(st) -> Checkpoint:
             _bad("tickets not in ascending slot order")
         class_id = _u32(x["classId"], "a ticket's classId")
         secret = _sized(x["secret"], 32, "a ticket's secret")
+        # A secret hashes in its slot, so no read gives two tickets one: they would await the same tags.
+        if secret in secrets:
+            _bad("a ticket's secret is the secret of an earlier ticket")
+        secrets.add(secret)
         claim_tag = _sized(x["claimTag"], 32, "a ticket's claimTag")
         ref = _sized(x["ref"], 32, "a ticket's ref")
         if ref == ZERO32:
@@ -480,6 +485,10 @@ class _Read:
                 raise InputError(f"need every batch {first}..{self.count - 1}")
         hints = inp.get("hints")
         self.hints = None if hints is None else {_sized(t, 32, "hint") for t in hints}
+        # A state holds what the full search found below its count; a read with hints does not search in full, so its
+        # resume would give what no full read with those hints gives.
+        if cp is not None and self.hints is not None:
+            raise InputError("a resumed read takes no hints")
         self.claim_secret = _sized(inp["claimSecret"], 32, "the claim secret")
         self.book = None
         self.version_blocks = [None] * len(self.versions)
@@ -612,6 +621,8 @@ class _Read:
             self.contradict("count", "count is below the state's")
         if self.at_block < cp.at_block:
             self.contradict("atBlock", "atBlock is below the state's")
+        if self.at_block == cp.at_block and self.count > cp.count:
+            self.contradict("countAtBlock", "count is above the state's at the state's own block")  # a block has one count
 
         if len(self.versions) < len(cp.versions):
             self.contradict("versions", "a version the state holds is not in the input")

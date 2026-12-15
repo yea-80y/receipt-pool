@@ -448,6 +448,22 @@ export const resumeRefusals: ResumeRefusal[] = [
     message: /every batch/,
     build: seated(4n, false, (s, x) => x.batches.splice(1, 1)),
   },
+  // Hints given, each well formed, so that a reader without the clause reads the input (and its result differs from
+  // a full read with the same hints: the state holds claims a read with hints never tries).
+  {
+    name: "resume-refuse/input-hints",
+    about: "hints given: one well-formed tag that is no claim; a resumed read takes none",
+    outcome: "refused",
+    message: /^a resumed read takes no hints$/,
+    build: seated(4n, false, (s, x) => (x.hints = [hex(testBytes32("resume/hint"))])),
+  },
+  {
+    name: "resume-refuse/input-hints-empty",
+    about: "hints given as an empty set: given all the same (an empty set is not none)",
+    outcome: "refused",
+    message: /^a resumed read takes no hints$/,
+    build: seated(4n, false, (s, x) => (x.hints = [])),
+  },
   // Contradictions: another event, another claim key, an earlier point.
   contradiction("chain-id", "the state is of another chain", /another event/, seated(4n, false, (s) => (s.chainId = "1"))),
   contradiction("pool", "the state is of another pool", /another event/, seated(4n, false, (s) => (s.pool = hex(testBytes32("resume/pool").slice(12))))),
@@ -457,6 +473,18 @@ export const resumeRefusals: ResumeRefusal[] = [
   contradiction("claim-key", "the claim secret's public key is not the state's", /another claim key/, seated(4n, false, (s, x) => (x.claimSecret = OTHER_SECRET()))),
   contradiction("fewer-batches", "count below the state's", /fewer batches/, sameBlock((s, x) => (x.count = s.count - 1))),
   contradiction("earlier-block", "atBlock below the state's", /earlier block/, sameBlock((s, x) => (x.atBlock = "3"))),
+  // At the state's own block, one batch more and none of it given (a covered list, so none need be): every other clause
+  // holds, so a reader without this one reads it.
+  contradiction(
+    "same-block-more-batches",
+    "atBlock equal to the state's and count one above its: a block has one count",
+    /^checkpoint does not match: the stream holds more batches than it at its own block$/,
+    sameBlock((s, x) => {
+      x.count = s.count + 1;
+      x.covered = [];
+      x.batches = [];
+    }),
+  ),
   // Contradictions: the registry.
   contradiction("version-gone", "a version the state holds is not in the input", /version it holds is gone/, seated(7n, false, (s, x) => {
     x.event.versions = [x.event.versions[0]];
@@ -706,6 +734,12 @@ export const resumeRefusals: ResumeRefusal[] = [
     x.event.N = 2 ** 32;
   }),
   mirrored("void-owned", "a void ticket (v 0, flags 0, no misses) with an owner", "ticket 12's state", 9n, (s) => (ticket(s, SEAT.hidden4).state.owner = hex(A.addr))),
+  // The second and the fourth ticket, so that neither is the first and the two are not next to each other; at the
+  // life's end, with nothing after the state, so a reader without the clause reads it without judging an entry.
+  mirrored("secret-twice", "two tickets of one secret (seats 1 and 14), nothing to mirror", "ticket 14's secret, the secret of an earlier ticket", 9n, (s) => {
+    if (s.tickets.map((t: any) => t.slot).join() !== [SEAT.seat, SEAT.seat2, SEAT.hidden4, SEAT.five].join()) throw new Error("the premise: four tickets");
+    ticket(s, SEAT.five).secret = ticket(s, SEAT.seat2).secret;
+  }),
   // Each on a sale with no ticket, added after the state's: no other clause is broken.
   ...(
     [
