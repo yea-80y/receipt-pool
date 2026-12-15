@@ -82,10 +82,11 @@ are uint32. A stream is named by chain id AND address: one build has one address
 hash and every signature names both.
 
 Domain names: `event-key`, `tag`, `org-tag`, `body-key`, `body-iv`, `body-ks`, `stamp-tag`, `stamp-key`, `stamp-ks`,
-`class-root`, `claim-key`, `hc-key`, `hc-ks`, `hc-mac`, `hc-secret`, `sb-secret`, and the seat book's `sb-pass`,
-`sb-paid`, `sb-reserve`, `sb-buy`. Schema 1's `slot-secret`, `slot-hash`, `leaf`, `pad` and `node` are not used and
-are never given another meaning. Vectors: `constants.json` (every name above, with schema 2's pay modes, claim-key
-type, poster kind and the allowance A of §6.4).
+`class-root`, `claim-key`, `hc-key`, `hc-ks`, `hc-mac`, `hc-secret`, `sb-secret`, and the seat book's `sb-reserve`,
+`sb-buy`. Schema 1's `slot-secret`, `slot-hash`, `leaf`, `pad` and `node`, and the seat book's `sb-pass` and `sb-paid`
+(its witnesses' messages before they became typed data, §5.4), are not used and are never given another meaning.
+Vectors: `constants.json` (every name above, with schema 2's pay modes, claim-key type, poster kind and the allowance
+A of §6.4).
 
 ### 4.2 Event key and k_E
 
@@ -213,6 +214,9 @@ Refuse(bytes32 eventKey,uint32 slot,uint32 epoch)
         channel; it can only refuse.
 Post(bytes32 root,uint48 deadline,uint48 seq)                        a poster (§5.1).
 ```
+The seat book's witnesses sign `SeatPass` and `SeatPaid` under the same name and version with verifyingContract = the
+book (§5.4); the contract checks those, under its own rule.
+
 **Signature rule** for every signature a reader or a door checks: EIP-2098 compact, 64 bytes `r || yParityAndS`;
 s = yParityAndS with bit 255 cleared, yParity = bit 255. Valid only if 1 <= r <= n - 1, 1 <= s <= floor(n / 2)
 (n = the secp256k1 group order) and the recovered address is non-zero. Vectors: `signatures.json`,
@@ -453,11 +457,19 @@ which seat a buyer took; it cannot move, take or resell one.
 `staticcall(0x100, digest || r || s || x || y)` must return 32 bytes equal to 1. On a chain without it every
 `reserve` and `buy` fails with BadSignature.
 
-**Constants.** `MIN_NOTICE` = 900 seconds. Labels: `DOM_sb-pass` =
-0x7894e34c23c3242f91c2238fc1795ca85b0e911324c7562bce02baddf750288f, `DOM_sb-paid` =
-0xed046bce3bda2078b40275519b6d5363cbd40b1005efb6ba19aa13eb75a1eec6, `DOM_sb-reserve` =
+**Constants.** `MIN_NOTICE` = 900 seconds. Labels: `DOM_sb-reserve` =
 0x295cad4374853f8e42b010018e20fbec5cf328242234a117509f650be9902c2d, `DOM_sb-buy` =
-0x81a05d31f5d1d73874fc9686dc021eb0e28bb48c47c3fdbe8cd43a735390b2d7.
+0x81a05d31f5d1d73874fc9686dc021eb0e28bb48c47c3fdbe8cd43a735390b2d7. The witnesses' EIP-712 domain is
+`{name "Receipt Pool", version "1", chainId, verifyingContract = the book}`, chainId = `block.chainid` at the call
+(the separator is built at each call, never cached, so a signature for one chain works on no other, also after a fork
+that keeps the book's address); digest = `keccak256(0x1901 || domainSeparator || hashStruct)` (§4.10). Types:
+```
+SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)
+         typehash 0x4efe645c688a117a662513bcc97858a21d5298c9269c9e98823c210c4bc7c997
+SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)
+         typehash 0xc30fe8214dc5b0906d677f2e6ed591c0c9cce43436fb1456dd40aa6c278f42bd
+```
+Vectors: `constants.json` (`eip712.seatBook`), `contracts/test/fixtures/seat-sales.json`.
 
 **Keys.** A buyer's key is (x, y), a P-256 public key; `keyId = keccak256(abi.encode(x, y))`; its holder is the low
 160 bits of keyId. A call carries `Key = (x, y, r, s)`: the key and its signature. The key signs the preimages below
@@ -480,9 +492,9 @@ Covered by `contracts/test/fixtures/seat-sales.json`.
 
 **Digests.**
 ```
-pass     keccak256(abi.encode(DOM_sb-pass, book, eventKey, keyId, uint256 i, uint48 passesUntil))
+pass     the typed-data digest of SeatPass(eventKey, keyId, place = i, passesUntil) in the book's domain
          i = the place in the group; a 65-byte (r, s, v) secp256k1 signature by passWitness
-paid     keccak256(abi.encode(DOM_sb-paid, book, eventKey, keyId, uint32 seat, uint48 paidUntil))
+paid     the typed-data digest of SeatPaid(eventKey, keyId, seat, paidUntil) in the book's domain
          a 65-byte (r, s, v) secp256k1 signature by payWitness
 reserve  preimage abi.encode(DOM_sb-reserve, uint256 chainId, book, eventKey, keccak256(seats))
 buy      preimage abi.encode(DOM_sb-buy, uint256 chainId, book, eventKey, keccak256(seats), keccak256(owners),
@@ -575,6 +587,24 @@ proven only by their fold: take the head at a finalised block from a trusted sou
 any source (`soldBlocks` says which blocks hold them; it is only a pointer); order the purchases by firstIndex; they
 must run without gap or overlap from the starting count, each in a block not earlier than the one before, and fold
 exactly to the head. Anything else proves nothing. A log the node marks removed is never a sale.
+
+**Rules the book relies on.** The contract cannot check these.
+- **Pay witness.** Until `paidUntil` has passed, a payment is tied to its key id: the witness signs for another seat
+  only under the same key id, and refunds only after `paidUntil`, or once the seat is sold to another key.
+- **Pass witness.** It keeps `passesUntil` to minutes: until then anyone can send a lost reservation again once its
+  seats are free.
+- **Ending a sale.** The controller closes sales AND withdraws any proposal: with one pending, anyone reopens sales at
+  its `from`.
+- **Replacement.** Once a proposal is made, the old pay witness signs no `paidUntil` later than its `from`, and the new
+  one re-signs under the same key id for anyone caught.
+- **Controller.** It cannot change, and should be the organiser's Safe, never a hot key. If it is lost while a pay key has
+  leaked, the book cannot stop that key: the fallback is a terms version that takes the class off pay mode 2 (its sales
+  from the stream's next batch on read `not-seated`, §6.7).
+- **Deployment.** (a) `block.number` is the chain's own block number (true on OP Stack, not on Arbitrum). (b) 0x100 is
+  checked with one valid and one invalid known P-256 answer (other code answering 1 would fail open). (c) `registry()`
+  is read back.
+- **Buyer's client.** It reads the book before concluding its call failed: anyone may send a copy first, and its own
+  then reverts KeyUsed. Its key signs one reserve message and one buy message, no more.
 
 An event is fixed to the book it names in its class root. A book with another kind of witness or signature is
 another contract, for later events.
