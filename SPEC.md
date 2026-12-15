@@ -1273,7 +1273,7 @@ Limits, for technical readers:
 | k_E or the claim secret exposed | That event's counts and moves visible to whoever has it; no ticket can be taken (every change needs a signature) |
 | Old issuer key | Can sign until `setKey` lands; the new key undoes it; registry actions need the account |
 | Junk batches | A reader asks the stream for its own posters' batches only: junk costs it nothing |
-| A hostile ticket holder posts junk | At most A batches per ticket and state are read by that event's readers |
+| A hostile ticket holder posts junk | At most A batches per ticket and state are read by that event's readers. Doors that need the holder's key still fetch all of them (§14): a cost, and past the sync's limit a sync that fails, never a wrong answer |
 | A stuck or late batch | Dies at its deadline. Entries are kept by the device, the posters and the organiser's sealed order, and go in the next turn |
 | A relayer holds a signed post back | Until its deadline at most; any other relayer can send the same bytes |
 | Poster key leaked | Junk under a listed name, read by readers (no ticket made, moved or read); a terms update removes the key |
@@ -1293,7 +1293,12 @@ Limits, for technical readers:
   batch.
 - At one batch per 10 minutes: 144 batches a day, 52,560 a year; 24 ticket places a batch = 3,456 a day.
 - A reader of the whole stream downloads 576 KB a day at that rate; a Swarm mirror stores about 215 MB a year. A door
-  downloads only its own posters' batches and at most A batches per ticket and state from its owners.
+  downloads only its own posters' batches and its owners' own batches, never the rest of the stream. The rule reads
+  at most A batches per ticket and state from an owner, but the sync fetches every batch of that owner since the
+  point it last read (each record, to prove the fold to the owner's head, §5.1, and each payload from the event's
+  first batch on), so an owner who
+  posts many batches makes every door that needs that owner fetch them all. This library's sync refuses a key with
+  more than `maxOwnBatches` (100,000 unless set) past that point ("too many own batches").
 - All 25 tags of a batch prove with three hashes (896 bytes with the tags).
 - Terms: at most 8,192 bytes a version. A key store note: at most 2,048 bytes.
 - Booking: `ceil(2S / 18)` batches: 34 for 300 tickets.
