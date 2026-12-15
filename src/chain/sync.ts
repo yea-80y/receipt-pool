@@ -772,6 +772,8 @@ async function payloadsFrom(op: Operator, stream: Bytes, want: Want[]): Promise<
       if (!Array.isArray(txs)) return;
       const here = open.filter((w) => w.record.blockNumber === n);
       for (const tx of txs) {
+        // A transaction that is not an object is this source giving nothing; the other operator is asked next.
+        if (typeof tx !== "object" || tx === null) continue;
         // Only where the call went is used to find it; its sender is never read.
         const t = tx as { to?: unknown; input?: unknown };
         if (typeof t.to !== "string" || t.to.toLowerCase() !== hex(stream).toLowerCase()) continue;
@@ -809,7 +811,9 @@ async function payloadsByLogs(op: Operator, stream: Bytes, want: Want[]): Promis
     const txs: { want: Want; hash: string }[] = [];
     part.forEach((w, k) => {
       const l = logs[k];
-      if (!Array.isArray(l) || l.length !== 1) return;
+      // A log that is not an object is this source giving nothing: the block's transactions, then the other
+      // operator, are asked next.
+      if (!Array.isArray(l) || l.length !== 1 || typeof l[0] !== "object" || l[0] === null) return;
       const h = (l[0] as { transactionHash?: unknown }).transactionHash;
       if (typeof h === "string" && /^0x[0-9a-fA-F]{64}$/.test(h)) txs.push({ want: w, hash: h });
     });

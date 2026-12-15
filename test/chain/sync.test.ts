@@ -196,6 +196,46 @@ test("records and payloads: from either operator or another source, checked; wha
   assert.ok(onlyLiar.batches.every((b) => b.payload === null));
 });
 
+test("a log or a transaction that is not an object is a source giving nothing: the payload comes from elsewhere", async () => {
+  // The review's case C1: one operator answers a payload request with null where a log or a transaction belongs.
+  const sc = standard(new Scenario({ name: "chain/payload-null", slotClasses: [GIFT, GIFT] }));
+  sc.post([]);
+  sc.post([claim(sc, 1, K.holderB, K.issuer)]);
+  await replay(a, sc);
+  await a.finalise();
+  const now = (await a.time()) + 5n;
+  const pins = pinsOf(sc);
+  const target = { chainId: TEST_CHAIN_ID, stream: TEST_POOL, registry: TEST_REGISTRY, eventKey: sc.eventKey, account: K.account.addr };
+  const full = buildDoorView(pins, await syncEvent(ops(), target, now), sc.openings);
+  const fullBlock = (req: Req) => req.method === "eth_getBlockByNumber" && req.params[1] === true;
+  const same = async (o: [Operator, Operator]) => {
+    const s = await syncEvent(o, target, now);
+    assert.ok(s.batches.every((b) => b.payload));
+    assert.deepEqual(strip(buildDoorView(pins, s, sc.openings).read), strip(full.read));
+  };
+  // The other operator gives nothing at all, so whatever is read comes from the first.
+  const nothing = lying(a.url, (req, res: any) => (req.method === "eth_getLogs" ? [] : fullBlock(req) && res ? { ...res, transactions: [] } : res));
+
+  // A log answer of [null] (or another thing that is not an object, as a transport in the process can hand over):
+  // passed over; the same operator's block is read instead.
+  for (const notLog of [null, undefined, 7]) {
+    const nullLog = lying(a.url, (req, res) => (req.method === "eth_getLogs" ? [notLog] : res));
+    await same(ops(nullLog, nothing));
+  }
+  // A block whose transactions are [null]: passed over; the other operator gives the payload.
+  const nullTx = lying(a.url, (req, res: any) => (req.method === "eth_getLogs" ? [] : fullBlock(req) && res ? { ...res, transactions: [null] } : res));
+  await same(ops(nullTx));
+  // A null among the block's transactions spoils only itself: the transactions after it are still read.
+  const nullFirst = lying(a.url, (req, res: any) =>
+    req.method === "eth_getLogs" ? [] : fullBlock(req) && res ? { ...res, transactions: [null, 7, undefined, ...res.transactions] } : res,
+  );
+  await same(ops(nullFirst, nothing));
+  // From both operators: the batches are missing (never a crash), and the read stops at the first.
+  const both = await syncEvent(ops(nullTx, nullTx), target, now);
+  assert.ok(both.batches.every((b) => b.payload === null));
+  assert.notEqual(buildDoorView(pins, both, sc.openings).read.missingFrom, null);
+});
+
 test("checkpoints: resume from (count, acc); a wrong acc is loud; the accept rule; a partial accept reads from the start", async () => {
   const sc = standard(new Scenario({ name: "chain/checkpoint", slotClasses: [GIFT, GIFT, GIFT] }));
   sc.post([claim(sc, 0, K.holderA, K.issuer)]);
