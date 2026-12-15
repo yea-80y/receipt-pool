@@ -13,6 +13,7 @@ import {
   equal,
   readEventV2,
   toHex,
+  versionPin,
   type Bytes,
   type ReadInputV2,
   type ReadResultV2,
@@ -1149,6 +1150,27 @@ const baseCases: Case[] = [
     run: () => {
       const w = std("result/empty-stream");
       return { input: w.input(), check: (r) => expect(r.evaluatedTo === 0 && r.settled && r.tickets.length === 0, "empty") };
+    },
+  },
+  {
+    name: "result/times-at-the-top",
+    about:
+      "a version's time and a batch's time of 2^256 - 1, the largest a time can be (one more is refused): read, and the checkpoint holds the version's pin over that time",
+    run: () => {
+      const w = std("result/times-at-the-top");
+      w.post(P1, []);
+      w.post(P1, []);
+      const input = w.input();
+      const top = (1n << 256n) - 1n;
+      input.event.versions[0]!.time = top;
+      input.batches[1]!.time = top;
+      return {
+        input,
+        check: (r) => {
+          expect(r.evaluatedTo === 2 && r.settled && r.resume !== null, "read to the end, with a checkpoint");
+          expect(equal(r.resume!.versions[0]!.pin, versionPin(input.event.versions[0]!)), "the pin is over the top time");
+        },
+      };
     },
   },
 ];
