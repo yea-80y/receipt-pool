@@ -194,7 +194,8 @@ test("seat book: key id, and the pass and paid typed-data digests, against viem'
   assert.equal(toHex(keyId), viemKeccak(encodeAbiParameters([{ type: "bytes32" }, { type: "bytes32" }], [toHex(keyX), toHex(keyY)])));
   for (const chainId of [1n, 8453n, 31337n, (1n << 64n) + 7n]) {
     assert.equal(toHex(seatBookDomainSeparator(chainId, book)), viemDomainSeparator({ domain: sbDomain(chainId, book) }));
-    for (const [place, until] of [[0, 0n], [3, 1_800_000_000n], [255, (1n << 48n) - 1n]] as const) {
+    // place is a uint256 in the type, though a group never passes 255: the mirror takes the type's whole range.
+    for (const [place, until] of [[0, 0n], [3, 1_800_000_000n], [255, (1n << 48n) - 1n], [2 ** 32, 7n], [Number.MAX_SAFE_INTEGER, 7n]] as const) {
       assert.equal(toHex(seatPassDigest(chainId, book, ev, keyId, place, until)), viemPass(chainId, book, ev, keyId, place, until));
     }
     for (const [seat, until] of [[0, 1n], [7, 1_800_000_000n], [2 ** 32 - 1, (1n << 48n) - 1n]] as const) {
