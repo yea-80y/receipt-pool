@@ -407,8 +407,14 @@ function validateInput(input: ReadInputV2, from: ReaderStateV2 | null): void {
   const batchNumber = (n: number, what: string) => {
     if (!Number.isInteger(n) || n < 0) throw new Error(`${what} is not a batch number`);
   };
+  // A time is a uint256 wherever it is signed or hashed (a version's pin holds it as one): checked here, not left to
+  // whichever later step happens to encode it, so a read that writes no checkpoint refuses it too.
+  const time = (t: bigint, what: string) => {
+    if (typeof t !== "bigint" || t < 0n || t >= 1n << 256n) throw new Error(`${what} is not a whole number from 0 to 2^256 - 1`);
+  };
   for (const [k, v] of event.versions.entries()) {
     batchNumber(v.fromBatch, `version ${k}'s fromBatch`);
+    time(v.time, `version ${k}'s time`);
     if (k > 0 && v.fromBatch < event.versions[k - 1]!.fromBatch) throw new Error("versions are not in order");
   }
   for (const [k, a] of event.keys.entries()) {
@@ -433,6 +439,7 @@ function validateInput(input: ReadInputV2, from: ReaderStateV2 | null): void {
     if (from !== null && b.index < from.count) throw new Error(`batch ${b.index} is before the checkpoint: a resumed read takes batches from its count on`);
     assertLength(b.root, 32, "batch root");
     assertLength(b.poster, 20, "batch poster");
+    time(b.time, `batch ${b.index}'s time`);
     blockNumber(b.blockNumber, `batch ${b.index}'s block`);
     // A later batch is never in an earlier block: the stream numbers batches as they land.
     if (b.blockNumber < lastBlock) throw new Error(`batch ${b.index} is in an earlier block than the batch before it`);

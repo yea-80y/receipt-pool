@@ -1231,6 +1231,38 @@ const baseThrowCases: ThrowCase[] = [
     reason: /^cancelledFromBatch/,
     input: () => { const j = baseJson("refuse/27", true); j.event.cancelledFromBatch = 0.5; return j; },
   },
+  // Times: a uint256 wherever they are signed or hashed. Each on a read that writes no checkpoint (covered [], keys
+  // still needed), so nothing but the input's own check can refuse it.
+  {
+    name: "refuse/batch-time-negative",
+    about: "a batch's time -1",
+    reason: /^batch 0's time is not a whole number from 0 to 2\^256 - 1$/,
+    input: () => { const j = baseJson("refuse/28", true); j.batches[0].time = "-1"; return j; },
+  },
+  {
+    name: "refuse/batch-time-too-wide",
+    about: "a batch's time 2^256",
+    reason: /^batch 0's time is not a whole number from 0 to 2\^256 - 1$/,
+    input: () => { const j = baseJson("refuse/29", true); j.batches[0].time = (1n << 256n).toString(); return j; },
+  },
+  {
+    name: "refuse/version-time-negative",
+    about: "a version's time -1",
+    reason: /^version 0's time is not a whole number from 0 to 2\^256 - 1$/,
+    input: () => { const j = baseJson("refuse/30", true); j.event.versions[0].time = "-1"; return j; },
+  },
+  {
+    name: "refuse/version-time-too-wide",
+    about: "a version's time 2^256: its pin holds it as a uint256",
+    reason: /^version 0's time is not a whole number from 0 to 2\^256 - 1$/,
+    input: () => { const j = baseJson("refuse/31", true); j.event.versions[0].time = (1n << 256n).toString(); return j; },
+  },
+  {
+    name: "refuse/count-far-past-batches",
+    about: "covered null, three batches given and count 2^53: refused by their number, before anything of count's size is built",
+    reason: /^with covered = null, batches must hold every batch/,
+    input: () => ({ ...baseJson("refuse/32", false), count: 2 ** 53 }),
+  },
   { name: "refuse/gap", about: "covered null and batch 1 not given", input: () => { const j = baseJson("refuse/9", false); j.batches = [j.batches[0], j.batches[2]]; return j; } },
   { name: "refuse/short", about: "covered null and the last batch not given", input: () => { const j = baseJson("refuse/10", false); j.batches = j.batches.slice(0, 2); return j; } },
 ];

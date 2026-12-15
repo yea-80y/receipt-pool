@@ -194,6 +194,15 @@ def _uint(x, what: str) -> int:
     return _whole(x, what)
 
 
+def _u256(x, what: str) -> int:
+    """A time: a uint256 wherever it is signed or hashed (a version's pin holds it as one). Refused here, so a value
+    too wide never reaches an encoder (which would stop the read with an OverflowError, not refuse it)."""
+    n = _uint(x, what)
+    if n >= 1 << 256:
+        raise InputError(f"{what} is not a whole number from 0 to 2^256 - 1")
+    return n
+
+
 def _seat_uint(x, what: str) -> int:
     try:
         return _uint(x, what)
@@ -444,7 +453,7 @@ class _Read:
             raw = _b(v["terms"])
             verdict = check_terms_v2(raw, self.n_slots, self.event_key, self.root)["verdict"]
             terms = decode_terms_v2_canonical(raw) if verdict == "valid" else None
-            self.versions.append(Version(_whole(v["fromBatch"], "fromBatch"), _uint(v["time"], "version time"), verdict,
+            self.versions.append(Version(_whole(v["fromBatch"], "fromBatch"), _u256(v["time"], "version time"), verdict,
                                          terms, len(self.versions), keccak256(raw)))
         self.keys = [(_whole(k["fromBatch"], "fromBatch"), _sized(k["key"], 20, "account key")) for k in ev["keys"]]
         for seq, what in ((self.versions, "versions"), (self.keys, "account keys")):
@@ -461,7 +470,7 @@ class _Read:
             if "blockNumber" not in b:
                 raise SeatInputError("a batch carries its blockNumber")
             self.batches.append(Batch(_whole(b["index"], "batch index"), _sized(b["root"], 32, "batch root"),
-                                      _sized(b["poster"], 20, "batch poster"), _uint(b["time"], "batch time"),
+                                      _sized(b["poster"], 20, "batch poster"), _u256(b["time"], "batch time"),
                                       None if payload is None else _b(payload),
                                       _seat_uint(b["blockNumber"], "batch blockNumber")))
         indexes = [b.index for b in self.batches]
@@ -481,7 +490,10 @@ class _Read:
         self.covered = None if covered is None else {_sized(k, 20, "covered key") for k in covered}
         if self.covered is None:
             first = self.from_batch
-            if [i for i in indexes if i >= first] != list(range(first, self.count)):
+            # Counted, never built as a list of count's size: a count far past the batches given is refused here, not
+            # a MemoryError. The indexes are strictly ascending and below count (checked above), so exactly
+            # count - first of them at or above first are the batches first .. count - 1.
+            if sum(1 for i in indexes if i >= first) != max(0, self.count - first):
                 raise InputError(f"need every batch {first}..{self.count - 1}")
         hints = inp.get("hints")
         self.hints = None if hints is None else {_sized(t, 32, "hint") for t in hints}
