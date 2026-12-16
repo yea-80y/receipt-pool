@@ -400,8 +400,12 @@ for readers and relayers that follow from the contract:
   land counts), or wait past its deadline. A signed post lands at most once, in the order its poster signed.
 - A refused call pays its whole calldata cost, like one that lands, and its payload is public in the refused
   transaction. A poster therefore never lets a post be refused: one unlanded post a key, a cancel at the margin, and
-  a batch that did not land goes out again as the same bytes (§9).
-- A relayer simulates just before sending, never sends two copies, sends only while the latest block time plus the
+  a batch that did not land goes out again as the same bytes (§9). One case it cannot close: a third party that
+  holds a signed post lands it first while the poster's own copy is on its way; that copy is refused BadSeq with
+  the same payload as the batch that landed, which shows nothing more.
+- A relayer simulates every send and re-send just before it, on the operator it sends to, at the latest block both
+  operators show (pinned by its hash): a refused simulation's nonce goes to a transaction that posts nothing, and
+  one with no answer sends nothing. It never sends two copies, sends only while the latest block time plus the
   margin (P: 30 s) is at or before the deadline, and replaces a post still pending past that point with a
   transaction that posts nothing. A poster that sends its own batches is a relayer for them.
 - On a chain that takes transactions as deposits from another chain, a deposit's sender may be a contract there,
@@ -1228,19 +1232,24 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
 - **Sending.** A refused post is a transaction in a block with its whole payload in its input (§5.1); a post that
   dies unlanded was seen by the operator it was sent to and by the sequencer. Either can be set beside the batch its
   entries go out in later: the 160-byte strings in both are the real entries, the rest filler. So:
-  - **A sent payload is frozen.** Once a batch has been sent to any operator, its entries go out again only as the
-    same 4,000 bytes, under a new `Post` signature (a new deadline and, if needed, a new seq). A pending post is
-    replaced at the same gas nonce only by the same batch with both fee fields raised (P: 25%). A batch is taken
-    apart into its entries again only once it is dead and one of its entries has landed in another batch of either
-    poster set; what that shows, it shows only to whoever saw the dead batch. A batch is dead when a safe block
-    (Turns) is timed past its deadline and its root is not in the stream as of that block. Signing the same batch
-    again with the same seq needs no such wait: of two posts with one seq only one can land.
+  - **A sent payload is frozen.** Once a batch has been shown to any operator (sent, or simulated: a simulation
+    shows it as much), its entries go out again only as the same 4,000 bytes, under a new `Post` signature (a new
+    deadline and, if needed, a new seq). A pending post is replaced at the same gas nonce only by the same batch
+    with both fee fields raised (P: 25%), at most twice; its first price leaves room for both raises under the fee
+    ceiling, and a post still pending after them waits for its margin. A batch is taken apart into its entries again
+    only once it is dead and one of its entries has landed in another batch of either poster set; what that shows,
+    it shows only to whoever saw the dead batch. A batch is dead when a safe block (Turns) is timed past every
+    deadline it was signed with and its root is not in the stream as of that block. Signing the same batch again
+    with the same seq needs no such wait: of two posts with one seq only one can land.
   - **One unlanded post a poster key.** No `Post` is signed for a key while an earlier one of that key has neither
-    landed nor died. A seq then never goes stale in normal running. More throughput is more poster keys, never a
-    deeper queue on one key.
+    landed (its root in the stream at the latest block both operators show) nor died, or while a transaction of
+    its gas key is unmined. A seq then never goes stale in normal running. More throughput is more poster keys,
+    never a deeper queue on one key.
   - **Nothing pending past its margin.** A post not landed once the latest block time plus the margin passes its
     deadline is replaced at the same gas nonce by a zero-value transfer to its sender, so it cannot land late as a
-    public refusal.
+    public refusal. So, at once, is a post behind a replaced one that did not land (it would be refused BadSeq) and
+    the poster's own copy of a post a third party landed first. Replacements go out highest nonce first, so no
+    later post is mined behind the one that dooms it, and again until mined.
   - **Sent to one operator, never one that shows its pool** (serves `txpool_*` to the public).
 - **Turns.** A main and a standby poster set take turns, decided from block timestamps only, never a machine clock.
   A poster's right to post comes from a block it will not see replaced: the safe block both operators show (the
