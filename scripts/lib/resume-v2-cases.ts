@@ -7,7 +7,7 @@
 import { CUTOFF, SEAT, SEAT_CLASSES, SLOT, W, WorldV2 } from "./world-v2.ts";
 import { DAY, testBytes32 } from "./fixtures.ts";
 import { cutAt, restAfter } from "./cut-v2.ts";
-import { readInputV2FromJson, readInputV2ToJson, readerStateV2FromJson, readerStateV2ToJson } from "./json-v2.ts";
+import { readEventV2FromJson, readInputV2FromJson, readInputV2ToJson, readerStateV2ToJson } from "./json-v2.ts";
 import type { J } from "./json.ts";
 import { x25519 } from "@noble/curves/ed25519.js";
 import {
@@ -235,7 +235,7 @@ export const resumeCases: ResumeCase[] = [
     build: () => {
       const { j } = seatedLife();
       const first = checkpointAt(j, 3n);
-      const mid = readEventV2(readInputV2FromJson(restAfter(cutAt(j, 7n)!, first)), readerStateV2FromJson(first));
+      const mid = readEventV2FromJson(restAfter(cutAt(j, 7n)!, first), first);
       if (mid.resume === null) throw new Error("no checkpoint from the resumed read");
       const state = readerStateV2ToJson(mid.resume);
       return { state, input: restAfter(j, state), whole: j };
@@ -601,6 +601,16 @@ export const resumeRefusals: ResumeRefusal[] = [
   },
   // A block the JSON cannot carry as a whole number: the state's first check, as any field of the wrong kind.
   contradiction("state-at-block-number", "the state's atBlock written as a JSON number, not a decimal string", /a state this rule never writes: atBlock/, seated(4n, false, (s) => (s.atBlock = Number(s.atBlock)))),
+  // Check 1 before check 2 also when each JSON is malformed: a reader that took the input's JSON first would refuse.
+  contradiction(
+    "state-before-input-form",
+    "the state's atBlock and the input's both written as JSON numbers: the state is checked first",
+    /a state this rule never writes: atBlock is not a decimal string: 4$/,
+    seated(4n, false, (s, x) => {
+      s.atBlock = Number(s.atBlock);
+      x.atBlock = Number(x.atBlock);
+    }),
+  ),
   // The same with a held verdict this reader does not give (unsupported here): not resumable, the claim key unread.
   {
     name: "resume-refuse/version-claim-key-unsupported",
@@ -823,7 +833,7 @@ export const resumeRefusals: ResumeRefusal[] = [
 /** The outcome of resuming `state` with `input` on the TypeScript reader: accepted, or one of the three refusals. */
 export function outcomeOf(input: any, state: any): ResumeOutcome | "accepted" {
   try {
-    readEventV2(readInputV2FromJson(input), readerStateV2FromJson(state));
+    readEventV2FromJson(input, state);
     return "accepted";
   } catch (e) {
     return e instanceof CheckpointMismatch ? "contradiction" : e instanceof CheckpointNotResumable ? "not-resumable" : "refused";

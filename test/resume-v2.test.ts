@@ -11,7 +11,7 @@ import { cutAt, cutBlocks, restAfter, resumeDiffers } from "../scripts/lib/cut-v
 import { checkpointAt, ownersChain, resumeCases, resumeRefusals, seatedLife, UNSUPPORTED_KEY } from "../scripts/lib/resume-v2-cases.ts";
 import { SEAT, SEAT_CLASSES, SLOT, W, WorldV2 } from "../scripts/lib/world-v2.ts";
 import { testBytes32 } from "../scripts/lib/fixtures.ts";
-import { readInputV2FromJson, readInputV2ToJson, readResultV2ToJson, readerStateV2FromJson, readerStateV2ToJson } from "../scripts/lib/json-v2.ts";
+import { readEventV2FromJson, readInputV2FromJson, readInputV2ToJson, readResultV2ToJson, readerStateV2FromJson, readerStateV2ToJson } from "../scripts/lib/json-v2.ts";
 
 const A = W.holderA;
 const B = W.holderB;
@@ -19,7 +19,7 @@ const C = W.holderC;
 const P1 = W.poster1;
 
 const copy = (j: any): any => JSON.parse(JSON.stringify(j));
-const read = (input: any, cp?: any): ReadResultV2 => readEventV2(readInputV2FromJson(input), cp === undefined ? undefined : readerStateV2FromJson(cp));
+const read = (input: any, cp?: any): ReadResultV2 => readEventV2FromJson(input, cp);
 const asJson = (r: ReadResultV2): any => readResultV2ToJson(r);
 const stateJson = (r: ReadResultV2): any => (r.resume === null ? null : readerStateV2ToJson(r.resume));
 const ticketOf = (r: { tickets: any[] }, slot: number) => r.tickets.find((t) => t.slot === slot);

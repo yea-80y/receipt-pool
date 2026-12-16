@@ -1,7 +1,7 @@
 // JSON forms of the schema 2 reader's input and result, in the conventions of json.ts: bytes as 0x-hex, 64-bit and
 // larger integers as decimal strings. `hints` is written as a sorted list (a set has no order of its own).
 
-import { CheckpointMismatch, fromHex, toHex, type ReadInputV2, type ReadResultV2, type ReaderStateV2, type SlotState } from "../../src/index.ts";
+import { CheckpointMismatch, fromHex, readEventV2, toHex, type ReadInputV2, type ReadResultV2, type ReaderStateV2, type SlotState } from "../../src/index.ts";
 import { readInputToJson, stateToJson, type J } from "./json.ts";
 
 const h = toHex;
@@ -176,6 +176,16 @@ export function readerStateV2ToJson(s: ReaderStateV2): J {
       misses: t.misses,
     })),
   };
+}
+
+/**
+ * A read of an input and, to resume, a state in their JSON forms. The state is taken first: the rule checks it before
+ * the input (6.11, check 1 before check 2), so a state no reader writes is a contradiction even beside an input whose
+ * form is refused. Taking the input first would make that pair a refusal, which the Python reader does not give.
+ */
+export function readEventV2FromJson(input: any, state?: any): ReadResultV2 {
+  const from = state === undefined ? undefined : readerStateV2FromJson(state);
+  return readEventV2(readInputV2FromJson(input), from);
 }
 
 /**
