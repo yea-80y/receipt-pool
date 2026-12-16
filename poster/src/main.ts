@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { RpcChain, finalStream, type ChainConfig } from "./chain.ts";
-import { Engine, ROLE_DEFAULTS, type EngineConfig } from "./engine.ts";
+import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, type EngineConfig } from "./engine.ts";
 import { inbox } from "./inbox.ts";
 import { readPosterSet } from "./keys.ts";
 import { HttpSwarm, Mirror } from "./mirror.ts";
@@ -28,8 +28,10 @@ interface FileConfig {
   chainId: string;
   stream: Hex;
   operators: ChainConfig["operators"];
-  /** The one operator every transaction goes to: a URL, never a list. */
+  /** The one operator every transaction goes to: a URL, never a list. Refused at start if it shows its pool. */
   sendUrl: string;
+  /** The send operator is a node of the poster's own, nobody else can ask it: it may answer txpool_* to us. */
+  sendPrivate?: boolean;
   /** JSON array of the poster keys (they sign Post, hold no funds, never send), readable by the owner only. */
   posterKeysFile: string;
   /** JSON array of the gas keys, gas key k sending poster key k's posts, in a file of its own, owner only. */
@@ -45,7 +47,12 @@ interface FileConfig {
   gasLimit?: string;
   /** A post's deadline, in seconds after the agreed latest block's time (default 600). */
   deadlineSeconds?: number;
-  landTimeoutSeconds?: number;
+  /** Required, no default (SPEC §9 starts it at 30): no post sent or left pending within this of its deadline. */
+  marginSeconds: number;
+  /** Nothing sent unless the machine's clock is within this of the latest block's time (default 10). */
+  freshnessSeconds?: number;
+  /** A pending post is raised 25% after this long, twice at most (default 6). */
+  stuckSeconds?: number;
   resendSeconds?: number;
   tickSeconds?: number;
 }
@@ -69,9 +76,11 @@ async function main() {
     schedule,
     priorityFeeWei: BigInt(c.priorityFeeWei ?? "1000000"),
     gasLimit: BigInt(c.gasLimit ?? "250000"),
-    deadlineSeconds: c.deadlineSeconds ?? 600,
-    landTimeoutSeconds: c.landTimeoutSeconds ?? 300,
-    resendSeconds: c.resendSeconds ?? 30,
+    deadlineSeconds: c.deadlineSeconds ?? SEND_DEFAULTS.deadlineSeconds,
+    marginSeconds: c.marginSeconds,
+    freshnessSeconds: c.freshnessSeconds ?? SEND_DEFAULTS.freshnessSeconds,
+    stuckSeconds: c.stuckSeconds ?? SEND_DEFAULTS.stuckSeconds,
+    resendSeconds: c.resendSeconds ?? SEND_DEFAULTS.resendSeconds,
     role: c.mode === "standby" ? "standby" : "main",
     otherKeys: c.otherKeys ?? [],
     handoverQuietBlocks: c.handoverQuietBlocks ? BigInt(c.handoverQuietBlocks) : ROLE_DEFAULTS.handoverQuietBlocks,
@@ -79,8 +88,9 @@ async function main() {
     tills,
     spareToTills: c.spareToTills ?? true,
   };
+  const chain = new RpcChain({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, sendUrl: c.sendUrl, sendPrivate: c.sendPrivate === true }, keys);
+  await chain.checkSendOperator();
   const store = Store.open(c.dataDir);
-  const chain = new RpcChain({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, sendUrl: c.sendUrl }, keys);
   const engine = new Engine(store, chain, cfg);
   await engine.init();
   const server = createServer(
@@ -104,9 +114,10 @@ async function main() {
       const state = `${r.standby ?? "main"}${r.filler ? ", filler only" : ""}`;
       if (state !== lastState) console.log(`${new Date().toISOString()} ${state}`);
       lastState = state;
-      if (r.finalised || r.posted.length || r.cancelled.length || r.requeued.length || r.skipped.length) {
+      const moved = r.posted.length + r.resigned.length + r.raised.length + r.cancelled.length + r.dead.length + r.requeued.length + r.retired.length;
+      if (r.finalised || moved || r.skipped.length || r.unsimulated) {
         console.log(
-          `${new Date().toISOString()} posted ${r.posted.length} final ${r.finalised} cancelled ${r.cancelled.length} requeued ${r.requeued.length} skipped ${r.skipped.length} waiting ${store.queued().length}`,
+          `${new Date().toISOString()} posted ${r.posted.length} again ${r.resigned.length} raised ${r.raised.length} final ${r.finalised} cancelled ${r.cancelled.length} dead ${r.dead.length} apart ${r.requeued.length} retired ${r.retired.length} skipped ${r.skipped.length} unsimulated ${r.unsimulated}${r.vetoed ? " (clock off the chain: nothing sent)" : ""} waiting ${store.queued().length}`,
         );
       }
     } catch (e) {

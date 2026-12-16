@@ -5,7 +5,7 @@
 
 import { keccak256, type Hex } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
-import { chunkAddress, fromHex, signPost, toHex, type Bytes, type StreamContext } from "../../src/index.ts";
+import { chunkAddress, fromHex, keccakString, signPost, toHex, type Bytes, type StreamContext } from "../../src/index.ts";
 import { httpTransport, postForCalldata, syncStream, type BlockTag, type Operator, type StreamPoint, type StreamSync } from "../../src/chain/index.ts";
 import { batch, quantity, type Transport } from "../../src/chain/rpc.ts";
 import type { BlockRef, ChainPort, Fees, PostCall } from "./engine.ts";
@@ -19,7 +19,15 @@ export interface ChainConfig {
   operators: [{ name: string; url: string; noLogs?: boolean }, { name: string; url: string; noLogs?: boolean }];
   /** The one operator every transaction goes to (SPEC §9: one operator, never one that shows its pool). */
   sendUrl: string;
+  /**
+   * The send operator is the poster's own (a node nobody else can ask): it may answer txpool_* to us. Without this,
+   * an operator that answers txpool_status is refused at start.
+   */
+  sendPrivate?: boolean;
 }
+
+/** The stream's refusals by selector, so a simulation says which. */
+const REFUSALS = new Map<string, string>(["Expired", "BadSeq", "BadSignature", "BadPayload", "NotPlainKey"].map((n) => [toHex(keccakString(`${n}()`).slice(0, 4)), n]));
 
 export class RpcChain implements ChainPort {
   readonly keyCount: number;
@@ -114,6 +122,34 @@ export class RpcChain implements ChainPort {
 
   signCancel(key: number, nonce: number, fees: Fees): Promise<SignedTx> {
     return this.sign(key, nonce, this.gasAddress(key), "0x", fees);
+  }
+
+  /**
+   * Refuses a send operator that shows its pool (SPEC §9), unless the configuration says it is the poster's own.
+   * Asks txpool_status: any result means the pool is served to whoever asks, as it was to us.
+   */
+  async checkSendOperator(): Promise<void> {
+    const answer = await this.send.send([{ jsonrpc: "2.0", id: 0, method: "txpool_status", params: [] }]);
+    const r = (Array.isArray(answer) ? answer[0] : answer) as { result?: unknown } | undefined;
+    if (r && typeof r === "object" && r.result !== undefined && r.result !== null && !this.cfg.sendPrivate) {
+      throw new Error("the send operator answers txpool_status, so it shows its pool: send through one that does not, or set sendPrivate for a node that is yours alone");
+    }
+  }
+
+  /** eth_call of the postFor at the block's hash on the send operator, from the gas key, at the fixed gas limit. */
+  async simulate(key: number, call: PostCall, at: BlockRef, gas: bigint): Promise<string | null> {
+    const tx = { from: this.gasAddress(key), to: this.cfg.stream, data: this.calldata(key, call), gas: `0x${gas.toString(16)}` };
+    const answer = await this.send.send([{ jsonrpc: "2.0", id: 0, method: "eth_call", params: [tx, { blockHash: toHex(at.hash), requireCanonical: true }] }]);
+    const r = (Array.isArray(answer) ? answer[0] : answer) as { result?: unknown; error?: { code?: unknown; message?: unknown; data?: unknown } } | undefined;
+    if (!r || typeof r !== "object") throw new Error("eth_call: no answer");
+    if (r.error === undefined) {
+      if (typeof r.result !== "string") throw new Error("eth_call: no result");
+      return null;
+    }
+    const { code, message, data } = r.error;
+    if (typeof data === "string" && /^0x[0-9a-fA-F]{8}/.test(data)) return REFUSALS.get(data.slice(0, 10).toLowerCase()) ?? `reverted ${data.slice(0, 10)}`;
+    if (code === 3 || (typeof message === "string" && /revert/i.test(message))) return "reverted";
+    throw new Error(`eth_call: ${String(message ?? "error")}`);
   }
 
   async broadcast(raw: Hex): Promise<string | null> {

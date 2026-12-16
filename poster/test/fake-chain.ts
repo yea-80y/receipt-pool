@@ -103,6 +103,10 @@ export class FakeChain implements ChainPort {
   heartbeat = true;
   /** No block at all while set: a stalled sequencer. */
   stalled = false;
+  /** Posts stay in the pool, unmined, while set (a sequencer or builder that leaves them out); cancels still go. */
+  censorPosts = false;
+  /** Simulations get no answer while set. */
+  simulateFails = false;
   readonly sent: Sent[] = [];
   readonly refused: Refused[] = [];
   readonly landed: Landed[] = [];
@@ -156,7 +160,7 @@ export class FakeChain implements ChainPort {
   }
 
   /** Keys offset .. offset+count-1 as a chain of their own: two posters on one chain. */
-  view(offset: number, count: number): ChainPort & { simulate: FakeChain["simulate"] } {
+  view(offset: number, count: number): ChainPort {
     const c = this;
     return {
       keyCount: count,
@@ -167,7 +171,7 @@ export class FakeChain implements ChainPort {
       signPost: (k, root, deadline, seq) => c.signPost(offset + k, root, deadline, seq),
       signPostFor: (k, n, call, f) => c.signPostFor(offset + k, n, call, f),
       signCancel: (k, n, f) => c.signCancel(offset + k, n, f),
-      simulate: (k, call, at) => c.simulate(offset + k, call, at),
+      simulate: (k, call, at, gas) => c.simulate(offset + k, call, at, gas),
       broadcast: (raw) => c.broadcast(raw),
     };
   }
@@ -203,7 +207,7 @@ export class FakeChain implements ChainPort {
     for (let progress = true; progress; ) {
       progress = false;
       for (const tx of [...this.mempool.values()].sort((a, b) => a.nonce - b.nonce)) {
-        if (tx.nonce !== this.nonces[tx.key] || tx.fees.maxFeePerGas < this.baseFeeWei) continue;
+        if (tx.nonce !== this.nonces[tx.key] || tx.fees.maxFeePerGas < this.baseFeeWei || (this.censorPosts && tx.kind === "post")) continue;
         this.mempool.delete(slotOf(tx.key, tx.nonce));
         this.mined.add(tx.hash);
         this.nonces[tx.key]!++;
@@ -317,9 +321,10 @@ export class FakeChain implements ChainPort {
   }
 
   /** eth_call of a postFor at a block: null when it would land there, else the stream's refusal. */
-  async simulate(key: number, call: PostCall, at: BlockRef): Promise<string | null> {
-    const b = this.canonical(at);
+  async simulate(key: number, call: PostCall, at: BlockRef, _gas: bigint): Promise<string | null> {
     this.show(call);
+    if (this.simulateFails) throw new Error("no answer");
+    const b = this.canonical(at);
     const root = chunkAddress(call.payload);
     if (b.time > call.deadline) return "Expired";
     if (!equal(call.sig, fakePostSig(key, root, call.deadline, call.seq))) return "BadSignature";
@@ -373,12 +378,17 @@ export class FakeChain implements ChainPort {
 
   /** Everything mined so far is safe and final. */
   finalise(): void {
+    this.beat();
     this.finalBlock = this.safeBlock = this.head.number;
     this.finalCount = this.safeCount = this.landed.length;
   }
 
-  /** Blocks up to `to` are safe (not yet final). */
-  makeSafe(to: bigint = this.head.number): void {
+  /** Blocks up to `to` (by default a block at the clock's second) are safe, not yet final. */
+  makeSafe(to?: bigint): void {
+    if (to === undefined) {
+      this.beat();
+      to = this.head.number;
+    }
     if (to < this.safeBlock || to > this.head.number) throw new Error("safe moves forward, up to the head");
     this.safeBlock = to;
     this.safeCount = this.landed.filter((b) => b.blockNumber <= to).length;
