@@ -1,61 +1,59 @@
 // The engine's chain, over JSON-RPC: two operators for reading the stream (the library's checked reader), one URL
-// for sending. Keys sign locally (viem); a signature is deterministic, so a journaled transaction can be sent again.
-// The poster posts as each of its own keys (post): every batch it sends is that key's.
+// for sending. Keys sign locally (viem for transactions, the library for Post); a signature is deterministic, so a
+// journaled transaction can be sent again. A batch is the poster key's (it signs Post) and goes out as postFor from
+// that key's own gas key, which pays: poster keys never send.
 
 import { keccak256, type Hex } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
-import { chunkAddress, toHex, type Bytes } from "../../src/index.ts";
-import { httpTransport, postCalldata, syncStream, type Operator, type StreamPoint, type StreamSync } from "../../src/chain/index.ts";
+import { chunkAddress, fromHex, signPost, toHex, type Bytes, type StreamContext } from "../../src/index.ts";
+import { httpTransport, postForCalldata, syncStream, type BlockTag, type Operator, type StreamPoint, type StreamSync } from "../../src/chain/index.ts";
 import { batch, quantity, type Transport } from "../../src/chain/rpc.ts";
-import type { ChainPort, Fees } from "./engine.ts";
+import type { BlockRef, ChainPort, Fees, PostCall } from "./engine.ts";
+import { checkPosterSet, type PosterSetKeys } from "./keys.ts";
 import type { MirrorChain } from "./mirror.ts";
 import type { SignedTx } from "./store.ts";
-
-/** How long a signed post may wait to land, by default: the stream refuses it once a block's time is past this. */
-export const DEFAULT_DEADLINE_SECONDS = 600;
 
 export interface ChainConfig {
   chainId: bigint;
   stream: Hex;
   operators: [{ name: string; url: string; noLogs?: boolean }, { name: string; url: string; noLogs?: boolean }];
-  /** Where transactions go; the first operator when absent. */
-  sendUrl?: string;
-  /** A post's deadline, in seconds after it is signed (default 600). */
-  deadlineSeconds?: number;
+  /** The one operator every transaction goes to (SPEC §9: one operator, never one that shows its pool). */
+  sendUrl: string;
 }
 
 export class RpcChain implements ChainPort {
   readonly keyCount: number;
-  private readonly accounts: PrivateKeyAccount[];
+  readonly addresses: Hex[];
+  private readonly posterKeys: Bytes[];
+  private readonly posterAddrs: Bytes[];
+  private readonly gas: PrivateKeyAccount[];
+  private readonly ctx: StreamContext;
   private readonly ops: [Operator, Operator];
   private readonly send: Transport;
   private readonly cache = new Map<string, Bytes>();
-  private readonly deadlineSeconds: number;
 
-  /** `clock` (milliseconds) is what a post's deadline counts from. */
   constructor(
     private readonly cfg: ChainConfig,
-    keys: Hex[],
-    private readonly clock: () => number = () => Date.now(),
+    keys: PosterSetKeys,
   ) {
-    if (keys.length === 0) throw new Error("a poster needs at least one key");
-    this.deadlineSeconds = cfg.deadlineSeconds ?? DEFAULT_DEADLINE_SECONDS;
-    if (!Number.isSafeInteger(this.deadlineSeconds) || this.deadlineSeconds < 1) throw new Error("deadlineSeconds must be a whole number of seconds above 0");
-    this.accounts = keys.map((k) => privateKeyToAccount(k));
-    this.keyCount = keys.length;
+    const { poster } = checkPosterSet(keys);
+    if (typeof cfg.sendUrl !== "string" || cfg.sendUrl === "") throw new Error("sendUrl: one URL, the operator every transaction goes to");
+    this.posterKeys = keys.poster.map((k) => fromHex(k, 32));
+    this.addresses = poster;
+    this.posterAddrs = poster.map((a) => fromHex(a, 20));
+    this.gas = keys.gas.map((k) => privateKeyToAccount(k));
+    this.keyCount = keys.poster.length;
+    this.ctx = { chainId: cfg.chainId, pool: fromHex(cfg.stream, 20) };
     this.ops = [
       { name: cfg.operators[0].name, transport: httpTransport(cfg.operators[0].url), noLogs: cfg.operators[0].noLogs ?? false },
       { name: cfg.operators[1].name, transport: httpTransport(cfg.operators[1].url), noLogs: cfg.operators[1].noLogs ?? false },
     ];
-    this.send = cfg.sendUrl ? httpTransport(cfg.sendUrl) : this.ops[0].transport;
+    this.send = httpTransport(cfg.sendUrl);
   }
 
-  address(key: number): Hex {
-    return this.accounts[key]!.address;
-  }
-
-  get addresses(): Hex[] {
-    return this.accounts.map((a) => a.address.toLowerCase() as Hex);
+  /** Gas key k's address. */
+  gasAddress(key: number): Hex {
+    return this.gas[key]!.address;
   }
 
   private async one(method: string, params: unknown[]): Promise<unknown> {
@@ -68,23 +66,28 @@ export class RpcChain implements ChainPort {
     return quantity(b.baseFeePerGas, "baseFeePerGas");
   }
 
-  /** "pending" asks the node we send to (it holds our mempool); a block number asks the first reading operator. */
-  async nonce(key: number, at: "pending" | bigint): Promise<number> {
-    if (at === "pending") return Number(quantity(await this.one("eth_getTransactionCount", [this.address(key), "pending"]), "nonce"));
-    const [r] = await batch(this.ops[0].transport, [{ method: "eth_getTransactionCount", params: [this.address(key), `0x${at.toString(16)}`] }]);
+  /** The gas key's nonce. "pending" asks the node we send to (it holds our transactions); a block, the first reader. */
+  async nonce(key: number, at: "pending" | BlockRef): Promise<number> {
+    const who = this.gasAddress(key);
+    if (at === "pending") return Number(quantity(await this.one("eth_getTransactionCount", [who, "pending"]), "nonce"));
+    const [r] = await batch(this.ops[0].transport, [{ method: "eth_getTransactionCount", params: [who, { blockHash: toHex(at.hash) }] }]);
     return Number(quantity(r, "nonce"));
   }
 
-  async stream(tag: "finalized" | "latest", from: StreamPoint): Promise<StreamSync> {
+  async stream(tag: BlockTag, from: StreamPoint): Promise<StreamSync> {
     const cached = async (_i: number, root: Bytes) => this.cache.get(toHex(root)) ?? null;
-    const s = await syncStream(this.ops, { chainId: this.cfg.chainId, stream: Buffer.from(this.cfg.stream.slice(2), "hex") }, { blockTag: tag, from, payloadSources: [cached] });
+    const s = await syncStream(this.ops, { chainId: this.cfg.chainId, stream: this.ctx.pool }, { blockTag: tag, from, payloadSources: [cached] });
     for (const b of s.batches) if (b.payload) this.cache.set(toHex(b.root), b.payload);
     while (this.cache.size > 4096) this.cache.delete(this.cache.keys().next().value!);
     return s;
   }
 
+  async signPost(key: number, root: Bytes, deadline: bigint, seq: number): Promise<Bytes> {
+    return signPost(this.ctx, this.posterKeys[key]!, { root, deadline, seq: BigInt(seq) });
+  }
+
   private async sign(key: number, nonce: number, to: Hex, data: Hex, fees: Fees): Promise<SignedTx> {
-    const raw = await this.accounts[key]!.signTransaction({
+    const raw = await this.gas[key]!.signTransaction({
       type: "eip1559",
       chainId: Number(this.cfg.chainId),
       nonce,
@@ -98,15 +101,19 @@ export class RpcChain implements ChainPort {
     return { hash: keccak256(raw), raw, maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas };
   }
 
-  signPost(key: number, nonce: number, payload: Bytes, fees: Fees): Promise<SignedTx> {
+  /** The postFor call of a signed batch, as sent and as simulated. */
+  calldata(key: number, call: PostCall): Hex {
+    return toHex(postForCalldata(call.payload, this.posterAddrs[key]!, call.deadline, call.seq, call.sig)) as Hex;
+  }
+
+  signPostFor(key: number, nonce: number, call: PostCall, fees: Fees): Promise<SignedTx> {
     // Our own payloads need no fetching back; the reader checks them against the roots all the same.
-    this.cache.set(toHex(chunkAddress(payload)), payload);
-    const deadline = Math.floor(this.clock() / 1000) + this.deadlineSeconds;
-    return this.sign(key, nonce, this.cfg.stream, toHex(postCalldata(payload, deadline)), fees);
+    this.cache.set(toHex(chunkAddress(call.payload)), call.payload);
+    return this.sign(key, nonce, this.cfg.stream, this.calldata(key, call), fees);
   }
 
   signCancel(key: number, nonce: number, fees: Fees): Promise<SignedTx> {
-    return this.sign(key, nonce, this.address(key), "0x", fees);
+    return this.sign(key, nonce, this.gasAddress(key), "0x", fees);
   }
 
   async broadcast(raw: Hex): Promise<string | null> {

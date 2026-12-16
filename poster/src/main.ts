@@ -1,10 +1,11 @@
 // The poster program: node --import tsx src/main.ts <config.json>. Logs counts only, never an entry or an address.
 
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { RpcChain, finalStream, type ChainConfig } from "./chain.ts";
 import { Engine, ROLE_DEFAULTS, type EngineConfig } from "./engine.ts";
 import { inbox } from "./inbox.ts";
+import { readPosterSet } from "./keys.ts";
 import { HttpSwarm, Mirror } from "./mirror.ts";
 import { DEFAULT_SCHEDULE, type ScheduleConfig } from "./schedule.ts";
 import { Store } from "./store.ts";
@@ -27,9 +28,12 @@ interface FileConfig {
   chainId: string;
   stream: Hex;
   operators: ChainConfig["operators"];
-  sendUrl?: string;
-  /** JSON array of private keys, readable by the owner only. */
-  keysFile: string;
+  /** The one operator every transaction goes to: a URL, never a list. */
+  sendUrl: string;
+  /** JSON array of the poster keys (they sign Post, hold no funds, never send), readable by the owner only. */
+  posterKeysFile: string;
+  /** JSON array of the gas keys, gas key k sending poster key k's posts, in a file of its own, owner only. */
+  gasKeysFile: string;
   /** The tills this poster takes entries from: public addresses (they sign each request) and places per batch. */
   tills: { address: Hex; share: number }[];
   /** Places left after the shares go to tills with more waiting (default true); false keeps them filler. */
@@ -39,17 +43,11 @@ interface FileConfig {
   schedule?: Partial<Omit<ScheduleConfig, "feeCeilingWei">> & { feeCeilingWei?: string };
   priorityFeeWei?: string;
   gasLimit?: string;
-  /** A post's deadline, in seconds after it is signed (default 600). */
+  /** A post's deadline, in seconds after the agreed latest block's time (default 600). */
   deadlineSeconds?: number;
   landTimeoutSeconds?: number;
   resendSeconds?: number;
   tickSeconds?: number;
-}
-
-function ownerOnly(path: string): string {
-  const mode = statSync(path).mode & 0o777;
-  if (mode & 0o077) throw new Error(`${path} is readable by others (mode ${mode.toString(8)}): chmod 600`);
-  return readFileSync(path, "utf8");
 }
 
 async function main() {
@@ -59,7 +57,7 @@ async function main() {
   if (c.mode === "mirror") return runMirror(c);
   if (c.mode !== "poster" && c.mode !== "standby") throw new Error(`mode ${String(c.mode)}: "poster", "standby" or "mirror"`);
   if (c.mode === "standby" && !c.otherKeys?.length) throw new Error("a standby needs the main poster's published keys (otherKeys)");
-  const keys = JSON.parse(ownerOnly(c.keysFile)) as Hex[];
+  const keys = readPosterSet(c.posterKeysFile, c.gasKeysFile);
   const tills = new Map((c.tills ?? []).map((s) => [s.address.toLowerCase(), s.share] as const));
   if (tills.size !== (c.tills ?? []).length) throw new Error("a till is listed twice");
   const schedule: ScheduleConfig = {
@@ -71,6 +69,7 @@ async function main() {
     schedule,
     priorityFeeWei: BigInt(c.priorityFeeWei ?? "1000000"),
     gasLimit: BigInt(c.gasLimit ?? "250000"),
+    deadlineSeconds: c.deadlineSeconds ?? 600,
     landTimeoutSeconds: c.landTimeoutSeconds ?? 300,
     resendSeconds: c.resendSeconds ?? 30,
     role: c.mode === "standby" ? "standby" : "main",
@@ -81,23 +80,14 @@ async function main() {
     spareToTills: c.spareToTills ?? true,
   };
   const store = Store.open(c.dataDir);
-  const chain = new RpcChain(
-    {
-      chainId: BigInt(c.chainId),
-      stream: c.stream,
-      operators: c.operators,
-      ...(c.sendUrl ? { sendUrl: c.sendUrl } : {}),
-      ...(c.deadlineSeconds !== undefined ? { deadlineSeconds: c.deadlineSeconds } : {}),
-    },
-    keys,
-  );
+  const chain = new RpcChain({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, sendUrl: c.sendUrl }, keys);
   const engine = new Engine(store, chain, cfg);
   await engine.init();
   const server = createServer(
     inbox(store, { tills: new Set(tills.keys()), openPerMinute: c.inbox.openPerMinute, ...(c.inbox.maxActiveBookings ? { maxActiveBookings: c.inbox.maxActiveBookings } : {}) }),
   );
   await new Promise<void>((r) => server.listen(c.inbox.port, c.inbox.host, r));
-  console.log(`${c.mode}: ${keys.length} keys, inbox on ${c.inbox.host}:${c.inbox.port}, window ${schedule.windowSeconds} s`);
+  console.log(`${c.mode}: ${keys.poster.length} poster keys, inbox on ${c.inbox.host}:${c.inbox.port}, window ${schedule.windowSeconds} s`);
 
   let running = true;
   let lastState: string | null = null;

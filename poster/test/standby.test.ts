@@ -21,6 +21,7 @@ const BASE: Omit<EngineConfig, "role" | "otherKeys"> = {
   schedule: DEFAULT_SCHEDULE,
   priorityFeeWei: 1_000_000n,
   gasLimit: 250_000n,
+  deadlineSeconds: 600,
   landTimeoutSeconds: 120,
   resendSeconds: 30,
   handoverQuietBlocks: ROLE_DEFAULTS.handoverQuietBlocks,

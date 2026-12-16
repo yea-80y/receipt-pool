@@ -110,6 +110,8 @@ export class Store {
   readonly bookings: Booking[] = [];
   /** Each poster address's last final batch (a handful of posters, so a small map). */
   readonly lastBy = new Map<Hex, LastBatch>();
+  /** Each poster address's number of final batches taken in: with a latest read, a poster key's seq. */
+  readonly countBy = new Map<Hex, number>();
   /** The stream point every final batch up to has been taken in. */
   point: { count: number; acc: Hex } = { count: 0, acc: toHex(new Uint8Array(32)) as Hex };
   private fd: number;
@@ -239,6 +241,7 @@ export class Store {
           }
         }
         this.lastBy.set(r.poster, { index: r.index, block: BigInt(r.block), time: BigInt(r.time) });
+        this.countBy.set(r.poster, (this.countBy.get(r.poster) ?? 0) + 1);
         this.point = { count: r.index + 1, acc: r.acc };
         return;
       }

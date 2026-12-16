@@ -43,6 +43,7 @@ const CFG: EngineConfig = {
   schedule: { ...DEFAULT_SCHEDULE, windowSeconds: 2, feeCeilingWei: 10n ** 18n },
   priorityFeeWei: 1_000_000n,
   gasLimit: 250_000n,
+  deadlineSeconds: 600,
   landTimeoutSeconds: 3,
   resendSeconds: 1,
   ...ROLE_DEFAULTS,
@@ -51,11 +52,13 @@ const CFG: EngineConfig = {
 
 async function poster(keys = 2, cfg: EngineConfig = CFG, sub = "", clock = { t: Math.floor(Date.now() / 2000) * 2000 + 100 }) {
   // (The clock starts at a window's start, so the half-second steps below never cross into another one.)
-  const priv = Array.from({ length: keys }, () => toHex(new Uint8Array(randomBytes(32))) as Hex);
-  for (const k of priv) await a.fund(Buffer.from(privateKeyToAccount(k).address.slice(2), "hex"));
+  const fresh = () => Array.from({ length: keys }, () => toHex(new Uint8Array(randomBytes(32))) as Hex);
+  const set = { poster: fresh(), gas: fresh() };
+  // Only the gas keys are funded: a poster key holds nothing and never sends.
+  for (const k of set.gas) await a.fund(Buffer.from(privateKeyToAccount(k).address.slice(2), "hex"));
   const chain = new RpcChain(
-    { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }] },
-    priv,
+    { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }], sendUrl: a.url },
+    set,
   );
   const store = Store.open(join(dir, sub));
   const engine = new Engine(store, chain, cfg, () => clock.t);

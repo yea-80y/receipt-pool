@@ -10,7 +10,7 @@ import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts"
 import { Store } from "../src/store.ts";
 import { FakeChain, TILL, TILLS } from "./fake-chain.ts";
 
-const CFG: EngineConfig = { schedule: DEFAULT_SCHEDULE, priorityFeeWei: 1_000_000n, gasLimit: 250_000n, landTimeoutSeconds: 120, resendSeconds: 30, ...ROLE_DEFAULTS, tills: TILLS };
+const CFG: EngineConfig = { schedule: DEFAULT_SCHEDULE, priorityFeeWei: 1_000_000n, gasLimit: 250_000n, deadlineSeconds: 600, landTimeoutSeconds: 120, resendSeconds: 30, ...ROLE_DEFAULTS, tills: TILLS };
 const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, TILL);
 const W = 600;
 const T0 = 1000 * W * 1000 + 1000; // 1 s into window 1000, in ms

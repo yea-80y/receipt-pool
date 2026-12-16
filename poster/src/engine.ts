@@ -5,7 +5,7 @@
 
 import { BATCH_ENTRIES, chunkAddress, entryAt, toHex, type Bytes } from "../../src/index.ts";
 import { accNext } from "../../src/stream.ts";
-import type { StreamPoint, StreamSync } from "../../src/chain/index.ts";
+import type { BlockTag, StreamPoint, StreamSync } from "../../src/chain/index.ts";
 import { assemble, checkShares, systemRandom, type Random, type Shares } from "./assemble.ts";
 import { due, slotId, TILL_PLACES, type ScheduleConfig, type Slot } from "./schedule.ts";
 import { entryId, type LastBatch, type OurBatch, type SignedTx, type Store } from "./store.ts";
@@ -18,19 +18,38 @@ export interface Fees {
   gas: bigint;
 }
 
-/** What the engine needs from the chain; the real one is RpcChain, tests use their own. */
+/** A block as an agreed read named it: calls about it are pinned to its hash. */
+export interface BlockRef {
+  number: bigint;
+  hash: Bytes;
+}
+
+/** One signed batch as postFor carries it: the payload, the poster key's seq and deadline, its Post signature. */
+export interface PostCall {
+  payload: Bytes;
+  seq: number;
+  deadline: bigint;
+  sig: Bytes;
+}
+
+/**
+ * What the engine needs from the chain; the real one is RpcChain, tests use their own. Key k is a pair: poster key k
+ * signs Post and nothing else, gas key k sends that poster key's postFor (and its replacements) and nothing else.
+ */
 export interface ChainPort {
   readonly keyCount: number;
-  /** The keys' addresses, lowercase, in key order. */
+  /** The poster keys' addresses, lowercase, in key order: the batches are theirs. */
   readonly addresses: readonly Hex[];
   /** The latest block's base fee. */
   baseFee(): Promise<bigint>;
-  /** The key's next nonce, counting the mempool ("pending"), or as of a block number. */
-  nonce(key: number, at: "pending" | bigint): Promise<number>;
-  stream(tag: "finalized" | "latest", from: StreamPoint): Promise<StreamSync>;
-  /** Signs a post of `payload` (deterministic); nothing is sent. */
-  signPost(key: number, nonce: number, payload: Bytes, fees: Fees): Promise<SignedTx>;
-  /** Signs a replacement for `nonce` that posts nothing (a zero-value transfer to the key itself). */
+  /** Gas key k's next nonce, counting the transactions the send operator holds ("pending"), or as of a block. */
+  nonce(key: number, at: "pending" | BlockRef): Promise<number>;
+  stream(tag: BlockTag, from: StreamPoint): Promise<StreamSync>;
+  /** Poster key k's signature of Post(root, deadline, seq) (deterministic); nothing is sent. */
+  signPost(key: number, root: Bytes, deadline: bigint, seq: number): Promise<Bytes>;
+  /** Gas key k's postFor of `call` at `nonce` (deterministic); nothing is sent. */
+  signPostFor(key: number, nonce: number, call: PostCall, fees: Fees): Promise<SignedTx>;
+  /** Gas key k's replacement for `nonce` that posts nothing (a zero-value transfer to itself). */
   signCancel(key: number, nonce: number, fees: Fees): Promise<SignedTx>;
   /** Broadcasts; null when taken (or already known), else the refusal. */
   broadcast(raw: Hex): Promise<string | null>;
@@ -41,6 +60,11 @@ export interface EngineConfig {
   priorityFeeWei: bigint;
   /** Fixed, never estimated: an estimate would follow the content. */
   gasLimit: bigint;
+  /**
+   * A post's deadline: the agreed latest block's time plus this, never the machine's clock (until turns decide it,
+   * SPEC §9).
+   */
+  deadlineSeconds: number;
   /** A post not in the latest stream this long after it was signed is cancelled. */
   landTimeoutSeconds: number;
   /** A post or cancel not seen yet is sent again this often (a lost broadcast, a node restart). */
@@ -102,6 +126,7 @@ export class Engine {
     private readonly rnd: Random = systemRandom,
   ) {
     checkShares(cfg.tills);
+    if (!Number.isSafeInteger(cfg.deadlineSeconds) || cfg.deadlineSeconds < 1) throw new Error("deadlineSeconds: a whole number of seconds above 0");
   }
 
   /** Nonces from the chain and the journal; every open post (or its cancel) is sent again, a refusal ignored. */
@@ -147,7 +172,7 @@ export class Engine {
     const finalRoots = new Set(fin.batches.map((b) => toHex(b.root) as Hex));
     for (const b of this.store.openBatches()) {
       if (!b.cancel || finalRoots.has(b.root)) continue;
-      if ((await this.chain.nonce(b.key, fin.block.number)) > b.nonce) {
+      if ((await this.chain.nonce(b.key, fin.block)) > b.nonce) {
         this.store.requeue(b.root);
         report.requeued.push(b.root);
       }
@@ -233,7 +258,7 @@ export class Engine {
         report.skipped.push(id);
         continue;
       }
-      await this.post(s, key, baseFee, filler);
+      await this.post(s, key, baseFee, filler, lat);
       report.posted.push(id);
     }
     return report;
@@ -280,16 +305,26 @@ export class Engine {
     return b ? new Map([[b.till, TILL_PLACES]]) : new Map();
   }
 
-  private async post(s: Slot, key: number, baseFee: bigint, fillerOnly: boolean): Promise<void> {
+  /** Poster key k's batches in the stream as of a latest read: the final ones taken in, then those the read adds. */
+  private countAt(key: number, lat: StreamSync): number {
+    const who = this.chain.addresses[key]!;
+    return (this.store.countBy.get(who) ?? 0) + lat.batches.filter((b) => lower(toHex(b.poster)) === who).length;
+  }
+
+  private async post(s: Slot, key: number, baseFee: bigint, fillerOnly: boolean, lat: StreamSync): Promise<void> {
     const queue = fillerOnly ? [] : this.store.queued().map((x) => ({ entry: x.entry, source: x.source }));
     const { payload, placed } = assemble(queue, this.sharesFor(s), this.rnd, this.cfg.spareToTills ?? true);
     const nonce = this.nonces[key]!;
-    const tx = await this.chain.signPost(key, nonce, payload, this.fees(baseFee));
-    const root = toHex(chunkAddress(payload)) as Hex;
-    this.store.place({ root, slot: slotId(s), entries: placed.map((e) => toHex(e) as Hex), key, nonce, at: this.clock(), tx });
+    const root = chunkAddress(payload);
+    // The seq is the poster key's count in the stream: a key has no earlier post in flight when it is picked.
+    const seq = this.countAt(key, lat);
+    const deadline = lat.block.time + BigInt(this.cfg.deadlineSeconds);
+    const sig = await this.chain.signPost(key, root, deadline, seq);
+    const tx = await this.chain.signPostFor(key, nonce, { payload, seq, deadline, sig }, this.fees(baseFee));
+    this.store.place({ root: toHex(root) as Hex, slot: slotId(s), entries: placed.map((e) => toHex(e) as Hex), key, nonce, at: this.clock(), tx });
     this.nonces[key] = nonce + 1;
     await this.chain.broadcast(tx.raw);
-    this.lastSent.set(root, this.clock());
+    this.lastSent.set(toHex(root) as Hex, this.clock());
   }
 }
 
