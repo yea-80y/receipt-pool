@@ -543,7 +543,9 @@ function checkStateShape(s: ReaderStateV2): void {
   const u32 = (n: unknown): n is number => batchNo(n) && n <= UINT32_MAX;
   const blockNo = isBlockNumber;
 
-  if (typeof s.chainId !== "bigint" || s.chainId < 0n) bad("chainId");
+  // As an input's (6.2): the domain carries it as a uint256. A reader that did not bound it here would refuse the
+  // input instead, at check 2, where another gives a contradiction.
+  if (typeof s.chainId !== "bigint" || s.chainId < 0n || s.chainId >= 1n << 256n) bad("chainId");
   if (!bytes(s.pool, 20) || !bytes(s.eventKey, 32) || !bytes(s.root, 32) || !bytes(s.claimKey, 32)) bad("a binding field of the wrong size");
   if (!u32(s.N) || !batchNo(s.count) || !blockNo(s.atBlock)) bad("N, count or atBlock");
   const c = s.count;

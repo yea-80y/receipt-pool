@@ -907,14 +907,15 @@ Input.      read(input, state). The input is as for a full read, at the same or 
             from index 0, as a full read takes them; check 4 then finds the book differs). With covered none, batches
             is every batch from the state's count to count. hints none.
 Checks, in this order. The first that fails decides the outcome.
- 1. A STATE NO READER WRITES -> contradiction. Any of: chainId not a whole number >= 0; pool not 20 bytes; eventKey,
-    root or claimKey not 32; N not a whole number 0 .. 2^32 - 1; count not a batch number (§6.2); atBlock not a block
-    number (§6.2); book given and not 20 bytes. No version. A version whose pin is not 32 bytes, whose fromBatch is
-    not a batch number or is below the fromBatch of the version before it; whose verdict is not valid or invalid when
-    fromBatch < count, or not none when fromBatch >= count; whose block, when book is given and fromBatch < count, is
-    not a block number, is below the block of an earlier such version, or is above atBlock; whose block is not none
-    otherwise. The first version's fromBatch above count. A key not 20 bytes, or whose fromBatch is not a batch
-    number or is below the one before it. cancelled not true or false; cancelledFromBatch not a batch number. An
+ 1. A STATE NO READER WRITES -> contradiction. Any of: chainId not a whole number below 2^256 (as an input's, §6.2;
+    the checkpoint holds 32 bytes, §7.8); pool not 20 bytes; eventKey, root or claimKey not 32; N not a whole number
+    0 .. 2^32 - 1; count not a batch number (§6.2); atBlock not a block number (§6.2); book given and not 20 bytes.
+    No version. A version whose pin is not 32 bytes, whose fromBatch is not a batch number or is below the fromBatch
+    of the version before it; whose verdict is not valid or invalid when fromBatch < count, or not none when
+    fromBatch >= count; whose block, when book is given and fromBatch < count, is not a block number, is below the
+    block of an earlier such version, or is above atBlock; whose block is not none otherwise. The first version's
+    fromBatch above count. A key not 20 bytes, or whose fromBatch is not a batch number or is below the one before it.
+    cancelled not true or false; cancelledFromBatch not a batch number. An
     unsupportedClasses entry whose id is not a whole number 0 .. 2^32 - 1 or not above the id before it, or whose
     from is not a whole number >= 0 or is >= count. A sale when book is none. A sale whose slot is not a whole
     number 0 .. 2^32 - 1 or is the slot of an earlier sale; whose block is not a block number, is below the block of

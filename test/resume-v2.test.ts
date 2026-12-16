@@ -86,7 +86,7 @@ test("each refusal's base is resumed: every one is refused for the edit it makes
   assert.doesNotThrow(() => read(restAfter(cut, cp), cp));
 });
 
-test("a state's chainId or block below 0 is no state this rule writes, by the reader's own check (the JSON form has no sign)", () => {
+test("a state's chainId or block below 0 (the JSON form has no sign), or a chainId of 2^256, is no state this rule writes", () => {
   const { j } = seatedLife();
   const cp = checkpointAt(j, 4n);
   const input = readInputV2FromJson(restAfter(j, cp));
@@ -98,6 +98,7 @@ test("a state's chainId or block below 0 is no state this rule writes, by the re
   const never = (why: string) => (e: unknown) => e instanceof CheckpointMismatch && e.message.endsWith(`never writes: ${why}`);
   assert.doesNotThrow(resume(() => {}));
   assert.throws(resume((s) => (s.chainId = -1n)), never("chainId"));
+  assert.throws(resume((s) => (s.chainId = 1n << 256n)), never("chainId"));
   assert.throws(resume((s) => (s.atBlock = -1n)), never("N, count or atBlock"));
   assert.throws(resume((s) => (s.versions[0]!.block = -1n)), never("version 0's block"));
   assert.throws(resume((s) => (s.sales[0]!.block = -1n)), never("a sale"));

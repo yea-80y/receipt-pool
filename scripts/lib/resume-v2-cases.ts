@@ -385,6 +385,20 @@ export const resumeCases: ResumeCase[] = [
     expect: (r, state) =>
       state.atBlock === ((1n << 64n) - 1n).toString() && JSON.stringify(r.resume) === JSON.stringify(state) ? null : `state atBlock ${state.atBlock}, given back ${JSON.stringify(r.resume) === JSON.stringify(state)}`,
   },
+  {
+    name: "resume/chain-id-at-the-top",
+    about: "the seated life's state at its end, its chainId and the input's 2^256 - 1, the largest: resumed with nothing new, it is read and given back",
+    build: () => {
+      const { state, input } = at(seatedLife().j, 9n);
+      state.chainId = ((1n << 256n) - 1n).toString();
+      input.event.chainId = state.chainId;
+      return { state, input, whole: null };
+    },
+    expect: (r, state) =>
+      state.chainId === ((1n << 256n) - 1n).toString() && r.applied.length === 0 && JSON.stringify(r.resume) === JSON.stringify(state)
+        ? null
+        : `applied ${r.applied.length}, given back ${JSON.stringify(r.resume) === JSON.stringify(state)}`,
+  },
 ];
 
 // ------------------------------------------------------------------ refused
@@ -817,6 +831,11 @@ export const resumeRefusals: ResumeRefusal[] = [
   }),
   mirrored("chain-id-79-digits", "chainId 10^78 (79 digits), the input's the same", `chainId is not a decimal string: "1${"0".repeat(78)}"`, 4n, (s, x) => {
     s.chainId = `1${"0".repeat(78)}`;
+    x.event.chainId = s.chainId;
+  }),
+  // A state's chainId is bounded as an input's (below 2^256): a reader without the clause refuses the input instead.
+  mirrored("chain-id-too-wide", "chainId 2^256, the input's the same", "chainId", 4n, (s, x) => {
+    s.chainId = (1n << 256n).toString();
     x.event.chainId = s.chainId;
   }),
   mirrored("void-owned", "a void ticket (v 0, flags 0, no misses) with an owner", "ticket 12's state", 9n, (s) => (ticket(s, SEAT.hidden4).state.owner = hex(A.addr))),

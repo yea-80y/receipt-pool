@@ -309,6 +309,8 @@ def _load_checkpoint(st) -> Checkpoint:
     if not isinstance(st, dict):
         _bad("not an object")
     chain_id = _decimal(st["chainId"], "chainId")
+    if chain_id >= 1 << 256:  # as an input's (SPEC 6.2): else a reader refuses the input at check 2 instead
+        _bad("chainId is not a whole number below 2^256")
     pool = _sized(st["pool"], 20, "pool")
     event_key = _sized(st["eventKey"], 32, "eventKey")
     root = _sized(st["root"], 32, "root")
