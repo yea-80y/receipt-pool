@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { RpcChain, finalStream, type ChainConfig } from "./chain.ts";
-import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, type EngineConfig } from "./engine.ts";
+import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, alarms, type EngineConfig } from "./engine.ts";
 import { inbox } from "./inbox.ts";
 import { readPosterSet } from "./keys.ts";
 import { HttpSwarm, Mirror } from "./mirror.ts";
@@ -119,8 +119,8 @@ async function main() {
       const state = `${turn}${r.filler ? ", filler only" : ""}${r.behind.length ? `, behind at ${r.behind.join(" ")}` : ""}`;
       if (state !== lastState) console.log(`${new Date().toISOString()} ${state}`);
       lastState = state;
-      // As loud as a tick that fails, every tick: what needed the read did not happen.
-      for (const f of r.failed) console.log(`${new Date().toISOString()} read failed: ${f.slice(0, 200)}`);
+      // As loud as a tick that fails, on every tick they hold, never once for a run of them.
+      for (const line of alarms(r)) console.log(`${new Date().toISOString()} ${line}`);
       const moved = r.posted.length + r.resigned.length + r.raised.length + r.cancelled.length + r.dead.length + r.requeued.length + r.retired.length;
       if (r.finalised || moved || r.skipped.length || r.unsimulated) {
         console.log(

@@ -66,6 +66,11 @@ export interface OurBatch {
   dead: number;
   /** An id of its real entries found landed in another batch of either poster set. */
   elsewhere: Hex | null;
+  /**
+   * A transaction it was sent in was mined without landing it: its bytes are public, so it is never taken apart (the
+   * public could then set it beside the batches its entries went out in).
+   */
+  public: boolean;
   /** Final in the stream: done. Apart: taken apart, its entries back in the queue. */
   outcome: "open" | "final" | "apart";
 }
@@ -85,6 +90,7 @@ type Rec =
   | ({ t: "cancel"; root: Hex; nonce: number } & TxRec)
   | { t: "dead"; root: Hex; attempts: number; block: string; time: string }
   | { t: "elsewhere"; root: Hex; id: Hex }
+  | { t: "public"; root: Hex }
   | { t: "apart"; root: Hex }
   | { t: "fin"; poster: Hex; index: number; root: Hex; ids: Hex[]; count: number; fp: Hex; block: string; time: string; at: string }
   | { t: "booking"; id: string; start: number; count: number; till: Hex; at: number };
@@ -228,7 +234,7 @@ export class Store {
         return;
       }
       case "freeze": {
-        this.batches.set(r.root, { root: r.root, slot: r.slot, payload: r.payload, entries: r.entries, key: r.key, at: r.at, attempts: [], dead: 0, elsewhere: null, outcome: "open" });
+        this.batches.set(r.root, { root: r.root, slot: r.slot, payload: r.payload, entries: r.entries, key: r.key, at: r.at, attempts: [], dead: 0, elsewhere: null, public: false, outcome: "open" });
         for (const id of placeIds(r.payload)) this.openIds.set(id, r.root);
         this.placedSlots.add(r.slot);
         const bid = bookingOf(r.slot);
@@ -269,6 +275,9 @@ export class Store {
         b.elsewhere ??= r.id;
         return;
       }
+      case "public":
+        this.batches.get(r.root)!.public = true;
+        return;
       case "apart": {
         const b = this.batches.get(r.root)!;
         b.outcome = "apart";
@@ -386,6 +395,11 @@ export class Store {
 
   elsewhere(root: Hex, id: Hex): void {
     this.write({ t: "elsewhere", root, id });
+  }
+
+  /** A transaction the batch was sent in was mined without landing it: its bytes are public. */
+  public(root: Hex): void {
+    this.write({ t: "public", root });
   }
 
   /** Takes a dead batch apart: its entries still waiting go back to the queue. */

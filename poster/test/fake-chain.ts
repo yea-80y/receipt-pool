@@ -112,6 +112,12 @@ export class FakeChain implements ChainPort {
   readonly censorKeys = new Set<number>();
   /** Simulations get no answer while set. */
   simulateFails = false;
+  /** Cancels stay in the pool, unmined, while set. */
+  censorCancels = false;
+  /** A gas key's nonce at this block gets no answer. */
+  nonceFailsAt: bigint | null = null;
+  /** Receipt reads get no answer while set. */
+  receiptsFail = false;
   /** Reads of these tags fail (an operator that does not answer, or two that disagree). */
   readonly failReads = new Set<BlockTag>();
   /** A broadcast this answers for is lost on the way, with that answer (one request that fails). */
@@ -147,7 +153,8 @@ export class FakeChain implements ChainPort {
   private readonly history: number[][];
   private readonly mempool = new Map<string, FakeTx>();
   private readonly byRaw = new Map<Hex, FakeTx>();
-  private readonly mined = new Set<Hex>();
+  /** The hashes of our transactions mined in the chain as it stands. */
+  private readonly minedTx = new Set<Hex>();
   /** The time of the next block, when a reorg rebuilds from an earlier one. */
   private nextTime: bigint | null = null;
   private uid = 0;
@@ -195,6 +202,7 @@ export class FakeChain implements ChainPort {
       signCancel: (k, n, f) => c.signCancel(offset + k, n, f),
       simulate: (k, call, at, gas) => c.simulate(offset + k, call, at, gas),
       broadcast: (raw) => c.broadcast(raw),
+      mined: (hashes) => c.mined(hashes),
     };
   }
 
@@ -231,8 +239,9 @@ export class FakeChain implements ChainPort {
       for (const tx of [...this.mempool.values()].sort((a, b) => a.nonce - b.nonce)) {
         if (tx.nonce !== this.nonces[tx.key] || tx.fees.maxFeePerGas < this.baseFeeWei) continue;
         if ((this.censorPosts || this.censorKeys.has(tx.key)) && tx.kind === "post") continue;
+        if (this.censorCancels && tx.kind === "cancel") continue;
         this.mempool.delete(slotOf(tx.key, tx.nonce));
-        this.mined.add(tx.hash);
+        this.minedTx.add(tx.hash);
         this.nonces[tx.key]!++;
         this.execute(tx.key, tx.nonce, tx.call, number, time);
         txs.push(tx);
@@ -278,6 +287,7 @@ export class FakeChain implements ChainPort {
   }
 
   async nonce(key: number, at: "pending" | BlockRef): Promise<number> {
+    if (at !== "pending" && at.number === this.nonceFailsAt) throw new Error(`eth_getTransactionCount at ${at.number}: no answer`);
     if (at !== "pending") return this.history[Number(this.canonical(at).number)]![key]!;
     let n = this.nonces[key]!;
     while (this.mempool.has(slotOf(key, n))) n++;
@@ -434,7 +444,7 @@ export class FakeChain implements ChainPort {
     if (this.dropBroadcasts) return "dropped";
     const lost = this.lose?.(tx) ?? null;
     if (lost !== null) return lost;
-    if (this.mined.has(tx.hash)) return null;
+    if (this.minedTx.has(tx.hash)) return null;
     if (tx.nonce < this.nonces[tx.key]!) return "nonce too low";
     const rival = this.mempool.get(slotOf(tx.key, tx.nonce));
     if (rival) {
@@ -455,6 +465,12 @@ export class FakeChain implements ChainPort {
       gas: tx.fees.gas,
     });
     return null;
+  }
+
+  /** Receipts: any of these mined in the chain as it stands (landed or refused). */
+  async mined(hashes: readonly Hex[]): Promise<boolean> {
+    if (this.receiptsFail) throw new Error("eth_getTransactionReceipt: no answer");
+    return hashes.some((h) => this.minedTx.has(h));
   }
 
   /** The transaction the pool holds at a gas key's nonce, if any. */
@@ -537,7 +553,7 @@ export class FakeChain implements ChainPort {
     const dropped = this.blocks.splice(Number(keep) + 1);
     for (const b of dropped) {
       for (const tx of b.txs) {
-        this.mined.delete(tx.hash);
+        this.minedTx.delete(tx.hash);
         if (!reinject) continue;
         this.mempool.set(slotOf(tx.key, tx.nonce), tx);
         if (tx.call) this.putBack.push({ key: tx.key, nonce: tx.nonce, root: toHex(chunkAddress(tx.call.payload)) as Hex, deadline: tx.call.deadline, at: this.clock() });

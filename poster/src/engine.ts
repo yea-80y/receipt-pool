@@ -71,6 +71,11 @@ export interface ChainPort {
   simulate(key: number, call: PostCall, at: BlockRef, gas: bigint): Promise<string | null>;
   /** Broadcasts; null when taken (or already known), else the refusal. */
   broadcast(raw: Hex): Promise<string | null>;
+  /**
+   * Whether either reading operator holds a receipt for any of these transactions, at any block, landed or refused.
+   * Throws when one gives no answer and the other shows none.
+   */
+  mined(hashes: readonly Hex[]): Promise<boolean>;
 }
 
 export interface EngineConfig {
@@ -136,6 +141,13 @@ export interface TickReport {
   requeued: Hex[];
   /** Dead batches with no entry left waiting: never sent again. */
   retired: Hex[];
+  /**
+   * Dead batches due to be taken apart but held: a transaction they were sent in is not yet spent at the safe block
+   * (a cancel still pending), so it could still be mined and show their bytes.
+   */
+  unspent: Hex[];
+  /** Dead batches found public this tick (a transaction of theirs mined without landing them): never taken apart. */
+  public: Hex[];
   /** Entries waiting that a batch of either poster set carries past the final points: not placed this tick. */
   held: number;
   skipped: string[];
@@ -161,6 +173,18 @@ export interface TickReport {
   filler: boolean;
   /** The turn this tick could sign under (its window and deadline), or null: no new Post this tick. */
   turn: Turn | null;
+}
+
+/**
+ * What an operator must see on every tick it holds, not once for a run of ticks: a read that failed (what needed it
+ * did not happen) and a dead batch kept from being taken apart.
+ */
+export function alarms(r: TickReport): string[] {
+  return [
+    ...r.failed.map((f) => `read failed: ${f.slice(0, 200)}`),
+    ...r.unspent.map((root) => `dead, not taken apart: ${root} has a transaction not yet spent at the safe block`),
+    ...r.public.map((root) => `public: ${root} was mined without landing; it goes out again as the same bytes, never apart`),
+  ];
 }
 
 /** The ids of a payload's 25 places, read through the library so the batch layout lives in one place. */
@@ -246,6 +270,8 @@ export class Engine {
       dead: [],
       requeued: [],
       retired: [],
+      unspent: [],
+      public: [],
       held: 0,
       skipped: [],
       vetoed: false,
@@ -286,7 +312,7 @@ export class Engine {
         if (this.waiting(x).length === 0) {
           this.store.apart(x.root);
           report.retired.push(x.root);
-        } else if (x.elsewhere !== null) {
+        } else if (x.elsewhere !== null && !x.public && (await this.mayTakeApart(x, safe, report))) {
           this.store.apart(x.root);
           report.requeued.push(x.root);
         }
@@ -474,6 +500,32 @@ export class Engine {
     }
   }
 
+  /**
+   * Whether a dead batch, one of whose entries landed elsewhere, may be taken apart now. Only once its key's nonce at
+   * the safe block (both operators, the lower) has passed every transaction it was sent in, so none of them can still
+   * be mined; and only if none of them was mined at all (a receipt from either operator): one mined without landing
+   * it made its bytes public, and it then goes out again as the same bytes, never apart. A read that fails takes
+   * nothing apart this tick.
+   */
+  private async mayTakeApart(x: OurBatch, safe: PostersSync, report: TickReport): Promise<boolean> {
+    try {
+      const last = Math.max(...x.attempts.map((a) => a.nonce));
+      if ((await this.chain.nonce(x.key, safe.block)) <= last) {
+        report.unspent.push(x.root);
+        return false;
+      }
+      if (await this.chain.mined(x.attempts.flatMap((a) => a.txs.map((t) => t.hash)))) {
+        this.store.public(x.root);
+        report.public.push(x.root);
+        return false;
+      }
+      return true;
+    } catch (e) {
+      report.failed.push(`taking ${x.root} apart: ${(e as Error).message}`);
+      return false;
+    }
+  }
+
   /** A batch's real entries still waiting on it. */
   private waiting(x: OurBatch): Hex[] {
     return x.entries.filter((e) => {
@@ -562,7 +614,8 @@ export class Engine {
     for (const x of this.store.openBatches()) {
       if (x.key !== k) continue;
       if (x.dead < x.attempts.length) free &&= landedNow.has(x.root);
-      else resign ??= x;
+      // One due to be taken apart (an entry of it landed elsewhere, its bytes not public) waits for that instead.
+      else if (x.elsewhere === null || x.public) resign ??= x;
     }
     return { free, resign };
   }

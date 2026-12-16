@@ -173,6 +173,39 @@ test("a gas key's nonce at a block is asked of both reading operators at that bl
   }
 });
 
+test("a receipt for any of a batch's transactions from either reading operator makes it mined; one silent while the other shows none is no verdict", async () => {
+  const a = await operator(new Map());
+  const b = await operator(new Map());
+  const send = await operator(new Map());
+  try {
+    const chain = new RpcChain({ ...CFG, operators: [{ name: "a", url: a.url }, { name: "b", url: b.url }], sendUrl: send.url }, { poster: POSTER, gas: GAS });
+    const hashes = [`0x${"01".repeat(32)}`, `0x${"02".repeat(32)}`] as Hex[];
+    const receipt = { result: { status: "0x0", blockNumber: "0x7" } };
+    const none = { result: null };
+    const silent = { error: { code: -32000, message: "unavailable" } };
+    const cases: [object, object, boolean | "throws"][] = [
+      [none, none, false],
+      [receipt, none, true],
+      [none, receipt, true],
+      [receipt, silent, true],
+      [silent, receipt, true],
+      [none, silent, "throws"],
+      [silent, none, "throws"],
+      [silent, silent, "throws"],
+    ];
+    for (const [x, y, want] of cases) {
+      a.answers.set("eth_getTransactionReceipt", x);
+      b.answers.set("eth_getTransactionReceipt", y);
+      if (want === "throws") await assert.rejects(chain.mined(hashes), JSON.stringify([x, y]));
+      else assert.equal(await chain.mined(hashes), want, JSON.stringify([x, y]));
+    }
+    for (const op of [a, b]) assert.deepEqual(op.calls.slice(-2), hashes.map((h) => ({ method: "eth_getTransactionReceipt", params: [h] })), "every hash, of both");
+    assert.equal(send.calls.length, 0);
+  } finally {
+    for (const op of [a, b, send]) op.close();
+  }
+});
+
 test("a poster set's keys pair one to one, and no key is listed twice in either role", () => {
   assert.throws(() => new RpcChain(CFG, { poster: POSTER, gas: [GAS[0]!] }), /one gas key per poster key/);
   assert.throws(() => new RpcChain(CFG, { poster: [], gas: [] }), /at least one poster key/);

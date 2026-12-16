@@ -171,6 +171,19 @@ export class RpcChain implements ChainPort {
     throw new Error(`eth_call: ${String(message ?? "error")}`);
   }
 
+  /**
+   * A receipt from either reader for any of the hashes, whatever its block (safe or not) or status. Fails toward
+   * "mined": one operator's receipt is enough, and no answer from one while the other shows none is no verdict.
+   */
+  async mined(hashes: readonly Hex[]): Promise<boolean> {
+    const asked = await Promise.allSettled(
+      this.ops.map(async (op) => (await batch(op.transport, hashes.map((h) => ({ method: "eth_getTransactionReceipt", params: [h] })))).some((r) => r !== null)),
+    );
+    if (asked.some((a) => a.status === "fulfilled" && a.value)) return true;
+    for (const a of asked) if (a.status === "rejected") throw a.reason;
+    return false;
+  }
+
   async broadcast(raw: Hex): Promise<string | null> {
     try {
       await this.one("eth_sendRawTransaction", [raw]);

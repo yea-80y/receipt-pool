@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { buildBatch, chunkAddress, entryAt, equal, fromHex, toHex, type Bytes } from "../../src/index.ts";
-import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, payloadIds, raise, type EngineConfig } from "../src/engine.ts";
+import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, alarms, payloadIds, raise, type EngineConfig } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, slotId, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
 import { FakeChain, STRANGER, TILL, TILLS, posterAddress } from "./fake-chain.ts";
@@ -236,6 +236,81 @@ test("an entry of a dead batch final in the other set's batch, never seen at a s
   await p.engine.tick();
   for (const e of es) assert.equal(occurrences(p.chain, e), 1, "once in the batches of the two sets");
   assert.equal(p.store.entries.size, 0);
+});
+
+test("a dead batch waits to be taken apart while a transaction of it can still be mined; mined refused, its bytes are public: never apart", async () => {
+  const p = await setup(1, { otherKeys: [OTHER_HEX] });
+  const es = Array.from({ length: 4 }, entry);
+  for (const e of es) p.store.add(e, TILL, T0);
+  p.chain.censorPosts = true;
+  await p.engine.tick();
+  const [x] = p.store.openBatches();
+  const post = p.chain.pooledPosts()[0]!;
+  p.at(0, 270);
+  await p.engine.tick();
+  // The cancel is stuck in the pool; meanwhile the other set lands one of the batch's entries.
+  p.chain.censorCancels = true;
+  p.chain.mine();
+  p.chain.external(carrying(es[0]!), OTHER);
+  p.at(0, 300);
+  p.chain.makeSafe();
+  const dead = await p.engine.tick();
+  assert.deepEqual([dead.dead, dead.requeued, dead.unspent], [[x!.root], [], [x!.root]], "its nonce not yet spent at the safe block: held");
+  assert.deepEqual(alarms(dead), [`dead, not taken apart: ${x!.root} has a transaction not yet spent at the safe block`]);
+  p.advance(1);
+  assert.deepEqual((await p.engine.tick()).unspent, [x!.root], "every tick it holds");
+  assert.equal(p.store.queued().length, 0, "its entries stay on it");
+  // The sequencer drops the cancel and mines the post someone kept: refused, its bytes now in a block.
+  const cancel = p.chain.pooled(0, 0)!.hash;
+  p.chain.forget(cancel);
+  assert.equal(await p.chain.broadcast(post.raw), null);
+  p.chain.censorPosts = false;
+  p.chain.mine();
+  assert.deepEqual(p.chain.refused.map((r) => r.reason), ["Expired"]);
+  p.chain.makeSafe();
+  const pub = await p.engine.tick();
+  assert.deepEqual([pub.requeued, pub.unspent, pub.public, x!.public], [[], [], [x!.root], true]);
+  assert.deepEqual(alarms(pub), [`public: ${x!.root} was mined without landing; it goes out again as the same bytes, never apart`]);
+  // Its key's next turn: out again as the same bytes, although one of its entries is in the other set's batch.
+  p.chain.censorCancels = false;
+  p.at(1, 1);
+  p.chain.makeSafe();
+  assert.deepEqual((await p.engine.tick()).resigned, [x!.root]);
+  p.chain.mine();
+  assert.equal(p.chain.shown.size, 1, "only ever these 4,000 bytes");
+  assert.equal(p.chain.landed.at(-1)!.root.length, 32);
+  assert.ok(equal(p.chain.landed.at(-1)!.payload, fromHex(x!.payload)));
+  // Recorded: a restart keeps it.
+  await p.restart();
+  assert.equal(p.store.batches.get(x!.root)!.public, true);
+});
+
+test("a receipt or nonce read that fails takes nothing apart that tick, and says so", async () => {
+  for (const fault of ["receipts", "nonce"] as const) {
+    const p = await setup(1, { otherKeys: [OTHER_HEX] });
+    const es = Array.from({ length: 4 }, entry);
+    for (const e of es) p.store.add(e, TILL, T0);
+    p.chain.censorPosts = true;
+    await p.engine.tick();
+    const [x] = p.store.openBatches();
+    p.at(0, 270);
+    await p.engine.tick();
+    p.chain.mine(); // the cancel is mined: the post can no longer be
+    p.chain.external(carrying(es[0]!), OTHER);
+    p.at(0, 300);
+    p.chain.makeSafe();
+    p.chain.mineEmpty(1); // the latest block past the safe one
+    if (fault === "receipts") p.chain.receiptsFail = true;
+    else p.chain.nonceFailsAt = p.chain.safeBlock;
+    const r = await p.engine.tick();
+    assert.deepEqual([r.dead, r.requeued, x!.public], [[x!.root], [], false], fault);
+    assert.ok(r.failed.some((f) => f.startsWith(`taking ${x!.root} apart: `)), fault);
+    assert.ok(alarms(r).some((l) => l.startsWith(`read failed: taking ${x!.root} apart: `)), fault);
+    p.chain.receiptsFail = false;
+    p.chain.nonceFailsAt = null;
+    p.advance(1);
+    assert.deepEqual((await p.engine.tick()).requeued, [x!.root], `${fault}: the next tick, once it answers`);
+  }
 });
 
 test("an entry of a dead batch landed by a poster outside both sets takes nothing apart: the same bytes go out again at the key's next turn", async () => {
