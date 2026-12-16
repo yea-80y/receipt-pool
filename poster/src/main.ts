@@ -1,10 +1,11 @@
 // The poster program: node --import tsx src/main.ts <config.json>. Logs counts only, never an entry or an address.
 
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { RpcChain, finalStream, type ChainConfig } from "./chain.ts";
-import { Engine, ROLE_DEFAULTS, type EngineConfig } from "./engine.ts";
+import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, type EngineConfig } from "./engine.ts";
 import { inbox } from "./inbox.ts";
+import { readPosterSet } from "./keys.ts";
 import { HttpSwarm, Mirror } from "./mirror.ts";
 import { DEFAULT_SCHEDULE, type ScheduleConfig } from "./schedule.ts";
 import { Store } from "./store.ts";
@@ -27,9 +28,14 @@ interface FileConfig {
   chainId: string;
   stream: Hex;
   operators: ChainConfig["operators"];
-  sendUrl?: string;
-  /** JSON array of private keys, readable by the owner only. */
-  keysFile: string;
+  /** The one operator every transaction goes to: a URL, never a list. Refused at start if it shows its pool. */
+  sendUrl: string;
+  /** The send operator is a node of the poster's own, nobody else can ask it: it may answer txpool_* to us. */
+  sendPrivate?: boolean;
+  /** JSON array of the poster keys (they sign Post, hold no funds, never send), readable by the owner only. */
+  posterKeysFile: string;
+  /** JSON array of the gas keys, gas key k sending poster key k's posts, in a file of its own, owner only. */
+  gasKeysFile: string;
   /** The tills this poster takes entries from: public addresses (they sign each request) and places per batch. */
   tills: { address: Hex; share: number }[];
   /** Places left after the shares go to tills with more waiting (default true); false keeps them filler. */
@@ -39,17 +45,17 @@ interface FileConfig {
   schedule?: Partial<Omit<ScheduleConfig, "feeCeilingWei">> & { feeCeilingWei?: string };
   priorityFeeWei?: string;
   gasLimit?: string;
-  /** A post's deadline, in seconds after it is signed (default 600). */
+  /** A post's deadline, in seconds after the agreed latest block's time (default 600). */
   deadlineSeconds?: number;
-  landTimeoutSeconds?: number;
+  /** Required, no default (SPEC §9 starts it at 30): no post sent or left pending within this of its deadline. */
+  marginSeconds: number;
+  /** Nothing sent unless the machine's clock is within this of the latest block's time (default 10). */
+  freshnessSeconds?: number;
+  /** A pending post is raised 25% after this long, twice at most (default 6). */
+  stuckSeconds?: number;
+  /** A pending post is simulated and sent again this often (default 30); a cancel goes again every tick. */
   resendSeconds?: number;
   tickSeconds?: number;
-}
-
-function ownerOnly(path: string): string {
-  const mode = statSync(path).mode & 0o777;
-  if (mode & 0o077) throw new Error(`${path} is readable by others (mode ${mode.toString(8)}): chmod 600`);
-  return readFileSync(path, "utf8");
 }
 
 async function main() {
@@ -59,7 +65,7 @@ async function main() {
   if (c.mode === "mirror") return runMirror(c);
   if (c.mode !== "poster" && c.mode !== "standby") throw new Error(`mode ${String(c.mode)}: "poster", "standby" or "mirror"`);
   if (c.mode === "standby" && !c.otherKeys?.length) throw new Error("a standby needs the main poster's published keys (otherKeys)");
-  const keys = JSON.parse(ownerOnly(c.keysFile)) as Hex[];
+  const keys = readPosterSet(c.posterKeysFile, c.gasKeysFile);
   const tills = new Map((c.tills ?? []).map((s) => [s.address.toLowerCase(), s.share] as const));
   if (tills.size !== (c.tills ?? []).length) throw new Error("a till is listed twice");
   const schedule: ScheduleConfig = {
@@ -71,8 +77,11 @@ async function main() {
     schedule,
     priorityFeeWei: BigInt(c.priorityFeeWei ?? "1000000"),
     gasLimit: BigInt(c.gasLimit ?? "250000"),
-    landTimeoutSeconds: c.landTimeoutSeconds ?? 300,
-    resendSeconds: c.resendSeconds ?? 30,
+    deadlineSeconds: c.deadlineSeconds ?? SEND_DEFAULTS.deadlineSeconds,
+    marginSeconds: c.marginSeconds,
+    freshnessSeconds: c.freshnessSeconds ?? SEND_DEFAULTS.freshnessSeconds,
+    stuckSeconds: c.stuckSeconds ?? SEND_DEFAULTS.stuckSeconds,
+    resendSeconds: c.resendSeconds ?? SEND_DEFAULTS.resendSeconds,
     role: c.mode === "standby" ? "standby" : "main",
     otherKeys: c.otherKeys ?? [],
     handoverQuietBlocks: c.handoverQuietBlocks ? BigInt(c.handoverQuietBlocks) : ROLE_DEFAULTS.handoverQuietBlocks,
@@ -80,24 +89,16 @@ async function main() {
     tills,
     spareToTills: c.spareToTills ?? true,
   };
+  const chain = new RpcChain({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, sendUrl: c.sendUrl, sendPrivate: c.sendPrivate === true }, keys);
+  await chain.checkSendOperator();
   const store = Store.open(c.dataDir);
-  const chain = new RpcChain(
-    {
-      chainId: BigInt(c.chainId),
-      stream: c.stream,
-      operators: c.operators,
-      ...(c.sendUrl ? { sendUrl: c.sendUrl } : {}),
-      ...(c.deadlineSeconds !== undefined ? { deadlineSeconds: c.deadlineSeconds } : {}),
-    },
-    keys,
-  );
   const engine = new Engine(store, chain, cfg);
   await engine.init();
   const server = createServer(
     inbox(store, { tills: new Set(tills.keys()), openPerMinute: c.inbox.openPerMinute, ...(c.inbox.maxActiveBookings ? { maxActiveBookings: c.inbox.maxActiveBookings } : {}) }),
   );
   await new Promise<void>((r) => server.listen(c.inbox.port, c.inbox.host, r));
-  console.log(`${c.mode}: ${keys.length} keys, inbox on ${c.inbox.host}:${c.inbox.port}, window ${schedule.windowSeconds} s`);
+  console.log(`${c.mode}: ${keys.poster.length} poster keys, inbox on ${c.inbox.host}:${c.inbox.port}, window ${schedule.windowSeconds} s`);
 
   let running = true;
   let lastState: string | null = null;
@@ -114,9 +115,10 @@ async function main() {
       const state = `${r.standby ?? "main"}${r.filler ? ", filler only" : ""}`;
       if (state !== lastState) console.log(`${new Date().toISOString()} ${state}`);
       lastState = state;
-      if (r.finalised || r.posted.length || r.cancelled.length || r.requeued.length || r.skipped.length) {
+      const moved = r.posted.length + r.resigned.length + r.raised.length + r.cancelled.length + r.dead.length + r.requeued.length + r.retired.length;
+      if (r.finalised || moved || r.skipped.length || r.unsimulated) {
         console.log(
-          `${new Date().toISOString()} posted ${r.posted.length} final ${r.finalised} cancelled ${r.cancelled.length} requeued ${r.requeued.length} skipped ${r.skipped.length} waiting ${store.queued().length}`,
+          `${new Date().toISOString()} posted ${r.posted.length} again ${r.resigned.length} raised ${r.raised.length} final ${r.finalised} cancelled ${r.cancelled.length} dead ${r.dead.length} apart ${r.requeued.length} retired ${r.retired.length} skipped ${r.skipped.length} unsimulated ${r.unsimulated}${r.vetoed ? " (clock off the chain: nothing sent)" : ""} waiting ${store.queued().length}`,
         );
       }
     } catch (e) {

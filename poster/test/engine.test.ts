@@ -4,13 +4,13 @@ import { mkdtempSync, rmSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { buildBatch, entryAt, equal, type Bytes } from "../../src/index.ts";
-import { Engine, ROLE_DEFAULTS, type EngineConfig } from "../src/engine.ts";
+import { buildBatch, entryAt, equal, toHex, type Bytes } from "../../src/index.ts";
+import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, raise, type EngineConfig } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
 import { FakeChain, TILL, TILLS } from "./fake-chain.ts";
 
-const CFG: EngineConfig = { schedule: DEFAULT_SCHEDULE, priorityFeeWei: 1_000_000n, gasLimit: 250_000n, landTimeoutSeconds: 120, resendSeconds: 30, ...ROLE_DEFAULTS, tills: TILLS };
+const CFG: EngineConfig = { schedule: DEFAULT_SCHEDULE, priorityFeeWei: 1_000_000n, gasLimit: 250_000n, ...SEND_DEFAULTS, marginSeconds: 30, ...ROLE_DEFAULTS, tills: TILLS };
 const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, TILL);
 const W = 600;
 const T0 = 1000 * W * 1000 + 1000; // 1 s into window 1000, in ms
@@ -86,37 +86,45 @@ test("when, from which key and at what fee never depend on the queue", async () 
   assert.deepEqual(runs[1]!.sent, runs[0]!.sent);
 });
 
-test("a post that never lands is replaced at its nonce; only then do its entries go back, and they land once", async () => {
+test("a post that never lands: cancelled at its margin, dead once a safe block passes its deadline, then the same bytes under a new Post", async () => {
   const { chain, store, engine, advance } = await setup();
   const es = Array.from({ length: 5 }, entry);
   for (const e of es) store.add(e, TILL, T0);
-  chain.dropBroadcasts = true;
+  chain.censorPosts = true; // the operator keeps it, nobody includes it
   await engine.tick();
+  const [x] = store.openBatches();
+  const first = x!.attempts[0]!;
+  assert.equal(first.deadline, BigInt(Math.floor(T0 / 1000)) + 600n, "the latest block's time plus deadlineSeconds");
+  advance(600 - 30 - 1); // latest + margin = deadline - 1: still in time
   chain.mine();
-  assert.equal(chain.landed.length, 0);
-  advance(100);
   assert.deepEqual((await engine.tick()).cancelled, []);
-  chain.dropBroadcasts = false;
-  advance(30);
+  advance(2);
   const r = await engine.tick();
-  assert.equal(r.cancelled.length, 1);
+  assert.deepEqual(r.cancelled, [x!.root], "past the margin: replaced at its nonce by a transfer that posts nothing");
   const cancel = chain.sent.at(-1)!;
-  assert.equal(cancel.kind, "cancel");
-  assert.equal(cancel.nonce, 0);
-  assert.ok(cancel.maxPriorityFeePerGas * 10n >= CFG.priorityFeeWei * 11n);
-  assert.equal(store.queued().length, 0, "nothing goes back before the cancel is mined");
+  assert.deepEqual([cancel.kind, cancel.nonce, cancel.gas], ["cancel", 0, 21_000n]);
   chain.mine();
-  assert.equal((await engine.tick()).requeued.length, 0, "nor while the cancel is mined but not final");
-  chain.finalise();
-  assert.equal((await engine.tick()).requeued.length, 1);
-  assert.equal(store.queued().length, 5);
-  advance(W);
-  await engine.tick();
+  assert.equal(store.queued().length, 0, "a cancel gives nothing back");
+  advance(60);
   chain.mine();
+  const late = await engine.tick();
+  assert.deepEqual([late.dead, late.resigned, late.requeued], [[], [], []], "past its deadline at the latest block, not at a safe one: not dead");
+  chain.makeSafe();
+  const dead = await engine.tick();
+  assert.deepEqual(dead.dead, [x!.root]);
+  assert.deepEqual(dead.requeued, [], "none of its entries landed elsewhere: never taken apart");
+  assert.deepEqual(dead.resigned, [x!.root], "the same bytes again, on the same key, under a new Post");
+  const again = x!.attempts[1]!;
+  assert.deepEqual([again.seq, again.nonce], [0, 1]);
+  assert.ok(again.deadline > first.deadline);
+  chain.censorPosts = false;
+  chain.mine();
+  assert.equal(chain.landed.filter((l) => toHex(l.payload) === x!.payload).length, 1, "what lands is the frozen payload");
   chain.finalise();
   await engine.tick();
   for (const e of es) assert.equal(occurrences(chain, e), 1);
   assert.equal(store.entries.size, 0);
+  assert.deepEqual(chain.refused, []);
 });
 
 test("a reorg that drops the cancel and brings the post back: the entries land once, never twice", async () => {
@@ -126,13 +134,13 @@ test("a reorg that drops the cancel and brings the post back: the entries land o
   chain.dropBroadcasts = true;
   await engine.tick();
   chain.dropBroadcasts = false;
-  advance(130);
+  advance(600 - 29);
   assert.equal((await engine.tick()).cancelled.length, 1);
   chain.mine(); // the cancel takes nonce 0
   assert.deepEqual((await engine.tick()).requeued, []);
   chain.undoBlock(); // ...until a reorg takes it away, and a node that kept the post includes it instead
   const [post] = store.openBatches();
-  await chain.broadcast(post!.tx.raw);
+  await chain.broadcast(post!.attempts[0]!.txs[0]!.raw);
   chain.mine();
   chain.finalise();
   // Final, but its payload not yet to hand: the nonce is spent and the batch not taken in, yet its root is final.
@@ -153,31 +161,36 @@ test("a reorg that drops the cancel and brings the post back: the entries land o
   assert.equal(store.entries.size, 0);
 });
 
-test("a cancelled booked batch is due again: a booking is never dropped", async () => {
-  const { chain, store, engine, advance } = await setup(4, { ...CFG, landTimeoutSeconds: 60 });
+test("a dead booked batch goes out again as the same bytes, its slot not due again", async () => {
+  const { chain, store, engine, advance } = await setup(4, { ...CFG, deadlineSeconds: 60 });
   const now = Math.floor(T0 / 1000);
   const b = book(now, now + 3600, 18) as Booking;
   store.addBooking(b, T0);
   await engine.tick(); // the base window
   chain.mine();
   advance(3600);
-  chain.dropBroadcasts = true;
   assert.equal(store.activeBookings(), 1);
+  for (let k = 0; k < 60; k++) store.add(entry(), TILL, T0);
+  chain.censorPosts = true;
   const first = await engine.tick();
   assert.ok(first.posted.includes(`b:${b.id}:0`));
+  const booked = [...store.batches.values()].find((x) => x.slot === `b:${b.id}:0`)!;
   assert.equal(store.bookedCount.get(b.id), 1);
   assert.equal(store.activeBookings(), 0, "every item placed: it no longer counts against the cap");
-  chain.dropBroadcasts = false;
-  advance(90);
-  assert.equal((await engine.tick()).cancelled.length, 2, "the window's base batch and the booked one");
+  advance(31);
+  assert.equal((await engine.tick()).cancelled.length, 2, "the window's base batch and the booked one, at their margin");
   chain.mine();
+  advance(40);
   chain.finalise();
-  const back = await engine.tick();
-  assert.equal(back.requeued.length, 2);
-  assert.equal(store.bookedCount.get(b.id), 1, "given back by the requeue, taken again by the repost");
-  // The booked slot is due again in that same tick; the base window, still the same window, is not.
-  assert.deepEqual(back.posted, [`b:${b.id}:0`], JSON.stringify(back));
-  assert.deepEqual((await engine.tick()).posted, []);
+  const again = await engine.tick();
+  assert.equal(again.resigned.length, 2, "both dead, neither taken apart: the same bytes again");
+  assert.deepEqual(again.posted, [], "the booked slot was posted once and is not due again");
+  assert.equal(store.bookedCount.get(b.id), 1);
+  assert.equal(booked.attempts.length, 2);
+  chain.censorPosts = false;
+  chain.mine();
+  assert.equal(chain.landed.filter((l) => toHex(l.payload) === booked.payload).length, 1);
+  assert.deepEqual(chain.refused, []);
 });
 
 const A = "0x00000000000000000000000000000000000000a1" as const;
@@ -247,23 +260,44 @@ test("a booked batch: spare places go to its till too, never to another", async 
   assert.equal(fromA.filter((e) => booked.has(hexOf(e) as `0x${string}`)).length, 0);
 });
 
-test("a post stuck in the mempool is replaced: the cancel outbids it on both fees", async () => {
+test("a post stuck in the mempool: the same call raised 25% on both fees, twice; then the cancel outbids it at the margin", async () => {
   const { chain, store, engine, advance } = await setup();
   store.add(entry(), TILL, T0);
+  chain.censorPosts = true;
   await engine.tick();
   assert.equal(chain.pending(), 1);
-  advance(130);
+  const [x] = store.openBatches();
+  const a = x!.attempts[0]!;
+  const orig = chain.pooled(0, 0)!.fees;
+  advance(5);
+  assert.deepEqual((await engine.tick()).raised, [], "not before stuckSeconds");
+  advance(1);
+  assert.deepEqual((await engine.tick()).raised, [x!.root]);
+  advance(6);
+  assert.deepEqual((await engine.tick()).raised, [x!.root]);
+  advance(60);
+  assert.deepEqual((await engine.tick()).raised, [], "two raises at most: a third failure is the cancel at the margin");
+  const pooled = chain.pooled(0, 0)!;
+  assert.equal(pooled.kind, "post");
+  assert.equal(pooled.fees.maxFeePerGas, raise(raise(orig.maxFeePerGas)));
+  assert.equal(pooled.fees.maxPriorityFeePerGas, raise(raise(orig.maxPriorityFeePerGas)));
+  assert.equal(a.txs.length, 3);
+  assert.equal(new Set(chain.sent.filter((s) => s.kind === "post").map((s) => `${s.seq}:${s.deadline}`)).size, 1, "the same signed call every time");
+  assert.ok(pooled.fees.maxFeePerGas <= DEFAULT_SCHEDULE.feeCeilingWei, "two raises fit under the ceiling");
+  advance(600 - 72 - 29);
   assert.equal((await engine.tick()).cancelled.length, 1);
-  assert.equal(chain.sent.at(-1)!.kind, "cancel", "the node took the replacement");
-  assert.equal(chain.pending(), 1);
+  const cancel = chain.pooled(0, 0)!;
+  assert.equal(cancel.kind, "cancel", "the node took the replacement");
+  assert.ok(cancel.fees.maxFeePerGas * 10n >= pooled.fees.maxFeePerGas * 11n && cancel.fees.maxPriorityFeePerGas * 10n >= pooled.fees.maxPriorityFeePerGas * 11n);
   advance(10);
   assert.deepEqual((await engine.tick()).cancelled, [], "one cancel per post");
   chain.mine();
   assert.equal(chain.landed.length, 0);
+  assert.deepEqual(chain.refused, []);
 });
 
 test("a lost broadcast is sent again, and lands without a cancel", async () => {
-  const { chain, store, engine, advance } = await setup();
+  const { chain, store, engine, advance } = await setup(4, { ...CFG, stuckSeconds: 1e6 });
   store.add(entry(), TILL, T0);
   chain.dropBroadcasts = true;
   await engine.tick();
@@ -400,14 +434,14 @@ test("junk at a ticket's tag, final in another poster's batch, neither stands in
 });
 
 test("a key with a post in flight is passed over; with every key busy the slot waits", async () => {
-  const { chain, engine, advance } = await setup(2, { ...CFG, landTimeoutSeconds: 1e9 });
+  const { chain, engine, advance } = await setup(2, { ...CFG, deadlineSeconds: 100_000 });
   chain.dropBroadcasts = true;
   await engine.tick(); // window 1000 -> key 0, lost
   advance(2 * W); // window 1002 -> key 0 again, busy
   await engine.tick();
   assert.deepEqual(chain.sent, []);
   chain.dropBroadcasts = false;
-  const one = await setup(1, { ...CFG, landTimeoutSeconds: 1e9 });
+  const one = await setup(1, { ...CFG, deadlineSeconds: 100_000 });
   one.chain.dropBroadcasts = true;
   await one.engine.tick();
   one.advance(W);
@@ -462,6 +496,9 @@ test("a crash after signing: the journal holds the transaction, and a restart se
   a.chain.dropBroadcasts = false;
   const engine = new Engine(store, a.chain, CFG, () => a.clock.t);
   await engine.init();
+  assert.equal(a.chain.pending(), 0, "starting sends nothing: the first tick does, through every check");
+  a.advance(1);
+  await engine.tick();
   a.chain.mine();
   assert.equal(occurrences(a.chain, e), 1);
   assert.equal(a.chain.landed[0]!.root.length, 32);

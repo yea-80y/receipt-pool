@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { entryAt, equal, toHex, type Bytes } from "../../src/index.ts";
-import { Engine, ROLE_DEFAULTS, type EngineConfig, type TickReport } from "../src/engine.ts";
+import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, type EngineConfig, type TickReport } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
 import { FakeChain, TILL, TILLS } from "./fake-chain.ts";
@@ -21,8 +21,8 @@ const BASE: Omit<EngineConfig, "role" | "otherKeys"> = {
   schedule: DEFAULT_SCHEDULE,
   priorityFeeWei: 1_000_000n,
   gasLimit: 250_000n,
-  landTimeoutSeconds: 120,
-  resendSeconds: 30,
+  ...SEND_DEFAULTS,
+  marginSeconds: 30,
   handoverQuietBlocks: ROLE_DEFAULTS.handoverQuietBlocks,
   standbyWindows: ROLE_DEFAULTS.standbyWindows,
   tills: TILLS,

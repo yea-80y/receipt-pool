@@ -43,7 +43,11 @@ const CFG: EngineConfig = {
   schedule: { ...DEFAULT_SCHEDULE, windowSeconds: 2, feeCeilingWei: 10n ** 18n },
   priorityFeeWei: 1_000_000n,
   gasLimit: 250_000n,
-  landTimeoutSeconds: 3,
+  deadlineSeconds: 600,
+  marginSeconds: 30,
+  // Anvil makes a block only for a transaction or when asked: these tests keep their own clock, not the chain's.
+  freshnessSeconds: 3600,
+  stuckSeconds: 1000,
   resendSeconds: 1,
   ...ROLE_DEFAULTS,
   tills: TILLS,
@@ -51,11 +55,13 @@ const CFG: EngineConfig = {
 
 async function poster(keys = 2, cfg: EngineConfig = CFG, sub = "", clock = { t: Math.floor(Date.now() / 2000) * 2000 + 100 }) {
   // (The clock starts at a window's start, so the half-second steps below never cross into another one.)
-  const priv = Array.from({ length: keys }, () => toHex(new Uint8Array(randomBytes(32))) as Hex);
-  for (const k of priv) await a.fund(Buffer.from(privateKeyToAccount(k).address.slice(2), "hex"));
+  const fresh = () => Array.from({ length: keys }, () => toHex(new Uint8Array(randomBytes(32))) as Hex);
+  const set = { poster: fresh(), gas: fresh() };
+  // Only the gas keys are funded: a poster key holds nothing and never sends.
+  for (const k of set.gas) await a.fund(Buffer.from(privateKeyToAccount(k).address.slice(2), "hex"));
   const chain = new RpcChain(
-    { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }] },
-    priv,
+    { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }], sendUrl: a.url },
+    set,
   );
   const store = Store.open(join(dir, sub));
   const engine = new Engine(store, chain, cfg, () => clock.t);
@@ -127,34 +133,6 @@ test("a standby on a real node: idle while the main posts, takes over on chain t
   assert.equal(all.length, 3);
   for (const e of [...es, ...late]) assert.equal(count(all, e), 1);
   assert.equal(sb.store.entries.size, 0);
-});
-
-test("a lost post is replaced at its nonce on a real node; its entries then go out once", async () => {
-  const { store, engine, clock } = await poster();
-  const es = Array.from({ length: 4 }, entry);
-  for (const e of es) store.add(e, TILL, clock.t);
-  await a.rpc("evm_setAutomine", [false]);
-  await engine.tick();
-  await a.rpc("anvil_dropAllTransactions", []);
-  await a.rpc("evm_mine", []);
-  clock.t += 4000;
-  const r = await engine.tick();
-  assert.equal(r.cancelled.length, 1);
-  await a.rpc("evm_mine", []);
-  await a.rpc("evm_setAutomine", [true]);
-  clock.t += 500;
-  assert.equal((await engine.tick()).requeued.length, 0, "the cancel is mined, not final");
-  await a.finalise();
-  assert.equal((await engine.tick()).requeued.length, 1);
-  assert.equal(store.queued().length, 4);
-  clock.t += 2000;
-  await engine.tick();
-  await a.finalise();
-  clock.t += 500;
-  await engine.tick();
-  const all = await streamEntries();
-  for (const e of es) assert.equal(count(all, e), 1);
-  assert.equal(store.entries.size, 0);
 });
 
 test("the mirror on a real node: page 0 is the stream's records(0, 64) byte for byte, once batch 63 is final", async () => {

@@ -1,0 +1,121 @@
+// The program's start (main.ts), run as a program: the keys come from two owner-only files, the margin has no
+// default, and the send operator is checked before the journal is even opened. A local JSON-RPC server stands in for
+// the operators and records what it was asked.
+
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+
+let server: Server;
+let url = "";
+/** How the server answers txpool_status: with a pool, with null (nothing to show), or as an unknown method. */
+let pool: "shows" | "null" | "unknown" = "unknown";
+const asked: string[] = [];
+const dirs: string[] = [];
+
+before(async () => {
+  server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const msgs = JSON.parse(body) as { id: number; method: string }[] | { id: number; method: string };
+      const list = Array.isArray(msgs) ? msgs : [msgs];
+      const out = list.map((m) => {
+        asked.push(m.method);
+        if (m.method === "txpool_status" && pool !== "unknown") return { jsonrpc: "2.0", id: m.id, result: pool === "shows" ? { pending: "0x0", queued: "0x0" } : null };
+        return { jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } };
+      });
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(Array.isArray(msgs) ? out : out[0]));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const a = server.address();
+  url = `http://127.0.0.1:${typeof a === "object" && a ? a.port : 0}`;
+});
+after(() => {
+  server.close();
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+
+const key = () => `0x${randomBytes(32).toString("hex")}`;
+
+/** Runs main.ts on a config (with key files written owner-only unless `mode` says otherwise). */
+async function run(cfg: Record<string, unknown>, mode = 0o600): Promise<{ code: number; err: string; dataDir: string }> {
+  const d = mkdtempSync(join(tmpdir(), "rp-main-"));
+  dirs.push(d);
+  const posterKeysFile = join(d, "poster-keys.json");
+  const gasKeysFile = join(d, "gas-keys.json");
+  writeFileSync(posterKeysFile, JSON.stringify([key()]));
+  writeFileSync(gasKeysFile, JSON.stringify([key()]));
+  chmodSync(posterKeysFile, mode);
+  chmodSync(gasKeysFile, 0o600);
+  const dataDir = join(d, "data");
+  const full = {
+    mode: "poster",
+    chainId: "84532",
+    stream: `0x${"11".repeat(20)}`,
+    operators: [
+      { name: "a", url },
+      { name: "b", url },
+    ],
+    sendUrl: url,
+    posterKeysFile,
+    gasKeysFile,
+    tills: [],
+    dataDir,
+    inbox: { host: "127.0.0.1", port: 0, openPerMinute: 10 },
+    ...cfg,
+  };
+  const path = join(d, "config.json");
+  writeFileSync(path, JSON.stringify(full));
+  return new Promise((resolve) => {
+    execFile(process.execPath, ["--import", "tsx", new URL("../src/main.ts", import.meta.url).pathname, path], { timeout: 60_000 }, (e, _out, err) => {
+      resolve({ code: e ? ((e as { code?: number }).code ?? -1) : 0, err: String(err), dataDir });
+    });
+  });
+}
+
+test("a send operator that shows its pool is refused before the journal is opened, unless the config says it is the poster's own", async () => {
+  pool = "shows";
+  asked.length = 0;
+  const shown = await run({ marginSeconds: 30 });
+  assert.equal(shown.code, 1);
+  assert.match(shown.err, /shows its pool/);
+  assert.equal(existsSync(shown.dataDir), false, "nothing opened, nothing sent");
+  assert.deepEqual(asked, ["txpool_status"]);
+  asked.length = 0;
+  const own = await run({ marginSeconds: 30, sendPrivate: true });
+  assert.equal(own.code, 1);
+  assert.ok(asked.includes("eth_getTransactionCount"), "past the check: the engine's start reads the gas key's nonce");
+  // A null answer shows nothing.
+  pool = "null";
+  asked.length = 0;
+  const nothing = await run({ marginSeconds: 30 });
+  assert.doesNotMatch(nothing.err, /shows its pool/);
+  assert.ok(asked.includes("eth_getTransactionCount"));
+  pool = "unknown";
+});
+
+test("the margin has no default; every other sending setting does", async () => {
+  const none = await run({});
+  assert.equal(none.code, 1);
+  assert.match(none.err, /marginSeconds: required/);
+  asked.length = 0;
+  const set = await run({ marginSeconds: 30 });
+  assert.equal(set.code, 1);
+  assert.doesNotMatch(set.err, /Seconds/, "the engine took the defaults");
+  assert.ok(asked.includes("eth_getTransactionCount"));
+  assert.equal(existsSync(set.dataDir), true);
+});
+
+test("a key file anyone else may read is refused", async () => {
+  const r = await run({ marginSeconds: 30 }, 0o644);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /readable by others/);
+});

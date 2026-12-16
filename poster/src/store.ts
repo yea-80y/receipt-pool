@@ -1,10 +1,12 @@
 // The poster's durable state: one append-only journal, each record written and fsynced before it takes effect, the
-// whole state rebuilt by replaying it. An entry is on disk before its sender hears back; a transaction is on disk
-// (hash and raw bytes) before it is broadcast, so a crash anywhere leaves it rebroadcastable or cancellable.
+// whole state rebuilt by replaying it. An entry is on disk before its sender hears back. A batch's 4,000 bytes are on
+// disk (frozen) before any operator is shown them, and every Post signature (seq, deadline) and every transaction
+// (hash and raw bytes, at its gas nonce) before it is simulated or sent: after a crash anywhere the same bytes go out
+// again or are cancelled, never different ones (SPEC §9, Sending).
 
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { fromHex, keccak256, toHex, type Bytes } from "../../src/index.ts";
+import { BATCH_ENTRIES, entryAt, fromHex, keccak256, toHex, type Bytes } from "../../src/index.ts";
 import type { Source } from "./assemble.ts";
 import type { Booking } from "./schedule.ts";
 
@@ -33,24 +35,55 @@ export interface SignedTx {
   maxPriorityFeePerGas: bigint;
 }
 
+/** One Post signature of a batch and the gas key's transactions at one nonce that carry it or replace it. */
+export interface Attempt {
+  root: Hex;
+  key: number;
+  seq: number;
+  deadline: bigint;
+  sig: Hex;
+  nonce: number;
+  /** The postFor at this nonce: the first, then each fee raise of the same call, the last the current one. */
+  txs: SignedTx[];
+  /** The zero-value self-transfer that replaced it at this nonce, its latest price. */
+  cancel: SignedTx | null;
+}
+
 export interface OurBatch {
   root: Hex;
   slot: string;
+  /** The 4,000 bytes, frozen: the only form its entries leave in until it is taken apart. */
+  payload: Hex;
+  /** Its real entries (the rest is filler). */
   entries: Hex[];
+  /** The poster key it is bound to: every attempt is signed by it. */
   key: number;
-  nonce: number;
   at: number;
-  tx: SignedTx;
-  cancel: SignedTx | null;
-  /** Final in the stream: done. Requeued: its nonce went to the cancel, its entries went back. */
-  outcome: "open" | "final" | "requeued";
+  attempts: Attempt[];
+  /** How many of its attempts are dead (as of a safe block timed past their deadline, root not in the stream). */
+  dead: number;
+  /** An id of its places found landed in another batch of either poster set. */
+  elsewhere: Hex | null;
+  /** Final in the stream: done. Apart: taken apart, its entries back in the queue. */
+  outcome: "open" | "final" | "apart";
+}
+
+interface TxRec {
+  tx: Hex;
+  raw: Hex;
+  maxFee: string;
+  prio: string;
 }
 
 type Rec =
   | { t: "add"; e: Hex; src: Source; at: number }
-  | { t: "place"; root: Hex; slot: string; entries: Hex[]; key: number; nonce: number; at: number; tx: Hex; raw: Hex; maxFee: string; prio: string }
-  | { t: "cancel"; root: Hex; tx: Hex; raw: Hex; maxFee: string; prio: string }
-  | { t: "requeue"; root: Hex }
+  | { t: "freeze"; root: Hex; slot: string; payload: Hex; entries: Hex[]; key: number; at: number }
+  | ({ t: "attempt"; root: Hex; seq: number; deadline: string; sig: Hex; nonce: number } & TxRec)
+  | ({ t: "bump"; root: Hex; nonce: number } & TxRec)
+  | ({ t: "cancel"; root: Hex; nonce: number } & TxRec)
+  | { t: "dead"; root: Hex; attempts: number; block: string; time: string }
+  | { t: "elsewhere"; root: Hex; id: Hex }
+  | { t: "apart"; root: Hex }
   | { t: "shadow"; e: Hex; index: number; root: Hex }
   | { t: "unshadow"; e: Hex }
   | { t: "fin"; index: number; root: Hex; ids: Hex[]; acc: Hex; poster: Hex; block: string; time: string }
@@ -103,6 +136,10 @@ export class Store {
    */
   readonly finalIds = new Set<Hex>();
   readonly batches = new Map<Hex, OurBatch>();
+  /** Per poster key, its attempts in gas-nonce order: one nonce, one attempt. */
+  private readonly lanes = new Map<number, Attempt[]>();
+  /** The ids of every place of every open batch -> that batch: what "one of its entries landed elsewhere" is read by. */
+  private readonly openIds = new Map<Hex, Hex>();
   readonly placedSlots = new Set<string>();
   /** Per booking id, how many of its items are placed (a requeue gives one back). */
   readonly bookedCount = new Map<string, number>();
@@ -110,6 +147,8 @@ export class Store {
   readonly bookings: Booking[] = [];
   /** Each poster address's last final batch (a handful of posters, so a small map). */
   readonly lastBy = new Map<Hex, LastBatch>();
+  /** Each poster address's number of final batches taken in: with a latest read, a poster key's seq. */
+  readonly countBy = new Map<Hex, number>();
   /** The stream point every final batch up to has been taken in. */
   point: { count: number; acc: Hex } = { count: 0, acc: toHex(new Uint8Array(32)) as Hex };
   private fd: number;
@@ -162,9 +201,9 @@ export class Store {
         this.byId.set(id, r.e);
         return;
       }
-      case "place": {
-        const tx = { hash: r.tx, raw: r.raw, maxFeePerGas: BigInt(r.maxFee), maxPriorityFeePerGas: BigInt(r.prio) };
-        this.batches.set(r.root, { root: r.root, slot: r.slot, entries: r.entries, key: r.key, nonce: r.nonce, at: r.at, tx, cancel: null, outcome: "open" });
+      case "freeze": {
+        this.batches.set(r.root, { root: r.root, slot: r.slot, payload: r.payload, entries: r.entries, key: r.key, at: r.at, attempts: [], dead: 0, elsewhere: null, outcome: "open" });
+        for (const id of placeIds(r.payload)) this.openIds.set(id, r.root);
         this.placedSlots.add(r.slot);
         const bid = bookingOf(r.slot);
         if (bid !== null) this.bookedCount.set(bid, (this.bookedCount.get(bid) ?? 0) + 1);
@@ -180,15 +219,35 @@ export class Store {
         }
         return;
       }
-      case "cancel": {
-        const b = this.batches.get(r.root);
-        if (b) b.cancel = { hash: r.tx, raw: r.raw, maxFeePerGas: BigInt(r.maxFee), maxPriorityFeePerGas: BigInt(r.prio) };
+      case "attempt": {
+        const b = this.batches.get(r.root)!;
+        const a: Attempt = { root: r.root, key: b.key, seq: r.seq, deadline: BigInt(r.deadline), sig: r.sig, nonce: r.nonce, txs: [txOf(r)], cancel: null };
+        b.attempts.push(a);
+        const lane = this.lanes.get(b.key) ?? [];
+        lane.push(a);
+        this.lanes.set(b.key, lane);
         return;
       }
-      case "requeue": {
-        const b = this.batches.get(r.root);
-        if (!b) return;
-        b.outcome = "requeued";
+      case "bump":
+        this.attemptAt(r.root, r.nonce).txs.push(txOf(r));
+        return;
+      case "cancel":
+        this.attemptAt(r.root, r.nonce).cancel = txOf(r);
+        return;
+      case "dead": {
+        const b = this.batches.get(r.root)!;
+        b.dead = Math.max(b.dead, r.attempts);
+        return;
+      }
+      case "elsewhere": {
+        const b = this.batches.get(r.root)!;
+        b.elsewhere ??= r.id;
+        return;
+      }
+      case "apart": {
+        const b = this.batches.get(r.root)!;
+        b.outcome = "apart";
+        this.closeIds(b);
         // A booking is never dropped: its slot is due again. A base window that passed stays passed.
         const bid = bookingOf(b.slot);
         if (bid !== null) {
@@ -225,7 +284,10 @@ export class Store {
       case "fin": {
         for (const id of r.ids) this.finalIds.add(id);
         const ours = this.batches.get(r.root);
-        if (ours) ours.outcome = "final";
+        if (ours && ours.outcome === "open") {
+          ours.outcome = "final";
+          this.closeIds(ours);
+        }
         for (const id of r.ids) {
           const e = this.byId.get(id);
           if (e) this.forget(e);
@@ -239,6 +301,7 @@ export class Store {
           }
         }
         this.lastBy.set(r.poster, { index: r.index, block: BigInt(r.block), time: BigInt(r.time) });
+        this.countBy.set(r.poster, (this.countBy.get(r.poster) ?? 0) + 1);
         this.point = { count: r.index + 1, acc: r.acc };
         return;
       }
@@ -286,28 +349,71 @@ export class Store {
     return [...this.entries.values()].filter((x) => x.state === "queued");
   }
 
-  place(b: Omit<OurBatch, "cancel" | "outcome">): void {
-    this.write({
-      t: "place",
-      root: b.root,
-      slot: b.slot,
-      entries: b.entries,
-      key: b.key,
-      nonce: b.nonce,
-      at: b.at,
-      tx: b.tx.hash,
-      raw: b.tx.raw,
-      maxFee: b.tx.maxFeePerGas.toString(),
-      prio: b.tx.maxPriorityFeePerGas.toString(),
-    });
+  /** A new batch, bound to a poster key, before any operator is shown it: from here on it is these bytes or nothing. */
+  freeze(b: { root: Hex; slot: string; payload: Hex; entries: Hex[]; key: number; at: number }): void {
+    if (this.batches.has(b.root)) throw new Error(`batch ${b.root} is already frozen`);
+    this.write({ t: "freeze", ...b });
   }
 
-  cancel(root: Hex, tx: SignedTx): void {
-    this.write({ t: "cancel", root, tx: tx.hash, raw: tx.raw, maxFee: tx.maxFeePerGas.toString(), prio: tx.maxPriorityFeePerGas.toString() });
+  /** A Post signature of a frozen batch and its first transaction, before either is simulated or sent. */
+  attempt(root: Hex, a: { seq: number; deadline: bigint; sig: Hex; nonce: number }, tx: SignedTx): void {
+    const b = this.batches.get(root);
+    if (!b || b.outcome !== "open") throw new Error(`batch ${root} is not open`);
+    if (a.nonce !== this.nextNonce(b.key)) throw new Error(`nonce ${a.nonce} is not key ${b.key}'s next (${this.nextNonce(b.key)})`);
+    this.write({ t: "attempt", root, seq: a.seq, deadline: a.deadline.toString(), sig: a.sig, nonce: a.nonce, ...txRec(tx) });
   }
 
-  requeue(root: Hex): void {
-    this.write({ t: "requeue", root });
+  /** The same call at the same nonce at higher fees. */
+  bump(a: Attempt, tx: SignedTx): void {
+    this.write({ t: "bump", root: a.root, nonce: a.nonce, ...txRec(tx) });
+  }
+
+  /** The self-transfer that replaces an attempt at its nonce (or a re-priced one). */
+  cancel(a: Attempt, tx: SignedTx): void {
+    this.write({ t: "cancel", root: a.root, nonce: a.nonce, ...txRec(tx) });
+  }
+
+  /** The batch's first `attempts` attempts are dead as of this safe block. */
+  dead(root: Hex, attempts: number, block: { number: bigint; time: bigint }): void {
+    this.write({ t: "dead", root, attempts, block: block.number.toString(), time: block.time.toString() });
+  }
+
+  elsewhere(root: Hex, id: Hex): void {
+    this.write({ t: "elsewhere", root, id });
+  }
+
+  /** Takes a dead batch apart: its entries still waiting go back to the queue. */
+  apart(root: Hex): void {
+    const b = this.batches.get(root);
+    if (!b || b.outcome !== "open" || b.dead < b.attempts.length) throw new Error(`batch ${root} is not dead`);
+    this.write({ t: "apart", root });
+  }
+
+  /** The open batch one of whose places has this id, if any. */
+  openBatchWith(id: Hex): OurBatch | null {
+    const root = this.openIds.get(id);
+    return root ? this.batches.get(root)! : null;
+  }
+
+  /** Poster key k's attempts in nonce order. */
+  lane(key: number): readonly Attempt[] {
+    return this.lanes.get(key) ?? [];
+  }
+
+  /** The gas nonce poster key k's next attempt takes: one past the last the journal holds. */
+  nextNonce(key: number): number {
+    const lane = this.lanes.get(key);
+    return lane?.length ? lane[lane.length - 1]!.nonce + 1 : 0;
+  }
+
+  private attemptAt(root: Hex, nonce: number): Attempt {
+    const a = this.batches.get(root)?.attempts.find((x) => x.nonce === nonce);
+    if (!a) throw new Error(`no attempt of ${root} at nonce ${nonce}`);
+    return a;
+  }
+
+  private closeIds(b: OurBatch): void {
+    for (const id of placeIds(b.payload)) if (this.openIds.get(id) === b.root) this.openIds.delete(id);
   }
 
   shadow(e: Hex, index: number, root: Hex): void {
@@ -335,6 +441,20 @@ export class Store {
   activeBookings(): number {
     return this.bookings.filter((b) => (this.bookedCount.get(b.id) ?? 0) < b.count).length;
   }
+}
+
+function txRec(tx: SignedTx): TxRec {
+  return { tx: tx.hash, raw: tx.raw, maxFee: tx.maxFeePerGas.toString(), prio: tx.maxPriorityFeePerGas.toString() };
+}
+
+function txOf(r: TxRec): SignedTx {
+  return { hash: r.tx, raw: r.raw, maxFeePerGas: BigInt(r.maxFee), maxPriorityFeePerGas: BigInt(r.prio) };
+}
+
+/** The ids of a payload's 25 places, read through the library so the batch layout lives in one place. */
+function placeIds(payload: Hex): Hex[] {
+  const p = fromHex(payload);
+  return Array.from({ length: BATCH_ENTRIES }, (_, k) => entryId(entryAt(p, k)));
 }
 
 /** "b:{id}:{item}" -> id; a base slot -> null. The id itself has no colon ("{start}-{count}"). */

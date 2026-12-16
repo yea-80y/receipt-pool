@@ -1,69 +1,138 @@
-// An in-memory chain for the engine's tests: keys with nonces, a mempool with replace-by-fee, mining in nonce
-// order, a finalised count, batches from other posters, reorgs. Every broadcast is logged with its clock time,
-// key, nonce and fees, so two runs can be compared.
+// An in-memory chain for the engine's tests. Key k is a pair: poster key k signs Post, gas key k sends its postFor and
+// pays, with nonces, a pool that replaces a transaction at the same nonce only for 10% more on both fee fields, and
+// mining in nonce order. Every block has a time. A mined postFor is checked as Stream.sol checks it (Expired once the
+// block's time is past its deadline, BadSignature, BadSeq when seq is not the poster key's count) and a refused one
+// is mined all the same, its payload public. Finalised, safe and latest heads; reorgs of the unsafe head, the dropped
+// transactions back in the pool or gone; batches from other posters; a third party sending a post it has seen; a
+// stalled sequencer. Every broadcast is logged with its clock time, key, nonce, seq, deadline and fees, so two runs
+// can be compared, and every payload the operator is shown, so the privacy rule can be checked.
 
-import { keccak256, type Hex } from "viem";
-import { chunkAddress, toHex, type Bytes } from "../../src/index.ts";
+import type { Hex } from "viem";
+import { chunkAddress, concat, equal, keccak256, toHex, uintBE, type Bytes } from "../../src/index.ts";
 import { accNext } from "../../src/stream.ts";
-import type { StreamPoint, StreamSync } from "../../src/chain/index.ts";
-import type { ChainPort, Fees } from "../src/engine.ts";
+import type { BlockTag, StreamPoint, StreamSync } from "../../src/chain/index.ts";
+import type { BlockRef, ChainPort, Fees, PostCall } from "../src/engine.ts";
 import type { SignedTx } from "../src/store.ts";
 
 /** The tests' till, with every till place of a base batch. */
 export const TILL = "0x00000000000000000000000000000000000000aa" as const;
 export const TILLS: ReadonlyMap<string, number> = new Map([[TILL, 18]]);
 
+type Kind = "post" | "cancel";
+
 interface FakeTx {
   hash: Hex;
+  raw: Hex;
   key: number;
   nonce: number;
-  kind: "post" | "cancel";
-  payload: Bytes | null;
+  kind: Kind;
+  call: PostCall | null;
   fees: Fees;
 }
 
-interface Landed {
+export interface Landed {
   root: Bytes;
   poster: Bytes;
   time: bigint;
   blockNumber: bigint;
   payload: Bytes;
+  /** The Post's deadline it landed under; null for a batch laid down by a test. */
+  deadline: bigint | null;
 }
 
 export interface Sent {
   at: number;
   key: number;
   nonce: number;
-  kind: "post" | "cancel";
+  kind: Kind;
+  seq: number | null;
+  deadline: bigint | null;
   maxFeePerGas: bigint;
   maxPriorityFeePerGas: bigint;
   gas: bigint;
 }
 
-const addr = (k: number) => {
+export type Refusal = "Expired" | "BadSignature" | "BadSeq";
+
+export interface Refused {
+  key: number;
+  nonce: number | null;
+  reason: Refusal;
+  root: Hex;
+  block: bigint;
+  time: bigint;
+  deadline: bigint;
+}
+
+interface Block {
+  number: bigint;
+  time: bigint;
+  hash: Bytes;
+  txs: FakeTx[];
+}
+
+/** Poster key k's address: ...01 + k. */
+export const posterAddress = (k: number): Bytes => {
   const a = new Uint8Array(20);
   a[19] = k + 1;
   return a;
 };
+/** Gas key k's address: 0xaa in the byte before. */
+export const gasAddress = (k: number): Bytes => {
+  const a = new Uint8Array(20);
+  a[18] = 0xaa;
+  a[19] = k + 1;
+  return a;
+};
+/** A poster outside every set. */
+export const STRANGER = posterAddress(250);
+
+/** The fake's Post signature: bound to the poster key, the root, the deadline and the seq, checked when mined. */
+export function fakePostSig(key: number, root: Bytes, deadline: bigint, seq: number): Bytes {
+  const h = keccak256(concat(posterAddress(key), root, uintBE(deadline, 6), uintBE(BigInt(seq), 6)));
+  return concat(h, keccak256(h));
+}
+
+const slotOf = (key: number, nonce: number) => `${key}:${nonce}`;
 
 export class FakeChain implements ChainPort {
   baseFeeWei = 5_000_000n;
-  /** Broadcasts are refused (taken by no one) while set. */
+  /** Broadcasts are lost on the way (taken by no one) while set. */
   dropBroadcasts = false;
   /** Records but no payloads (no source could give them) while set. */
   hidePayloads = false;
+  /** Blocks never stop: before a read, an empty block at the clock's second when the head is older. */
+  heartbeat = true;
+  /** No block at all while set: a stalled sequencer. */
+  stalled = false;
+  /** Posts stay in the pool, unmined, while set (a sequencer or builder that leaves them out); cancels still go. */
+  censorPosts = false;
+  /** Simulations get no answer while set. */
+  simulateFails = false;
   readonly sent: Sent[] = [];
+  readonly refused: Refused[] = [];
   readonly landed: Landed[] = [];
-  finalCount = 0;
+  /** Every payload the operator was shown (in a simulation or a broadcast), by root, with each deadline it carried. */
+  readonly shown = new Map<Hex, { payload: Bytes; deadlines: bigint[] }>();
+  /** Called the first time the operator is shown a payload, before the call that shows it does anything else. */
+  onFirstShown: ((root: Hex, payload: Bytes) => void) | null = null;
+  /** Per Post (root and deadline), the batches as of the safe head when the operator first saw it. */
+  readonly safeCountAtPost = new Map<string, number>();
   finalBlock = 0n;
+  safeBlock = 0n;
+  /** Batches as of the finalised and safe heads (counts, so a test can lay down records of its own). */
+  finalCount = 0;
+  safeCount = 0;
+  private readonly blocks: Block[];
   private readonly nonces: number[];
-  /** Each key's nonce after each block. */
+  /** Each gas key's nonce after each block. */
   private readonly history: number[][];
-  private readonly mempool = new Map<Hex, FakeTx>();
+  private readonly mempool = new Map<string, FakeTx>();
   private readonly byRaw = new Map<Hex, FakeTx>();
-  private readonly minedSet = new Set<Hex>();
-  private readonly minedIn = new Map<bigint, FakeTx[]>();
-  private block = 1n;
+  private readonly mined = new Set<Hex>();
+  /** The time of the next block, when a reorg rebuilds from an earlier one. */
+  private nextTime: bigint | null = null;
+  private uid = 0;
 
   constructor(
     readonly keyCount: number,
@@ -71,10 +140,27 @@ export class FakeChain implements ChainPort {
   ) {
     this.nonces = Array.from({ length: keyCount }, () => 0);
     this.history = [[...this.nonces]];
+    this.blocks = [{ number: 0n, time: this.now(), hash: this.newHash(), txs: [] }];
+  }
+
+  private now(): bigint {
+    return BigInt(Math.floor(this.clock() / 1000));
+  }
+
+  private newHash(): Bytes {
+    return keccak256(uintBE(BigInt(++this.uid), 32));
+  }
+
+  private get head(): Block {
+    return this.blocks[this.blocks.length - 1]!;
+  }
+
+  get latestBlock(): bigint {
+    return this.head.number;
   }
 
   get addresses(): Hex[] {
-    return Array.from({ length: this.keyCount }, (_, k) => toHex(addr(k)) as Hex);
+    return Array.from({ length: this.keyCount }, (_, k) => toHex(posterAddress(k)) as Hex);
   }
 
   /** Keys offset .. offset+count-1 as a chain of their own: two posters on one chain. */
@@ -86,145 +172,308 @@ export class FakeChain implements ChainPort {
       baseFee: () => c.baseFee(),
       nonce: (k, at) => c.nonce(offset + k, at),
       stream: (tag, from) => c.stream(tag, from),
-      signPost: (k, n, p, f) => c.signPost(offset + k, n, p, f),
+      signPost: (k, root, deadline, seq) => c.signPost(offset + k, root, deadline, seq),
+      signPostFor: (k, n, call, f) => c.signPostFor(offset + k, n, call, f),
       signCancel: (k, n, f) => c.signCancel(offset + k, n, f),
+      simulate: (k, call, at, gas) => c.simulate(offset + k, call, at, gas),
       broadcast: (raw) => c.broadcast(raw),
     };
   }
 
+  /** The time the next block takes: after a reorg the first rebuilt one's, else the clock's (never going back). */
+  private blockTime(): bigint {
+    const t = this.nextTime ?? (this.now() > this.head.time ? this.now() : this.head.time);
+    this.nextTime = null;
+    return t;
+  }
+
+  private seal(time: bigint, txs: FakeTx[]): void {
+    const number = this.head.number + 1n;
+    this.blocks.push({ number, time, hash: this.newHash(), txs });
+    this.history[Number(number)] = [...this.nonces];
+  }
+
+  private beat(): void {
+    if (this.heartbeat && !this.stalled && this.head.time < this.now()) this.seal(this.blockTime(), []);
+  }
+
   /** n blocks with nothing in them. */
   mineEmpty(n: number): void {
-    for (let k = 0; k < n; k++) this.seal();
+    for (let k = 0; k < n && !this.stalled; k++) this.seal(this.blockTime(), []);
+  }
+
+  /** One block: every transaction whose nonce is next for its key and whose fee covers the base fee, repeatedly. */
+  mine(): void {
+    if (this.stalled) return;
+    const time = this.blockTime();
+    const number = this.head.number + 1n;
+    const txs: FakeTx[] = [];
+    for (let progress = true; progress; ) {
+      progress = false;
+      for (const tx of [...this.mempool.values()].sort((a, b) => a.nonce - b.nonce)) {
+        if (tx.nonce !== this.nonces[tx.key] || tx.fees.maxFeePerGas < this.baseFeeWei || (this.censorPosts && tx.kind === "post")) continue;
+        this.mempool.delete(slotOf(tx.key, tx.nonce));
+        this.mined.add(tx.hash);
+        this.nonces[tx.key]!++;
+        this.execute(tx.key, tx.nonce, tx.call, number, time);
+        txs.push(tx);
+        progress = true;
+      }
+    }
+    this.seal(time, txs);
+  }
+
+  /** Runs a postFor as the stream does: a refusal is recorded (and mined), a success appends the batch. */
+  private execute(key: number, nonce: number | null, call: PostCall | null, number: bigint, time: bigint): void {
+    if (!call) return;
+    const root = chunkAddress(call.payload);
+    const reason: Refusal | null =
+      time > call.deadline
+        ? "Expired"
+        : !equal(call.sig, fakePostSig(key, root, call.deadline, call.seq))
+          ? "BadSignature"
+          : call.seq !== this.countOf(key, number)
+            ? "BadSeq"
+            : null;
+    if (reason) {
+      this.refused.push({ key, nonce, reason, root: toHex(root) as Hex, block: number, time, deadline: call.deadline });
+      return;
+    }
+    this.landed.push({ root, poster: posterAddress(key), time, blockNumber: number, payload: call.payload, deadline: call.deadline });
+  }
+
+  /** Poster key k's batches in the stream as of block `at`. */
+  countOf(key: number, at: bigint): number {
+    const who = posterAddress(key);
+    return this.landed.filter((b) => b.blockNumber <= at && equal(b.poster, who)).length;
   }
 
   async baseFee(): Promise<bigint> {
     return this.baseFeeWei;
   }
 
-  async nonce(key: number, at: "pending" | bigint): Promise<number> {
-    if (typeof at === "bigint") return this.history[Math.min(Number(at), this.history.length - 1)]![key]!;
+  private canonical(at: BlockRef): Block {
+    const b = this.blocks[Number(at.number)];
+    if (!b || !equal(b.hash, at.hash)) throw new Error(`block ${at.number} is not on this chain`);
+    return b;
+  }
+
+  async nonce(key: number, at: "pending" | BlockRef): Promise<number> {
+    if (at !== "pending") return this.history[Number(this.canonical(at).number)]![key]!;
     let n = this.nonces[key]!;
-    while ([...this.mempool.values()].some((t) => t.key === key && t.nonce === n)) n++;
+    while (this.mempool.has(slotOf(key, n))) n++;
     return n;
   }
 
-  async stream(tag: "finalized" | "latest", from: StreamPoint): Promise<StreamSync> {
-    const count = tag === "finalized" ? this.finalCount : this.landed.length;
-    if (count < from.count) throw new Error("head below checkpoint");
+  /** The stream as of a head: its block, and the batches mined in it or before. */
+  asOf(tag: BlockTag): { block: Block; batches: Landed[] } {
+    if (tag === "finalized") return { block: this.blocks[Number(this.finalBlock)]!, batches: this.landed.slice(0, this.finalCount) };
+    if (tag === "safe") return { block: this.blocks[Number(this.safeBlock)]!, batches: this.landed.slice(0, this.safeCount) };
+    return { block: this.head, batches: [...this.landed] };
+  }
+
+  async stream(tag: BlockTag, from: StreamPoint): Promise<StreamSync> {
+    this.beat();
+    const { block, batches: all } = this.asOf(tag);
+    if (all.length < from.count) throw new Error("head below checkpoint");
     let acc = new Uint8Array(32) as Bytes;
-    for (const b of this.landed.slice(0, count)) acc = accNext(acc, b);
+    for (const b of all) acc = accNext(acc, b);
     return {
-      block: { number: tag === "finalized" ? this.finalBlock : this.block - 1n, hash: new Uint8Array(32), time: BigInt(Math.floor(this.clock() / 1000)) },
-      head: { count, acc },
+      block: { number: block.number, hash: block.hash, time: block.time },
+      head: { count: all.length, acc },
       from,
-      batches: this.landed.slice(from.count, count).map((b, k) => ({ ...b, index: from.count + k, payload: this.hidePayloads ? null : b.payload })),
-      latestBlockTimes: [0n, 0n],
+      batches: all.slice(from.count).map((b, k) => ({ ...b, index: from.count + k, payload: this.hidePayloads ? null : b.payload })),
+      latestBlockTimes: [this.head.time, this.head.time],
     };
   }
 
-  private signed(key: number, nonce: number, kind: "post" | "cancel", payload: Bytes | null, fees: Fees): SignedTx {
-    const raw = ("0x" + Buffer.from(JSON.stringify({ key, nonce, kind, p: payload ? Buffer.from(payload).toString("hex") : null, f: [fees.maxFeePerGas, fees.maxPriorityFeePerGas, fees.gas].map(String) })).toString("hex")) as Hex;
-    const tx: FakeTx = { hash: keccak256(raw), key, nonce, kind, payload, fees };
+  private signed(key: number, nonce: number, kind: Kind, call: PostCall | null, fees: Fees): SignedTx {
+    const body = {
+      key,
+      nonce,
+      kind,
+      call: call ? { p: toHex(call.payload), seq: call.seq, deadline: String(call.deadline), sig: toHex(call.sig) } : null,
+      f: [fees.maxFeePerGas, fees.maxPriorityFeePerGas, fees.gas].map(String),
+    };
+    const raw = ("0x" + Buffer.from(JSON.stringify(body)).toString("hex")) as Hex;
+    const tx: FakeTx = { hash: toHex(keccak256(Buffer.from(raw.slice(2), "hex"))) as Hex, raw, key, nonce, kind, call, fees };
     this.byRaw.set(raw, tx);
     return { hash: tx.hash, raw, maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas };
   }
 
-  async signPost(key: number, nonce: number, payload: Bytes, fees: Fees): Promise<SignedTx> {
-    return this.signed(key, nonce, "post", payload, fees);
+  async signPost(key: number, root: Bytes, deadline: bigint, seq: number): Promise<Bytes> {
+    return fakePostSig(key, root, deadline, seq);
+  }
+
+  async signPostFor(key: number, nonce: number, call: PostCall, fees: Fees): Promise<SignedTx> {
+    return this.signed(key, nonce, "post", call, fees);
   }
 
   async signCancel(key: number, nonce: number, fees: Fees): Promise<SignedTx> {
     return this.signed(key, nonce, "cancel", null, fees);
   }
 
-  async broadcast(raw: Hex): Promise<string | null> {
-    const tx = this.byRaw.get(raw);
-    if (!tx) return "unknown transaction";
-    if (this.dropBroadcasts) return "dropped";
-    if (this.minedSet.has(tx.hash) || this.mempool.has(tx.hash)) return null;
-    if (tx.nonce < this.nonces[tx.key]!) return "nonce too low";
-    const rival = [...this.mempool.values()].find((t) => t.key === tx.key && t.nonce === tx.nonce);
-    if (rival) {
-      const enough = (a: bigint, b: bigint) => a * 10n >= b * 11n;
-      if (!enough(tx.fees.maxFeePerGas, rival.fees.maxFeePerGas) || !enough(tx.fees.maxPriorityFeePerGas, rival.fees.maxPriorityFeePerGas)) return "replacement underpriced";
-      this.mempool.delete(rival.hash);
+  private show(call: PostCall): void {
+    const root = toHex(chunkAddress(call.payload)) as Hex;
+    let s = this.shown.get(root);
+    if (!s) {
+      this.onFirstShown?.(root, call.payload);
+      s = { payload: call.payload, deadlines: [] };
+      this.shown.set(root, s);
     }
-    this.mempool.set(tx.hash, tx);
-    this.sent.push({ at: this.clock(), key: tx.key, nonce: tx.nonce, kind: tx.kind, maxFeePerGas: tx.fees.maxFeePerGas, maxPriorityFeePerGas: tx.fees.maxPriorityFeePerGas, gas: tx.fees.gas });
+    s.deadlines.push(call.deadline);
+    const post = `${root}:${call.deadline}`;
+    if (!this.safeCountAtPost.has(post)) this.safeCountAtPost.set(post, this.safeCount);
+  }
+
+  /** eth_call of a postFor at a block: null when it would land there, else the stream's refusal. */
+  async simulate(key: number, call: PostCall, at: BlockRef, _gas: bigint): Promise<string | null> {
+    this.show(call);
+    if (this.simulateFails) throw new Error("no answer");
+    const b = this.canonical(at);
+    const root = chunkAddress(call.payload);
+    if (b.time > call.deadline) return "Expired";
+    if (!equal(call.sig, fakePostSig(key, root, call.deadline, call.seq))) return "BadSignature";
+    if (call.seq !== this.countOf(key, b.number)) return "BadSeq";
     return null;
   }
 
-  /** One block: every transaction whose nonce is next for its key, repeatedly; a post adds its batch. */
-  mine(): void {
-    for (let progress = true; progress; ) {
-      progress = false;
-      for (const tx of [...this.mempool.values()].sort((a, b) => a.nonce - b.nonce)) {
-        if (tx.nonce !== this.nonces[tx.key]) continue;
-        this.mempool.delete(tx.hash);
-        this.minedSet.add(tx.hash);
-        this.minedIn.set(this.block, [...(this.minedIn.get(this.block) ?? []), tx]);
-        this.nonces[tx.key]!++;
-        if (tx.kind === "post") this.landed.push({ root: chunkAddress(tx.payload!), poster: addr(tx.key), time: BigInt(Math.floor(this.clock() / 1000)), blockNumber: this.block, payload: tx.payload! });
-        progress = true;
-      }
+  async broadcast(raw: Hex): Promise<string | null> {
+    const tx = this.byRaw.get(raw);
+    if (!tx) return "unknown transaction";
+    // The operator has the bytes once they are sent, whatever it then does with them.
+    if (tx.call) this.show(tx.call);
+    if (this.dropBroadcasts) return "dropped";
+    if (this.mined.has(tx.hash)) return null;
+    if (tx.nonce < this.nonces[tx.key]!) return "nonce too low";
+    const rival = this.mempool.get(slotOf(tx.key, tx.nonce));
+    if (rival) {
+      if (rival.hash === tx.hash) return null;
+      const enough = (a: bigint, b: bigint) => a * 10n >= b * 11n;
+      if (!enough(tx.fees.maxFeePerGas, rival.fees.maxFeePerGas) || !enough(tx.fees.maxPriorityFeePerGas, rival.fees.maxPriorityFeePerGas)) return "replacement underpriced";
     }
-    this.seal();
+    this.mempool.set(slotOf(tx.key, tx.nonce), tx);
+    this.sent.push({
+      at: this.clock(),
+      key: tx.key,
+      nonce: tx.nonce,
+      kind: tx.kind,
+      seq: tx.call?.seq ?? null,
+      deadline: tx.call?.deadline ?? null,
+      maxFeePerGas: tx.fees.maxFeePerGas,
+      maxPriorityFeePerGas: tx.fees.maxPriorityFeePerGas,
+      gas: tx.fees.gas,
+    });
+    return null;
   }
 
-  private seal(): void {
-    this.history[Number(this.block)] = [...this.nonces];
-    this.block++;
+  /** The transaction the pool holds at a gas key's nonce, if any. */
+  pooled(key: number, nonce: number): { kind: Kind; hash: Hex; fees: Fees } | null {
+    const t = this.mempool.get(slotOf(key, nonce));
+    return t ? { kind: t.kind, hash: t.hash, fees: t.fees } : null;
   }
 
-  /** Takes a transaction out of the mempool as if it never arrived (a stuck or lost send). */
+  /** Takes a transaction out of the pool as if it never arrived (a stuck or lost send). */
   forget(hash: Hex): void {
-    this.mempool.delete(hash);
+    for (const [s, t] of this.mempool) if (t.hash === hash) this.mempool.delete(s);
   }
 
   pending(): number {
     return this.mempool.size;
   }
 
-  /** Everything mined so far is final. */
+  /** Everything mined so far is safe and final. */
   finalise(): void {
-    this.finalCount = this.landed.length;
-    this.finalBlock = this.block - 1n;
+    this.beat();
+    this.finalBlock = this.safeBlock = this.head.number;
+    this.finalCount = this.safeCount = this.landed.length;
   }
 
-  /** Final up to the block that carried batch `count - 1` (nothing after it). */
+  /** Blocks up to `to` (by default a block at the clock's second) are safe, not yet final. */
+  makeSafe(to?: bigint): void {
+    if (to === undefined) {
+      this.beat();
+      to = this.head.number;
+    }
+    if (to < this.safeBlock || to > this.head.number) throw new Error("safe moves forward, up to the head");
+    this.safeBlock = to;
+    this.safeCount = this.landed.filter((b) => b.blockNumber <= to).length;
+  }
+
+  /** Final up to a block at or below the safe one. */
+  finaliseAt(block: bigint): void {
+    if (block < this.finalBlock || block > this.safeBlock) throw new Error("final moves forward, up to the safe block");
+    this.finalBlock = block;
+    this.finalCount = this.landed.filter((b) => b.blockNumber <= block).length;
+  }
+
+  /** The raw bytes of every post in the pool (what a third party watching it could send). */
+  pooledPosts(): { raw: Hex; hash: Hex }[] {
+    return [...this.mempool.values()].filter((t) => t.kind === "post").map((t) => ({ raw: t.raw, hash: t.hash }));
+  }
+
+  /** Final (and safe) up to the block that carried batch `count - 1`. */
   finaliseTo(count: number): void {
     this.finalCount = count;
     this.finalBlock = count === 0 ? 0n : this.landed[count - 1]!.blockNumber;
+    if (this.safeBlock < this.finalBlock) [this.safeBlock, this.safeCount] = [this.finalBlock, Math.max(this.safeCount, count)];
   }
 
-  /** A batch from someone else's key, in a block of its own. */
-  external(payload: Bytes): void {
-    this.landed.push({ root: chunkAddress(payload), poster: addr(250), time: BigInt(Math.floor(this.clock() / 1000)), blockNumber: this.block, payload });
-    this.seal();
+  /** A batch from someone else's key (by default a stranger's), in a block of its own. */
+  external(payload: Bytes, poster: Bytes = STRANGER): void {
+    if (this.stalled) throw new Error("no block while stalled");
+    const time = this.blockTime();
+    this.landed.push({ root: chunkAddress(payload), poster, time, blockNumber: this.head.number + 1n, payload, deadline: null });
+    this.seal(time, []);
   }
 
-  /** Undoes the last block (not final): its batches leave the stream, its transactions are gone from every node. */
+  /** A third party that has seen a pending post sends the same signed call from its own key, in a block of its own. */
+  frontRun(raw: Hex): void {
+    const tx = this.byRaw.get(raw);
+    if (!tx?.call) throw new Error("not a post");
+    const time = this.blockTime();
+    this.execute(tx.key, null, tx.call, this.head.number + 1n, time);
+    this.seal(time, []);
+  }
+
+  /**
+   * Replaces the last n blocks, none of them safe, by nothing: their batches leave the stream, their transactions go
+   * back to the pool (reinject) or are gone. The next block takes the first dropped block's time, as a sequencer
+   * rebuilding from an earlier head does.
+   */
+  reorgUnsafe(n: number, reinject: boolean): void {
+    const keep = this.head.number - BigInt(n);
+    if (n < 1 || keep < this.safeBlock) throw new Error("only unsafe blocks are replaced");
+    const dropped = this.blocks.splice(Number(keep) + 1);
+    for (const b of dropped) {
+      for (const tx of b.txs) {
+        this.mined.delete(tx.hash);
+        if (reinject) this.mempool.set(slotOf(tx.key, tx.nonce), tx);
+      }
+    }
+    while (this.landed.length && this.landed.at(-1)!.blockNumber > keep) this.landed.pop();
+    this.history.length = Number(keep) + 1;
+    this.nonces.splice(0, this.nonces.length, ...this.history[Number(keep)]!);
+    this.nextTime = dropped[0]!.time;
+  }
+
+  /** Undoes the last block (not safe): its batches leave the stream, its transactions are gone from every node. */
   undoBlock(): void {
-    const last = this.block - 1n;
-    if (last <= this.finalBlock) throw new Error("cannot undo a final block");
-    for (const tx of this.minedIn.get(last) ?? []) this.minedSet.delete(tx.hash);
-    this.minedIn.delete(last);
-    while (this.landed.length && this.landed.at(-1)!.blockNumber === last) this.landed.pop();
-    this.history.length = Number(last);
-    this.nonces.splice(0, this.nonces.length, ...this.history[Number(last) - 1]!);
-    this.block = last;
+    this.reorgUnsafe(1, false);
   }
 
-  /** A reorg that puts someone else's batch where a non-final one was. */
+  /** A reorg that puts someone else's batch where a non-final one was (the stream only, as a reader sees it). */
   replaceAt(index: number, payload: Bytes): void {
-    if (index < this.finalCount) throw new Error("cannot replace a final batch");
     const old = this.landed[index]!;
-    this.landed[index] = { ...old, root: chunkAddress(payload), poster: addr(251), payload };
+    if (index < this.finalCount) throw new Error("cannot replace a final batch");
+    this.landed[index] = { ...old, root: chunkAddress(payload), poster: posterAddress(251), payload };
   }
 
-  /** Drops the last n batches that are not final (a reorg that does not bring them back). */
+  /** Drops the last n batches that are not final (the stream only, as a reader sees it). */
   reorg(n: number): void {
-    if (this.landed.length - n < this.finalCount) throw new Error("cannot reorg final batches");
-    this.landed.splice(this.landed.length - n, n);
+    const kept = this.landed.length - n;
+    if (kept < this.finalCount) throw new Error("cannot reorg final batches");
+    this.landed.splice(kept, n);
+    this.safeCount = Math.min(this.safeCount, kept);
   }
 }

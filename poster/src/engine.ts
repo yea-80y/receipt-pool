@@ -1,14 +1,17 @@
-// The poster's loop, one tick at a time. Each tick: take in newly final batches (the entries in them, our batches
-// settled, held entries resolved); look at the latest stream (our batches landed or not, entries another batch
-// carries held back); then post what the timetable says is due. When a batch goes out, from which key and at what
-// fee depends only on the clock, the chain and the timetable: never on the queue.
+// The poster's loop, one tick at a time. Each tick: take in newly final batches; at the agreed safe block, find our
+// batches that died and take apart a dead one only once one of its entries has landed in another batch of either
+// poster set; at the agreed latest block, hold back entries another batch carries and keep each key's post in flight
+// (sent again, raised, or cancelled at its margin); then sign again a dead batch whose key is free, and post what the
+// timetable says is due. Sending follows SPEC §9: a sent payload is frozen, one unlanded post a poster key, nothing
+// pending past its margin, one operator. When a batch goes out, from which key and at what fee depends only on the
+// clock, the chain and the timetable: never on the queue.
 
-import { BATCH_ENTRIES, chunkAddress, entryAt, toHex, type Bytes } from "../../src/index.ts";
+import { BATCH_ENTRIES, chunkAddress, entryAt, fromHex, toHex, type Bytes } from "../../src/index.ts";
 import { accNext } from "../../src/stream.ts";
-import type { StreamPoint, StreamSync } from "../../src/chain/index.ts";
+import type { BlockTag, StreamPoint, StreamSync } from "../../src/chain/index.ts";
 import { assemble, checkShares, systemRandom, type Random, type Shares } from "./assemble.ts";
 import { due, slotId, TILL_PLACES, type ScheduleConfig, type Slot } from "./schedule.ts";
-import { entryId, type LastBatch, type OurBatch, type SignedTx, type Store } from "./store.ts";
+import { entryId, type Attempt, type LastBatch, type OurBatch, type SignedTx, type Store } from "./store.ts";
 
 type Hex = `0x${string}`;
 
@@ -18,20 +21,45 @@ export interface Fees {
   gas: bigint;
 }
 
-/** What the engine needs from the chain; the real one is RpcChain, tests use their own. */
+/** A block as an agreed read named it: calls about it are pinned to its hash. */
+export interface BlockRef {
+  number: bigint;
+  hash: Bytes;
+}
+
+/** One signed batch as postFor carries it: the payload, the poster key's seq and deadline, its Post signature. */
+export interface PostCall {
+  payload: Bytes;
+  seq: number;
+  deadline: bigint;
+  sig: Bytes;
+}
+
+/**
+ * What the engine needs from the chain; the real one is RpcChain, tests use their own. Key k is a pair: poster key k
+ * signs Post and nothing else, gas key k sends that poster key's postFor (and its replacements) and nothing else.
+ */
 export interface ChainPort {
   readonly keyCount: number;
-  /** The keys' addresses, lowercase, in key order. */
+  /** The poster keys' addresses, lowercase, in key order: the batches are theirs. */
   readonly addresses: readonly Hex[];
   /** The latest block's base fee. */
   baseFee(): Promise<bigint>;
-  /** The key's next nonce, counting the mempool ("pending"), or as of a block number. */
-  nonce(key: number, at: "pending" | bigint): Promise<number>;
-  stream(tag: "finalized" | "latest", from: StreamPoint): Promise<StreamSync>;
-  /** Signs a post of `payload` (deterministic); nothing is sent. */
-  signPost(key: number, nonce: number, payload: Bytes, fees: Fees): Promise<SignedTx>;
-  /** Signs a replacement for `nonce` that posts nothing (a zero-value transfer to the key itself). */
+  /** Gas key k's next nonce, counting the transactions the send operator holds ("pending"), or as of a block. */
+  nonce(key: number, at: "pending" | BlockRef): Promise<number>;
+  stream(tag: BlockTag, from: StreamPoint): Promise<StreamSync>;
+  /** Poster key k's signature of Post(root, deadline, seq) (deterministic); nothing is sent. */
+  signPost(key: number, root: Bytes, deadline: bigint, seq: number): Promise<Bytes>;
+  /** Gas key k's postFor of `call` at `nonce` (deterministic); nothing is sent. */
+  signPostFor(key: number, nonce: number, call: PostCall, fees: Fees): Promise<SignedTx>;
+  /** Gas key k's replacement for `nonce` that posts nothing (a zero-value transfer to itself). */
   signCancel(key: number, nonce: number, fees: Fees): Promise<SignedTx>;
+  /**
+   * Gas key k's postFor of `call` as a call at a block, on the send operator: null when it would land, else the
+   * stream's refusal (Expired, BadSeq, ...). At the gas the transaction carries, so running out of it is a refusal
+   * too. Throws when there is no answer. The operator sees the payload.
+   */
+  simulate(key: number, call: PostCall, at: BlockRef, gas: bigint): Promise<string | null>;
   /** Broadcasts; null when taken (or already known), else the refusal. */
   broadcast(raw: Hex): Promise<string | null>;
 }
@@ -41,9 +69,24 @@ export interface EngineConfig {
   priorityFeeWei: bigint;
   /** Fixed, never estimated: an estimate would follow the content. */
   gasLimit: bigint;
-  /** A post not in the latest stream this long after it was signed is cancelled. */
-  landTimeoutSeconds: number;
-  /** A post or cancel not seen yet is sent again this often (a lost broadcast, a node restart). */
+  /**
+   * A post's deadline: the agreed latest block's time plus this, never the machine's clock (until turns decide it,
+   * SPEC §9). Above the margin.
+   */
+  deadlineSeconds: number;
+  /**
+   * Required, no default (SPEC §9, P: 30 s): a post is sent only while the agreed latest block's time plus this is at
+   * or before its deadline, and one still pending past that is replaced by a transaction that posts nothing.
+   */
+  marginSeconds: number;
+  /** Nothing is sent unless the machine's clock is within this of the agreed latest block's time (SPEC §9, P: 10 s). */
+  freshnessSeconds: number;
+  /** A post pending this long (block time) since its current price was sent is raised 25% on both fees; twice at most. */
+  stuckSeconds: number;
+  /**
+   * A pending post is simulated and sent again this often (block time): a lost broadcast, a node restart. A cancel
+   * goes again every tick.
+   */
   resendSeconds: number;
   /** "main" posts on the timetable; "standby" only while the main's keys have been silent long enough (§9). */
   role: "main" | "standby";
@@ -70,14 +113,34 @@ export const ROLE_DEFAULTS = {
   standbyWindows: { under: 7, over: 13 },
 } as const satisfies Pick<EngineConfig, "role" | "otherKeys" | "handoverQuietBlocks" | "standbyWindows">;
 
+/** Sending defaults the decisions give (P); the margin has none and must be set. */
+export const SEND_DEFAULTS = { deadlineSeconds: 600, freshnessSeconds: 10, stuckSeconds: 6, resendSeconds: 30 } as const;
+
+/** Fee raises a post may have at one nonce; a third failure is a cancel at the margin (D11). */
+export const MAX_RAISES = 2;
+
 export interface TickReport {
   finalised: number;
+  /** Slots posted as new batches. */
   posted: string[];
+  /** Dead batches signed again as the same bytes. */
+  resigned: Hex[];
+  /** Posts raised at their nonce. */
+  raised: Hex[];
   cancelled: Hex[];
+  /** Batches found dead this tick. */
+  dead: Hex[];
+  /** Dead batches taken apart, their entries back in the queue. */
   requeued: Hex[];
+  /** Dead batches with no entry left waiting: never sent again. */
+  retired: Hex[];
   shadowed: number;
   unshadowed: number;
   skipped: string[];
+  /** The machine's clock was too far from the latest block's time: no post was sent. */
+  vetoed: boolean;
+  /** Simulations that got no answer: nothing sent for them. */
+  unsimulated: number;
   /** This tick's posts carried filler only (the other side posted recently). */
   filler: boolean;
   /** A standby's state this tick; null for the main. */
@@ -89,10 +152,28 @@ export function payloadIds(payload: Bytes): Hex[] {
   return Array.from({ length: BATCH_ENTRIES }, (_, k) => entryId(entryAt(payload, k)));
 }
 
+/** The largest fee whose raise stays at or under `ceiling`. */
+function beforeRaise(ceiling: bigint): bigint {
+  return (100n * ceiling - 1n) / 125n;
+}
+
+/** 25% more, and at least one more: a replacement must pay 10% more on both fields, so rounding never refuses it. */
+export function raise(x: bigint): bigint {
+  return (x * 125n) / 100n + 1n;
+}
+
+/** What one key's lane allows after this tick's upkeep. */
+interface LaneState {
+  /** No transaction of ours at this key unmined, and every post of the key landed or dead (rule 3). */
+  free: boolean;
+  /** A dead batch bound to this key, waiting to be signed again. */
+  resign: OurBatch | null;
+}
+
 export class Engine {
-  private nonces: number[] = [];
   private lastTick: number | null = null;
-  private readonly lastSent = new Map<Hex, number>();
+  /** Per attempt, the block time its post was last sent at, and the price it was then. */
+  private readonly sentAt = new Map<Attempt, { at: bigint; version: number; since: bigint }>();
 
   constructor(
     private readonly store: Store,
@@ -102,15 +183,25 @@ export class Engine {
     private readonly rnd: Random = systemRandom,
   ) {
     checkShares(cfg.tills);
+    const whole = (v: unknown, min: number) => Number.isSafeInteger(v) && (v as number) >= min;
+    if (!whole(cfg.marginSeconds, 1)) throw new Error("marginSeconds: required, a whole number of seconds above 0 (SPEC §9)");
+    if (!whole(cfg.deadlineSeconds, cfg.marginSeconds + 1)) throw new Error("deadlineSeconds: a whole number of seconds above marginSeconds");
+    if (!whole(cfg.freshnessSeconds, 0)) throw new Error("freshnessSeconds: a whole number of seconds");
+    if (!whole(cfg.stuckSeconds, 1) || !whole(cfg.resendSeconds, 1)) throw new Error("stuckSeconds, resendSeconds: whole numbers of seconds above 0");
   }
 
-  /** Nonces from the chain and the journal; every open post (or its cancel) is sent again, a refusal ignored. */
+  /**
+   * Refuses to start when a gas key has sent anything the journal does not hold (it is used for nothing else, so the
+   * journal is lost or another process sends with it), or the journal holds batches of a key the configuration lacks.
+   * Sends nothing: the first tick sends again what is in flight, through the same checks as any send.
+   */
   async init(): Promise<void> {
-    for (let k = 0; k < this.chain.keyCount; k++) this.nonces.push(await this.chain.nonce(k, "pending"));
-    for (const b of this.store.openBatches()) {
-      this.nonces[b.key] = Math.max(this.nonces[b.key]!, b.nonce + 1);
-      await this.chain.broadcast((b.cancel ?? b.tx).raw);
-      this.lastSent.set(b.root, this.clock());
+    for (const b of this.store.batches.values()) {
+      if (b.key >= this.chain.keyCount) throw new Error(`the journal holds batches of poster key ${b.key}; the configuration has ${this.chain.keyCount}`);
+    }
+    for (let k = 0; k < this.chain.keyCount; k++) {
+      const sent = await this.chain.nonce(k, "pending");
+      if (sent > this.store.nextNonce(k)) throw new Error(`gas key ${k} has sent ${sent} transactions, the journal holds ${this.store.nextNonce(k)}`);
     }
   }
 
@@ -119,8 +210,25 @@ export class Engine {
   }
 
   async tick(): Promise<TickReport> {
-    const report: TickReport = { finalised: 0, posted: [], cancelled: [], requeued: [], shadowed: 0, unshadowed: 0, skipped: [], filler: false, standby: null };
+    const report: TickReport = {
+      finalised: 0,
+      posted: [],
+      resigned: [],
+      raised: [],
+      cancelled: [],
+      dead: [],
+      requeued: [],
+      retired: [],
+      shadowed: 0,
+      unshadowed: 0,
+      skipped: [],
+      vetoed: false,
+      unsimulated: 0,
+      filler: false,
+      standby: null,
+    };
     const now = this.nowSeconds();
+    const sides = new Set([...this.chain.addresses, ...this.cfg.otherKeys].map(lower));
 
     // (1) Newly final batches, in order; stop at one whose payload no source gave (its tags are unknown).
     const fin = await this.chain.stream("finalized", { count: this.store.point.count, acc: hexBytes(this.store.point.acc) });
@@ -128,31 +236,39 @@ export class Engine {
     for (const b of fin.batches) {
       if (!b.payload) break;
       acc = accNext(acc, b);
-      this.store.final({
-        index: b.index,
-        root: toHex(b.root) as Hex,
-        ids: payloadIds(b.payload),
-        acc: toHex(acc) as Hex,
-        poster: lower(toHex(b.poster)),
-        block: b.blockNumber,
-        time: b.time,
-      });
+      const ids = payloadIds(b.payload);
+      const poster = lower(toHex(b.poster));
+      this.noteElsewhere(toHex(b.root) as Hex, poster, ids, sides);
+      this.store.final({ index: b.index, root: toHex(b.root) as Hex, ids, acc: toHex(acc) as Hex, poster, block: b.blockNumber, time: b.time });
       report.finalised++;
     }
 
-    // (2) A cancelled post's entries go back only when its nonce is spent at the final block and its root is not in
-    // the final stream there: then nothing can bring the post back. Going back on a merely mined cancel could put
-    // them in the stream twice, if a reorg dropped the cancel and brought the post back.
-    // (Only cancelled ones are asked about, to save calls: the rule holds for any post, and only these can fail it.)
-    const finalRoots = new Set(fin.batches.map((b) => toHex(b.root) as Hex));
-    for (const b of this.store.openBatches()) {
-      if (!b.cancel || finalRoots.has(b.root)) continue;
-      if ((await this.chain.nonce(b.key, fin.block.number)) > b.nonce) {
-        this.store.requeue(b.root);
-        report.requeued.push(b.root);
+    // (2) At the agreed safe block: a batch whose every post is past its deadline there, its root not in the stream
+    // as of it, is dead (SPEC §9). A dead batch is taken apart only once one of its entries has landed in another
+    // batch of either poster set; before that its entries could still show beside it, so it goes out again whole.
+    const point = { count: this.store.point.count, acc: hexBytes(this.store.point.acc) };
+    const safe = await this.chain.stream("safe", point);
+    const safeRoots = new Set(safe.batches.map((b) => toHex(b.root) as Hex));
+    for (const b of safe.batches) if (b.payload) this.noteElsewhere(toHex(b.root) as Hex, lower(toHex(b.poster)), payloadIds(b.payload), sides);
+    for (const x of this.store.openBatches()) {
+      if (safeRoots.has(x.root)) continue;
+      const n = x.attempts.length;
+      if (x.dead < n && x.attempts.every((a) => a.deadline < safe.block.time)) {
+        this.store.dead(x.root, n, safe.block);
+        report.dead.push(x.root);
+      }
+      if (x.dead < n) continue;
+      if (this.waiting(x).length === 0) {
+        this.store.apart(x.root);
+        report.retired.push(x.root);
+      } else if (x.elsewhere !== null) {
+        this.store.apart(x.root);
+        report.requeued.push(x.root);
       }
     }
-    const lat = await this.chain.stream("latest", { count: this.store.point.count, acc: hexBytes(this.store.point.acc) });
+
+    // (3) The agreed latest block: what has landed, and whether the machine's clock agrees with the chain's.
+    const lat = await this.chain.stream("latest", point);
     const latestRoots = new Map<Hex, number>();
     const latestIds = new Map<Hex, { index: number; root: Hex }>();
     for (const b of lat.batches) {
@@ -160,22 +276,11 @@ export class Engine {
       latestRoots.set(root, b.index);
       if (b.payload) for (const id of payloadIds(b.payload)) if (!latestIds.has(id)) latestIds.set(id, { index: b.index, root });
     }
+    const fresh = Math.abs(this.clock() - Number(lat.block.time) * 1000) <= this.cfg.freshnessSeconds * 1000;
+    report.vetoed = !fresh;
     const baseFee = await this.chain.baseFee();
-    for (const b of this.store.openBatches()) {
-      if (latestRoots.has(b.root)) continue;
-      if (!b.cancel && now - Math.floor(b.at / 1000) > this.cfg.landTimeoutSeconds) {
-        const tx = await this.chain.signCancel(b.key, b.nonce, this.cancelFees(b, baseFee));
-        this.store.cancel(b.root, tx);
-        await this.chain.broadcast(tx.raw);
-        this.lastSent.set(b.root, this.clock());
-        report.cancelled.push(b.root);
-      } else if (this.clock() - (this.lastSent.get(b.root) ?? b.at) >= this.cfg.resendSeconds * 1000) {
-        await this.chain.broadcast((b.cancel ?? b.tx).raw);
-        this.lastSent.set(b.root, this.clock());
-      }
-    }
 
-    // (3) Entries another batch carries (the same bytes: a tag under other bytes may be junk) wait for it to be final;
+    // Entries another batch carries (the same bytes: a tag under other bytes may be junk) wait for it to be final;
     // back in the queue if that batch is gone.
     for (const x of [...this.store.entries.values()]) {
       if (x.state === "queued") {
@@ -194,7 +299,11 @@ export class Engine {
       }
     }
 
-    // (4) The other side (§9), from the same agreed reads: its last batch and ours, final or latest. Seeing its batch
+    // (4) Each key's posts in flight, whatever the role: what is pending is sent again, raised or cancelled.
+    const lanes: LaneState[] = [];
+    for (let k = 0; k < this.chain.keyCount; k++) lanes.push(await this.upkeep(k, lat, latestRoots, fresh, baseFee, report));
+
+    // (5) The other side (§9), from the same agreed reads: its last batch and ours, final or latest. Seeing its batch
     // since our own last means filler only; real entries again once it has been quiet for handoverQuietBlocks. The
     // same entry in two posters' batches would mark it as real, so neither may post one the other might also post.
     const elapsed = this.lastTick === null ? 1 : Math.max(1, now - this.lastTick);
@@ -213,7 +322,21 @@ export class Engine {
       if (report.standby === "idle") return report;
     }
 
-    // (5) What the timetable says is due. Booked items due before the other side's last batch were its to post.
+    // (6) A dead batch goes out again as the same bytes, on its own key once that key is free (SPEC §9: "this key's
+    // next turn" until turns are built), before any new batch takes the key. One still open holds real entries (one
+    // without was retired in (2)), so while filler only it waits (the other side may carry them) and its key still
+    // posts filler: only our own batches landing after the other side's end filler-only, so an idle key could hold
+    // it forever.
+    if (fresh) {
+      for (const [k, lane] of lanes.entries()) {
+        if (!lane.free || !lane.resign || filler) continue;
+        await this.sign(lane.resign, lat, baseFee, report);
+        report.resigned.push(lane.resign.root);
+        lanes[k] = { free: false, resign: null };
+      }
+    }
+
+    // (7) What the timetable says is due. Booked items due before the other side's last batch were its to post.
     const posted = {
       lastBaseWindow: this.store.lastBaseWindow,
       booked: this.store.placedSlots,
@@ -223,20 +346,169 @@ export class Engine {
     const slots = due(now, gas, this.cfg.schedule, posted, this.store.bookings, elapsed);
     for (const s of slots) {
       const id = slotId(s);
-      // While filler only, booked slots wait (never dropped): their capacity is for real entries.
-      if (filler && s.kind === "booked") {
+      // While filler only, booked slots wait (never dropped): their capacity is for real entries. Nothing is sent
+      // under the freshness veto; the slot is due again on the next tick.
+      if (!fresh || (filler && s.kind === "booked")) {
         report.skipped.push(id);
         continue;
       }
-      const key = this.pickKey(s, latestRoots);
+      const key = this.pickKey(s, lanes);
       if (key === null) {
         report.skipped.push(id);
         continue;
       }
-      await this.post(s, key, baseFee, filler);
+      const queue = filler ? [] : this.store.queued().map((x) => ({ entry: x.entry, source: x.source }));
+      const { payload, placed } = assemble(queue, this.sharesFor(s), this.rnd, this.cfg.spareToTills ?? true);
+      const root = toHex(chunkAddress(payload)) as Hex;
+      // Frozen before any operator sees it: a simulation shows it as much as a broadcast does.
+      this.store.freeze({ root, slot: id, payload: toHex(payload) as Hex, entries: placed.map((e) => toHex(e) as Hex), key, at: this.clock() });
+      await this.sign(this.store.batches.get(root)!, lat, baseFee, report);
+      lanes[key] = { free: false, resign: null };
       report.posted.push(id);
     }
     return report;
+  }
+
+  /** Records, once, that one of an open batch's places landed in another batch of either poster set. */
+  private noteElsewhere(root: Hex, poster: Hex, ids: Hex[], sides: Set<Hex>): void {
+    if (!sides.has(poster)) return;
+    for (const id of ids) {
+      const x = this.store.openBatchWith(id);
+      if (x && x.root !== root && x.elsewhere === null) this.store.elsewhere(x.root, id);
+    }
+  }
+
+  /** A batch's real entries still waiting on it. */
+  private waiting(x: OurBatch): Hex[] {
+    return x.entries.filter((e) => {
+      const w = this.store.entries.get(e);
+      return w !== undefined && w.state === "placed" && w.root === x.root;
+    });
+  }
+
+  /**
+   * One key's lane. Its posts still pending (their gas nonces not spent at the latest block), lowest first: one whose
+   * batch landed from another sender is cancelled (ours would be refused BadSeq); one past its margin is cancelled;
+   * one behind a cancelled post that did not land is cancelled too, since it would follow it into BadSeq. Cancels go
+   * out highest nonce first, so no later post is ever mined behind the cancel that dooms it. The lowest live post is
+   * sent again when due, raised when stuck, each time simulated first; a refused simulation is a cancel.
+   */
+  private async upkeep(k: number, lat: StreamSync, landedNow: Map<Hex, number>, fresh: boolean, baseFee: bigint, report: TickReport): Promise<LaneState> {
+    const spent = await this.chain.nonce(k, lat.block);
+    const next = this.store.nextNonce(k);
+    if (spent > next) throw new Error(`gas key ${k} has sent ${spent} transactions, the journal holds ${next}`);
+    const T = lat.block.time;
+    const landed = (a: Attempt) => landedNow.has(a.root) || this.store.batches.get(a.root)!.outcome === "final";
+    const pending = this.store.lane(k).filter((a) => a.nonce >= spent);
+    const cancels: Attempt[] = [];
+    let doomed = false;
+    let send: Attempt | null = null;
+    for (const a of pending) {
+      if (a.cancel) doomed ||= !landed(a);
+      else if (landed(a)) cancels.push(a);
+      else if (doomed || T + BigInt(this.cfg.marginSeconds) > a.deadline) {
+        cancels.push(a);
+        doomed = true;
+      } else send ??= a;
+      // Only the lowest unlanded post is sent or simulated: one after it means something only once it has landed.
+      // Every unlanded post before this one either doomed it or is `send`.
+    }
+
+    if (send !== null && fresh) {
+      const s = this.sentAt.get(send);
+      const raiseDue = s !== undefined && s.version === send.txs.length - 1 && T - s.since >= BigInt(this.cfg.stuckSeconds) && send.txs.length <= MAX_RAISES;
+      if (raiseDue) {
+        const cur = send.txs[send.txs.length - 1]!;
+        const call = this.callOf(send);
+        const fees = { maxFeePerGas: raise(cur.maxFeePerGas), maxPriorityFeePerGas: raise(cur.maxPriorityFeePerGas), gas: this.cfg.gasLimit };
+        this.store.bump(send, await this.chain.signPostFor(k, send.nonce, call, fees));
+        report.raised.push(send.root);
+      }
+      // Sent when raised, when its current price has not gone out yet (a raise with no simulation answer, a restart),
+      // and again every resendSeconds.
+      if (raiseDue || s === undefined || s.version !== send.txs.length - 1 || T - s.at >= BigInt(this.cfg.resendSeconds)) {
+        const verdict = await this.simulate(send, lat, report);
+        if (verdict === "refused") {
+          // Everything after it would follow it into BadSeq: cancelled with it.
+          for (const a of pending) if (a.nonce >= send.nonce && !a.cancel && !cancels.includes(a)) cancels.push(a);
+          send = null;
+        } else if (verdict === "unanswered") send = null;
+      } else send = null;
+    } else send = null;
+
+    // A cancel goes out every tick until its nonce is spent: it carries no payload, sending it again is free, and a
+    // lost one must not wait a resend period out of the margin.
+    const withCancel = pending.filter((a) => a.cancel || cancels.includes(a)).sort((a, b) => b.nonce - a.nonce);
+    for (const a of withCancel) {
+      if (!a.cancel) {
+        this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.txs[a.txs.length - 1]!, baseFee)));
+        report.cancelled.push(a.root);
+      } else if (a.cancel.maxFeePerGas < baseFee + this.cfg.priorityFeeWei) {
+        // The market passed it: at that price it pays less than the tip, or cannot be mined at all. A re-price posts
+        // nothing either.
+        this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.cancel, baseFee)));
+      }
+      await this.chain.broadcast(a.cancel!.raw);
+    }
+
+    if (send !== null) {
+      const version = send.txs.length - 1;
+      await this.chain.broadcast(send.txs[version]!.raw);
+      const s = this.sentAt.get(send);
+      this.sentAt.set(send, { at: T, version, since: s && s.version === version ? s.since : T });
+    }
+
+    // Rule 3: a new Post for this key only when none of its posts is neither landed nor dead, and no transaction of
+    // ours at this key is still unmined (a nonce left open would hold every later one back).
+    let resign: OurBatch | null = null;
+    let free = spent === next;
+    for (const x of this.store.openBatches()) {
+      if (x.key !== k) continue;
+      if (x.dead < x.attempts.length) free &&= landedNow.has(x.root);
+      else resign ??= x;
+    }
+    return { free, resign };
+  }
+
+  /** The call an attempt carries, rebuilt from the journal: the same bytes every time. */
+  private callOf(a: Attempt): PostCall {
+    return { payload: fromHex(this.store.batches.get(a.root)!.payload), seq: a.seq, deadline: a.deadline, sig: fromHex(a.sig) };
+  }
+
+  /** Simulates an attempt's call at the agreed latest block; a refusal cancels nothing by itself. */
+  private async simulate(a: Attempt, lat: StreamSync, report: TickReport): Promise<"ok" | "refused" | "unanswered"> {
+    try {
+      return (await this.chain.simulate(a.key, this.callOf(a), lat.block, this.cfg.gasLimit)) === null ? "ok" : "refused";
+    } catch {
+      report.unsimulated++;
+      return "unanswered";
+    }
+  }
+
+  /**
+   * A new Post for a frozen batch on its key, with the key's seq and a deadline from the latest block's time, its
+   * transaction at the key's next nonce: journaled, simulated, then sent. A refused simulation is cancelled at once
+   * (its nonce must be spent); one with no answer stays journaled and the next tick's upkeep sends it.
+   */
+  private async sign(x: OurBatch, lat: StreamSync, baseFee: bigint, report: TickReport): Promise<void> {
+    const k = x.key;
+    const payload = fromHex(x.payload);
+    const seq = this.countAt(k, lat);
+    const deadline = lat.block.time + BigInt(this.cfg.deadlineSeconds);
+    const sig = await this.chain.signPost(k, chunkAddress(payload), deadline, seq);
+    const nonce = this.store.nextNonce(k);
+    const tx = await this.chain.signPostFor(k, nonce, { payload, seq, deadline, sig }, this.fees(baseFee));
+    this.store.attempt(x.root, { seq, deadline, sig: toHex(sig) as Hex, nonce }, tx);
+    const a = x.attempts[x.attempts.length - 1]!;
+    const verdict = await this.simulate(a, lat, report);
+    if (verdict === "refused") {
+      this.store.cancel(a, await this.chain.signCancel(k, nonce, this.cancelFees(tx, baseFee)));
+      report.cancelled.push(x.root);
+      await this.chain.broadcast(a.cancel!.raw);
+    } else if (verdict === "ok") {
+      await this.chain.broadcast(tx.raw);
+      this.sentAt.set(a, { at: lat.block.time, version: 0, since: lat.block.time });
+    }
   }
 
   /** The last batch, final or latest, from any of `keys`. */
@@ -249,28 +521,35 @@ export class Engine {
     return best;
   }
 
-  /** The slot's own key in rotation; a key with a post neither landed nor settled is passed over. */
-  private pickKey(s: Slot, latestRoots: Map<Hex, number>): number | null {
+  /** The slot's own key in rotation; a key that is not free is passed over. */
+  private pickKey(s: Slot, lanes: LaneState[]): number | null {
     const n = this.chain.keyCount;
-    const busy = new Set(this.store.openBatches().filter((b) => !latestRoots.has(b.root)).map((b) => b.key));
     const start = s.kind === "base" ? s.window % n : (hashSlot(slotId(s)) % n);
     for (let k = 0; k < n; k++) {
       const key = (start + k) % n;
-      if (!busy.has(key)) return key;
+      if (lanes[key]!.free) return key;
     }
     return null;
   }
 
+  /**
+   * From configuration and the published ceiling, never the queue (D11): twice the base fee plus the tip, capped
+   * where two raises still fit under the ceiling; never below what lands in the latest block. Above the ceiling
+   * (the timetable's hourly minimum) that floor is over it.
+   */
   private fees(baseFee: bigint): Fees {
-    return { maxFeePerGas: baseFee * 2n + this.cfg.priorityFeeWei, maxPriorityFeePerGas: this.cfg.priorityFeeWei, gas: this.cfg.gasLimit };
+    const cap = beforeRaise(beforeRaise(this.cfg.schedule.feeCeilingWei));
+    const floor = baseFee + this.cfg.priorityFeeWei;
+    const want = baseFee * 2n + this.cfg.priorityFeeWei;
+    // The floor keeps the tip under the max fee.
+    return { maxFeePerGas: maxB(floor, want < cap ? want : cap), maxPriorityFeePerGas: this.cfg.priorityFeeWei, gas: this.cfg.gasLimit };
   }
 
-  /** A replacement must pay at least 10% more on both fields; this pays 25% more, and at least today's price. */
-  private cancelFees(b: OurBatch, baseFee: bigint): Fees {
-    const bump = (x: bigint) => (x * 125n) / 100n + 1n;
-    const now = this.fees(baseFee);
-    const prio = maxB(bump(b.tx.maxPriorityFeePerGas), now.maxPriorityFeePerGas);
-    return { maxFeePerGas: maxB(bump(b.tx.maxFeePerGas), now.maxFeePerGas, prio), maxPriorityFeePerGas: prio, gas: 21_000n };
+  /** A replacement for `over` at its nonce: 25% more on both fields, and at least today's price. */
+  private cancelFees(over: SignedTx, baseFee: bigint): Fees {
+    const market = baseFee * 2n + this.cfg.priorityFeeWei;
+    const prio = maxB(raise(over.maxPriorityFeePerGas), this.cfg.priorityFeeWei);
+    return { maxFeePerGas: maxB(raise(over.maxFeePerGas), market, prio), maxPriorityFeePerGas: prio, gas: 21_000n };
   }
 
   /** A base batch: every till its share. A booked batch: every till place to the till that booked it. */
@@ -280,16 +559,10 @@ export class Engine {
     return b ? new Map([[b.till, TILL_PLACES]]) : new Map();
   }
 
-  private async post(s: Slot, key: number, baseFee: bigint, fillerOnly: boolean): Promise<void> {
-    const queue = fillerOnly ? [] : this.store.queued().map((x) => ({ entry: x.entry, source: x.source }));
-    const { payload, placed } = assemble(queue, this.sharesFor(s), this.rnd, this.cfg.spareToTills ?? true);
-    const nonce = this.nonces[key]!;
-    const tx = await this.chain.signPost(key, nonce, payload, this.fees(baseFee));
-    const root = toHex(chunkAddress(payload)) as Hex;
-    this.store.place({ root, slot: slotId(s), entries: placed.map((e) => toHex(e) as Hex), key, nonce, at: this.clock(), tx });
-    this.nonces[key] = nonce + 1;
-    await this.chain.broadcast(tx.raw);
-    this.lastSent.set(root, this.clock());
+  /** Poster key k's batches in the stream as of a latest read: the final ones taken in, then those the read adds. */
+  private countAt(key: number, lat: StreamSync): number {
+    const who = this.chain.addresses[key]!;
+    return (this.store.countBy.get(who) ?? 0) + lat.batches.filter((b) => lower(toHex(b.poster)) === who).length;
   }
 }
 
