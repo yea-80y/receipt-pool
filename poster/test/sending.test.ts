@@ -330,6 +330,21 @@ test("a dead batch held from being taken apart is never signed again meanwhile: 
   assert.deepEqual([r.dead, r.unspent, r.resigned, r.posted], [[x!.root], [x!.root], [], ["w:1001"]]);
 });
 
+test("a batch whose nonce a cancel took is asked for receipts once a tick, for its bytes; the key's free read is only for a landed batch", async () => {
+  const p = await setup(1);
+  p.store.add(entry(), TILL, T0);
+  p.chain.censorPosts = true;
+  await p.engine.tick();
+  const [x] = p.store.openBatches();
+  p.at(0, 270);
+  await p.engine.tick();
+  p.chain.mine(); // the cancel takes nonce 0: every nonce spent, the batch landed nowhere
+  p.chain.receiptsFail = true;
+  p.at(0, 271);
+  const r = await p.engine.tick();
+  assert.deepEqual(r.failed.map((l) => l.split(":")[0]), [`receipts of ${x!.root}`]);
+});
+
 test("receipts are asked for only once the latest block has passed a nonce the batch was sent at", async () => {
   const p = await setup(1);
   p.store.add(entry(), TILL, T0);
