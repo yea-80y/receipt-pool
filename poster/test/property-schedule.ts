@@ -338,8 +338,9 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     // refused BadSeq with the same payload as the batch that landed (it shows nothing). A main post that expires
     // while the main is down had no one to cancel it inside its margin: outside normal running, counted apart. So is
     // a post that had landed in time and that a reorg put back in the pool past its cancel point: the poster sent
-    // nothing past its margin, the chain re-included what it had mined, and the freshness veto (S2) holds every send,
-    // the cancel too, while the latest block lags the clock after such a reorg. Every other one is a failure.
+    // nothing past its margin and the chain re-included what it had mined. After such a reorg the latest block lags
+    // the clock, so the margin, read from that block, still shows time left (no cancel is due) while the freshness
+    // veto holds the re-send; the next block, at the clock, is past the deadline. Every other one is a failure.
     const ours = chain.refused.filter((x) => x.nonce !== null);
     const frontRun = (x: (typeof ours)[number]) => x.reason === "BadSeq" && chain.landed.some((b) => toHex(b.root) === x.root && b.blockNumber <= x.block);
     const margin = BigInt(BASE.marginSeconds);
