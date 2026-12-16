@@ -321,11 +321,13 @@ export class Engine {
     }
 
     // (6) A dead batch goes out again as the same bytes, on its own key once that key is free (SPEC §9: "this key's
-    // next turn" until turns are built). While filler only, one holding real entries waits: the other side may carry
-    // them. Its key takes nothing else meanwhile.
+    // next turn" until turns are built), before any new batch takes the key. One still open holds real entries (one
+    // without was retired in (2)), so while filler only it waits (the other side may carry them) and its key still
+    // posts filler: only our own batches landing after the other side's end filler-only, so an idle key could hold
+    // it forever.
     if (fresh) {
       for (const [k, lane] of lanes.entries()) {
-        if (!lane.free || !lane.resign || (filler && this.waiting(lane.resign).length > 0)) continue;
+        if (!lane.free || !lane.resign || filler) continue;
         await this.sign(lane.resign, lat, baseFee, report);
         report.resigned.push(lane.resign.root);
         lanes[k] = { free: false, resign: null };
@@ -398,7 +400,6 @@ export class Engine {
     const pending = this.store.lane(k).filter((a) => a.nonce >= spent);
     const cancels: Attempt[] = [];
     let doomed = false;
-    let clear = true;
     let send: Attempt | null = null;
     for (const a of pending) {
       if (a.cancel) doomed ||= !landed(a);
@@ -406,9 +407,9 @@ export class Engine {
       else if (doomed || T + BigInt(this.cfg.marginSeconds) > a.deadline) {
         cancels.push(a);
         doomed = true;
-      } else if (clear && send === null) send = a;
-      // A simulation means something only when every post before this one has landed.
-      clear &&= landed(a);
+      } else send ??= a;
+      // Only the lowest unlanded post is sent or simulated: one after it means something only once it has landed.
+      // Every unlanded post before this one either doomed it or is `send`.
     }
 
     if (send !== null && fresh) {
@@ -421,7 +422,9 @@ export class Engine {
         this.store.bump(send, await this.chain.signPostFor(k, send.nonce, call, fees));
         report.raised.push(send.root);
       }
-      if (raiseDue || s === undefined || T - s.at >= BigInt(this.cfg.resendSeconds)) {
+      // Sent when raised, when its current price has not gone out yet (a raise with no simulation answer, a restart),
+      // and again every resendSeconds.
+      if (raiseDue || s === undefined || s.version !== send.txs.length - 1 || T - s.at >= BigInt(this.cfg.resendSeconds)) {
         const verdict = await this.simulate(send, lat, report);
         if (verdict === "refused") {
           // Everything after it would follow it into BadSeq: cancelled with it.
@@ -518,13 +521,13 @@ export class Engine {
     return best;
   }
 
-  /** The slot's own key in rotation; a key that is not free, or holds a dead batch to sign again, is passed over. */
+  /** The slot's own key in rotation; a key that is not free is passed over. */
   private pickKey(s: Slot, lanes: LaneState[]): number | null {
     const n = this.chain.keyCount;
     const start = s.kind === "base" ? s.window % n : (hashSlot(slotId(s)) % n);
     for (let k = 0; k < n; k++) {
       const key = (start + k) % n;
-      if (lanes[key]!.free && !lanes[key]!.resign) return key;
+      if (lanes[key]!.free) return key;
     }
     return null;
   }
@@ -538,9 +541,8 @@ export class Engine {
     const cap = beforeRaise(beforeRaise(this.cfg.schedule.feeCeilingWei));
     const floor = baseFee + this.cfg.priorityFeeWei;
     const want = baseFee * 2n + this.cfg.priorityFeeWei;
-    const maxFeePerGas = maxB(floor, want < cap ? want : cap);
-    const maxPriorityFeePerGas = this.cfg.priorityFeeWei < maxFeePerGas ? this.cfg.priorityFeeWei : maxFeePerGas;
-    return { maxFeePerGas, maxPriorityFeePerGas, gas: this.cfg.gasLimit };
+    // The floor keeps the tip under the max fee.
+    return { maxFeePerGas: maxB(floor, want < cap ? want : cap), maxPriorityFeePerGas: this.cfg.priorityFeeWei, gas: this.cfg.gasLimit };
   }
 
   /** A replacement for `over` at its nonce: 25% more on both fields, and at least today's price. */

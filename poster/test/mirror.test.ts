@@ -264,7 +264,7 @@ test("mirror: the vectors' 64 records give the vectors' page 0, sent through /ch
   const v = JSON.parse(readFileSync(new URL("../../vectors/records.json", import.meta.url), "utf8"));
   const chain = new FakeChain(1, () => 0);
   for (const r of v.records) {
-    chain.landed.push({ root: fromHex(r.root, 32), poster: fromHex(r.poster, 20), time: BigInt(r.time), blockNumber: BigInt(r.blockNumber), payload: new Uint8Array(4000) });
+    chain.landed.push({ root: fromHex(r.root, 32), poster: fromHex(r.poster, 20), time: BigInt(r.time), blockNumber: BigInt(r.blockNumber), payload: new Uint8Array(4000), deadline: null });
   }
   chain.finalise();
   // No payload fits these roots, so the point file stands in for a mirror that stored batches 0 .. 63.

@@ -36,6 +36,8 @@ export interface Landed {
   time: bigint;
   blockNumber: bigint;
   payload: Bytes;
+  /** The Post's deadline it landed under; null for a batch laid down by a test. */
+  deadline: bigint | null;
 }
 
 export interface Sent {
@@ -114,6 +116,8 @@ export class FakeChain implements ChainPort {
   readonly shown = new Map<Hex, { payload: Bytes; deadlines: bigint[] }>();
   /** Called the first time the operator is shown a payload, before the call that shows it does anything else. */
   onFirstShown: ((root: Hex, payload: Bytes) => void) | null = null;
+  /** Per Post (root and deadline), the batches as of the safe head when the operator first saw it. */
+  readonly safeCountAtPost = new Map<string, number>();
   finalBlock = 0n;
   safeBlock = 0n;
   /** Batches as of the finalised and safe heads (counts, so a test can lay down records of its own). */
@@ -235,7 +239,7 @@ export class FakeChain implements ChainPort {
       this.refused.push({ key, nonce, reason, root: toHex(root) as Hex, block: number, time, deadline: call.deadline });
       return;
     }
-    this.landed.push({ root, poster: posterAddress(key), time, blockNumber: number, payload: call.payload });
+    this.landed.push({ root, poster: posterAddress(key), time, blockNumber: number, payload: call.payload, deadline: call.deadline });
   }
 
   /** Poster key k's batches in the stream as of block `at`. */
@@ -318,6 +322,8 @@ export class FakeChain implements ChainPort {
       this.shown.set(root, s);
     }
     s.deadlines.push(call.deadline);
+    const post = `${root}:${call.deadline}`;
+    if (!this.safeCountAtPost.has(post)) this.safeCountAtPost.set(post, this.safeCount);
   }
 
   /** eth_call of a postFor at a block: null when it would land there, else the stream's refusal. */
@@ -394,6 +400,18 @@ export class FakeChain implements ChainPort {
     this.safeCount = this.landed.filter((b) => b.blockNumber <= to).length;
   }
 
+  /** Final up to a block at or below the safe one. */
+  finaliseAt(block: bigint): void {
+    if (block < this.finalBlock || block > this.safeBlock) throw new Error("final moves forward, up to the safe block");
+    this.finalBlock = block;
+    this.finalCount = this.landed.filter((b) => b.blockNumber <= block).length;
+  }
+
+  /** The raw bytes of every post in the pool (what a third party watching it could send). */
+  pooledPosts(): { raw: Hex; hash: Hex }[] {
+    return [...this.mempool.values()].filter((t) => t.kind === "post").map((t) => ({ raw: t.raw, hash: t.hash }));
+  }
+
   /** Final (and safe) up to the block that carried batch `count - 1`. */
   finaliseTo(count: number): void {
     this.finalCount = count;
@@ -405,7 +423,7 @@ export class FakeChain implements ChainPort {
   external(payload: Bytes, poster: Bytes = STRANGER): void {
     if (this.stalled) throw new Error("no block while stalled");
     const time = this.blockTime();
-    this.landed.push({ root: chunkAddress(payload), poster, time, blockNumber: this.head.number + 1n, payload });
+    this.landed.push({ root: chunkAddress(payload), poster, time, blockNumber: this.head.number + 1n, payload, deadline: null });
     this.seal(time, []);
   }
 
