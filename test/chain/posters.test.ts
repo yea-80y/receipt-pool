@@ -327,3 +327,60 @@ test("syncPosters: an operator's records that break a rule or do not fold to the
   const afterOne = { count: 1, fingerprint: foldOwn(OWN_START.fingerprint, 0, encodeRecord(honest.posters[0]!.batches[0]!)) };
   assert.equal((await syncPosters(ops(), TARGET, [A], [afterOne], { maxOwnBatches: 6 })).posters[0]!.batches.length, 6);
 });
+
+test("a read at the safe block: the lower of the operators' safe blocks, shown alike by the other, then pinned by hash", async () => {
+  // anvil started with --slots-in-an-epoch 1 names latest - 1 safe and latest - 2 finalised (anvil 1.5.1, measured).
+  await postEach([A, B, A], "safe");
+  await a.finalise();
+  await post(a, A, payload("safe/3"));
+  await post(a, B, payload("safe/4"));
+  const seen: Req[] = [];
+  const read = (tag: "finalized" | "safe" | "latest", x?: Transport, y?: Transport) =>
+    syncStream(ops(x, y), TARGET, { recordsOnly: true, blockTag: tag });
+  const safe = await syncStream(ops(counting(a.url, seen)), TARGET, { recordsOnly: true, blockTag: "safe" });
+  const [fin, lat] = [await read("finalized"), await read("latest")];
+  // Batch 3 is in the safe block and batch 4 only in the latest: three different blocks, three different heads.
+  assert.deepEqual([fin.head.count, safe.head.count, lat.head.count], [3, 4, 5]);
+  assert.deepEqual([safe.block.number - fin.block.number, lat.block.number - safe.block.number], [1n, 1n]);
+  // The operator was asked for the safe tag, and every call after it pinned that block by hash, canonical only.
+  assert.deepEqual(seen.filter((q) => q.method === "eth_getBlockByNumber").map((q) => q.params[0]), ["safe", "latest"]);
+  const calls = seen.filter((q) => q.method === "eth_call");
+  assert.ok(calls.length > 0);
+  for (const q of calls) assert.deepEqual(q.params[1], { blockHash: toHex(safe.block.hash), requireCanonical: true });
+  // syncPosters reads at the same block: A has batches 0, 2, 3 there; B's batch 4 is not in it yet.
+  const ps = await syncPosters(ops(), TARGET, [A, B], [], { recordsOnly: true, blockTag: "safe" });
+  assert.deepEqual(ps.block, safe.block);
+  assert.deepEqual(ps.posters.map((p) => p.batches.map((b) => b.index)), [[0, 2, 3], [1]]);
+
+  // Another block under the same number, by hash or by time: refused, and the failure names the tag's block.
+  const at = (tag: string, change: (res: any) => any) =>
+    lying(a.url, (req, res: any) => (req.method === "eth_getBlockByNumber" && req.params[0] === tag ? change(res) : res));
+  const otherHash = (res: any) => ({ ...res, hash: flipLast(res.hash) });
+  const otherTime = (res: any) => ({ ...res, timestamp: "0x" + (BigInt(res.timestamp) + 1n).toString(16) });
+  const disagree = (b: { number: bigint }, name: string) => (e: unknown) =>
+    e instanceof SyncError && e.message === `operators-disagree: ${name} block ${b.number}`;
+  for (const change of [otherHash, otherTime]) {
+    await assert.rejects(read("safe", undefined, at("safe", change)), disagree(safe.block, "safe"));
+    await assert.rejects(syncPosters(ops(at("safe", change)), TARGET, [A], [], { blockTag: "safe" }), disagree(safe.block, "safe"));
+  }
+  await assert.rejects(read("finalized", at("finalized", otherHash)), disagree(fin.block, "finalised"));
+  await assert.rejects(read("latest", at("latest", otherHash)), disagree(lat.block, "latest"));
+  // A lie about the safe block touches no other tag's read.
+  assert.deepEqual((await read("finalized", at("safe", otherHash))).block, fin.block);
+
+  // A lagging operator: its safe block is an earlier one, and the read is at that block, which the other shows alike.
+  const lag = lying(a.url, async (req, res: any, inner) => {
+    if (req.method !== "eth_getBlockByNumber" || req.params[0] !== "safe") return res;
+    const earlier = (await inner.send([
+      { jsonrpc: "2.0", id: 0, method: "eth_getBlockByNumber", params: ["0x" + (BigInt(res.number) - 1n).toString(16), false] },
+    ])) as { result: unknown }[];
+    return earlier[0]!.result;
+  });
+  for (const [x, y] of [[lag, undefined], [undefined, lag]] as const) {
+    const lagged = await read("safe", x, y);
+    assert.deepEqual(lagged.block, fin.block);
+    assert.equal(lagged.head.count, 3);
+  }
+  // An operator with no safe block at all: an "rpc" failure, never a read at another tag.
+  await assert.rejects(read("safe", at("safe", () => null)), failsWith("rpc"));
+});

@@ -11,6 +11,7 @@ export {
   syncEvent,
   syncPosters,
   syncStream,
+  type BlockTag,
   type ChainSync,
   type IndexedRecord,
   type OwnFold,

@@ -398,8 +398,12 @@ for readers and relayers that follow from the contract:
 - `post` names no number: a poster's own post takes the next number whenever it lands, and stops a signed batch
   with that number only when it lands first. To replace a signed batch, sign another with the same seq (the first to
   land counts), or wait past its deadline. A signed post lands at most once, in the order its poster signed.
-- A refused call pays its whole calldata cost, like one that lands. A relayer simulates just before sending, never
-  sends two copies, and never sends close to the deadline.
+- A refused call pays its whole calldata cost, like one that lands, and its payload is public in the refused
+  transaction. A poster therefore never lets a post be refused: one unlanded post a key, a cancel at the margin, and
+  a batch that did not land goes out again as the same bytes (§9).
+- A relayer simulates just before sending, never sends two copies, sends only while the latest block time plus the
+  margin (P: 30 s) is at or before the deadline, and replaces a post still pending past that point with a
+  transaction that posts nothing. A poster that sends its own batches is a relayer for them.
 - On a chain that takes transactions as deposits from another chain, a deposit's sender may be a contract there,
   arriving under an address with no code; a reader takes the payload from that transaction's input as from any
   other. A poster key never signs an EIP-7702 authorisation on any chain: code delegated to it elsewhere could post
@@ -1204,23 +1208,79 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
 ## 9. Posting (informative)
 
 - **Anyone can post** from a plain key: a key with no code and no delegation. Which batches an event's readers read
-  is §6.4. A posting service keeps a timetable, with the same bytes to a Swarm mirror through `/chunks` in the same
-  minute.
+  is §6.4. A posting service keeps the timetable below. The mirror stores each batch on Swarm through `/chunks` once
+  it is in a finalised block; a batch that is not final is never uploaded.
 - **Who pays.** A poster signs `Post`; any relayer sends it (§5.1). A relayer pays for every batch of a poster it
   serves, or none: never for chosen batches. Posters hold no funds; gas keys hold no authority.
-- **Window** (P: 600 s). Windows start at multiples of the length in unix time; one batch a window at the base rate.
-- **Turns** *(not yet built)*. A main and a standby poster take turns, decided from block timestamps only, never a
-  machine clock. For a window starting at W the main poster's deadline is W + 299 and the standby's W + 599. The
-  standby acts only after it has seen a block timed W + 300 or later, and only when no batch of the main poster
-  carries a time inside this window. Before every batch a poster drops each entry already in the stream. (The built
-  poster runs a main and a standby on a simpler rule: the standby takes over after a number of whole windows with no
-  batch from the main's keys, and after a batch from the other side each posts filler only until a number of blocks
-  have passed with none.)
+- **Poster sets.** The main poster and the standby are each a published set of keys (a poster set). A batch of any
+  key of the set is that poster's batch. Each key has its own gas key, used for nothing else, and its own count.
+- **Window.** The window length L is an even number of seconds (P: 600). Windows start at multiples of L in unix
+  time. The first half of the window starting at W is W .. W + L/2 - 1, the second W + L/2 .. W + L - 1. One batch a
+  window at the base rate.
+- **Sending.** A refused post is a transaction in a block with its whole payload in its input (§5.1); a post that
+  dies unlanded was seen by the operator it was sent to and by the sequencer. Either can be set beside the batch its
+  entries go out in later: the 160-byte strings in both are the real entries, the rest filler. So:
+  - **A sent payload is frozen.** Once a batch has been sent to any operator, its entries go out again only as the
+    same 4,000 bytes, under a new `Post` signature (a new deadline and, if needed, a new seq). A pending post is
+    replaced at the same gas nonce only by the same batch with both fee fields raised (P: 25%). A batch is taken
+    apart into its entries again only once it is dead and one of its entries has landed in another batch of either
+    poster set; what that shows, it shows only to whoever saw the dead batch. A batch is dead when a safe block
+    (Turns) is timed past its deadline and its root is not in the stream as of that block. Signing the same batch
+    again with the same seq needs no such wait: of two posts with one seq only one can land.
+  - **One unlanded post a poster key.** No `Post` is signed for a key while an earlier one of that key has neither
+    landed nor died. A seq then never goes stale in normal running. More throughput is more poster keys, never a
+    deeper queue on one key.
+  - **Nothing pending past its margin.** A post not landed once the latest block time plus the margin passes its
+    deadline is replaced at the same gas nonce by a zero-value transfer to its sender, so it cannot land late as a
+    public refusal.
+  - **Sent to one operator, never one that shows its pool** (serves `txpool_*` to the public).
+- **Turns.** A main and a standby poster set take turns, decided from block timestamps only, never a machine clock.
+  A poster's right to post comes from a block it will not see replaced: the safe block both operators show (the
+  lower of the two, the other showing the same hash and time), never the latest one. On an OP-stack chain a safe
+  block is derived from data already on the base layer, so the sequencer alone cannot replace it; a finalised block,
+  minutes older, would leave the standby no turn in the window it reads.
+  - The main may sign for window W once such a block is timed in W: with deadline W + L/2 - 1, or with deadline
+    W + L - 1 once it has read there a batch of its own set timed in the first half. A main holds a window by
+    landing a batch in its first half; the standby is then shut out of it.
+  - The standby may sign for W, with deadline W + L - 1, from ONE such block timed W + L/2 or later, with every main
+    batch as of that block, and only when none of them is timed inside W.
+  - Whether there is still time comes from the latest block both operators show (the lower one): a post is signed,
+    sent or sent again only while that block's time plus the margin (P: 30 s) is at or before its deadline, and
+    nothing is sent unless the machine's clock is within (P) 10 s of that block's time. The clock never decides
+    whose turn it is; it can only stop a send. A latest block in a later window than the right's block gives no
+    turn; a safe block more than about L/2 minus the margin behind the latest gives neither poster one (both fail
+    closed).
+  - So no window holds a batch of each. A standby batch in W follows its snapshot block, timed W + L/2 or later. A
+    main batch in W with the first deadline is timed before that block; one with the second is signed only after a
+    batch of its set timed in W's first half, which is also before that block. Either way the snapshot shows a main
+    batch in W, and the standby stays out.
+  - The stream has no "not before": after a reorg a post can land in a rebuilt block of an earlier window, beside
+    the other set's batch there. Rights read at a safe block are the poster's answer.
+  - A key of a poster set is never driven by anything that does not keep these rules (an old build, a hand-made
+    `post`), and poster keys hold no funds: one main batch that lands after the standby's snapshot puts both in one
+    window, and no rule on the standby can prevent it.
+  - *(Built: these rules as pure functions of block times (`poster/src/turn.ts`), and the library's reads at the
+    agreed safe block (`blockTag: "safe"`). Not yet built: the poster does not use them. It posts with `post` and a
+    deadline from its own clock; its standby takes over after a number of whole windows with no batch from the
+    main's keys, and after a batch from the other side each posts filler only until a number of blocks have passed
+    with none. Nor are the sending rules above built: a cancelled batch's entries go out in new batches with new
+    filler.)*
 - **Places.** Place 0 is the stamp place (a stamp list or filler, never a ticket); places 1-24 shuffled. This is
   posting practice, not a reader rule: a reader reads place 0 like any other.
-- **Never the same bytes twice** in the stream: exact duplicates dropped, and an entry is settled only when its own
-  bytes are final. A tag final under other bytes settles nothing, so a poster still posts the entry once. Queue length
-  and landing position are never reported.
+- **Never the same bytes twice in the batches of one poster set.** A poster drops an entry whose own bytes are
+  final in a batch of its own set or of the other set; a tag final under other bytes settles nothing, so the poster
+  still posts the entry once. Batches of any other key are not read for this and settle nothing: a copy of a waiting
+  entry in a stranger's batch never makes the posters drop it. Before any batch carries entries, the poster has
+  read every batch of both sets up to the block its right came from, through their own records (`headsOf`,
+  `ownRecords`), each with its payload; while a payload is missing, a batch carries filler only. Every batch the
+  other set could land in the window before is timed before that block, so its entries are dropped. Queue length and
+  landing position are never reported.
+  An entry its sender also posts by another route can show twice. A holder who posts a move themselves and also
+  hands it in shows which of the posters' places matched: only the holder can cause it, and a device that posts for
+  itself does not also hand the entry in. After an outage of both posters in which the organiser posted waiting
+  claims from its issuer key, the posters, back, still post those claims, and anyone can count how many places of
+  the organiser's batch were real; that batch already named the organiser and the time. *(Not yet built: the poster
+  drops an entry final in any key's batch, and does not hold entries back while a payload is missing.)*
 - **Passes** *(not yet built)*. One pass = one place in one period (P: a day): a blind signature (RFC 9474) by the
   issuer's key for that period over a random value the client chose. An order of q tickets gets `pad(q)` passes for
   its entries and one more for each ticket (its first move); any pass may be exchanged once at the issuer for a pass
@@ -1240,8 +1300,10 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
   changes are public; the queue is not.
 - **Fee ceiling.** Above a published gas price the poster skips windows until the price falls back, but never posts
   fewer than one batch an hour.
-- **Mirror.** Every batch from every poster goes to Swarm, junk included, as the chunk it already is; anyone checks
-  it against the stored root.
+- **Mirror.** Every batch from every poster goes to Swarm, junk included, as the chunk it already is, once it is in a
+  finalised block; anyone checks it against the stored root. A poster does not upload its own batches separately:
+  a batch uploaded before it is final could be replaced by a reorg and stay on Swarm beside the batch that replaced
+  it, for as long as its postage lasts. No reader needs a batch's Swarm copy before it is final.
 - **If the posters stop.** With the main and standby gone, the issuer key may post (it counts by rule), and a holder
   may post a move of their own ticket (§6.4 (b)), paying or through any relayer. The time of such a post shows. A
   first claim not yet in the stream rests on its promise until the doors close.
@@ -1281,6 +1343,7 @@ a class it supports.
 | Public, when a holder posts their own move | that an unknown key posted at that time; its gas payer | which event or ticket |
 | Mirror storage | the mirror's upload counts per window, never per event | content |
 | Chain RPC | which keys' batches a reader asks for | which slots matter |
+| Sequencer, and the operator a post is sent to | each post's bytes before it lands; for a batch that dies and is taken apart (§9), which of its places were real | which entries are real in a batch that lands, or goes out again as the same bytes |
 
 Limits, for technical readers:
 - First hour of an on-sale: nothing shows. After it, only the rate level: a rush beyond the timetable shows as "the
@@ -1309,6 +1372,7 @@ Limits, for technical readers:
 | A hostile ticket holder posts junk | At most A batches per ticket and state are read by that event's readers. Doors that need the holder's key still fetch all of them (§14): a cost, and past the sync's limit a sync that fails, never a wrong answer |
 | A stuck or late batch | Dies at its deadline. Entries are kept by the device, the posters and the organiser's sealed order, and go in the next turn |
 | A relayer holds a signed post back | Until its deadline at most; any other relayer can send the same bytes |
+| A post dies unlanded | Its operator and the sequencer can compare it with what lands later and tell its real places from filler, for that batch. The public cannot, unless it was sent to an operator that shows its pool: never use one |
 | Poster key leaked | Junk under a listed name, read by readers (no ticket made, moved or read); a terms update removes the key |
 | A sequencer leaves a post out | The poster sends it through the base layer with a deadline far enough ahead for a deposit's delay, and sends nothing else under that key meanwhile, or its seq goes stale |
 | Copied tag with a different body | Fails the mac, the iv or the signature; ignored |

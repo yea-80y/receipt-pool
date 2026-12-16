@@ -189,6 +189,14 @@ export function decoded<T>(f: () => T): T {
   }
 }
 
+/**
+ * The block a read is made at. "finalized" for anything that decides a ticket. "safe" for a poster's right to post
+ * (SPEC §9, Turns): on an OP-stack chain a safe block is derived from data already on the base layer, so the
+ * sequencer alone cannot replace it, and it is minutes younger than a finalised one. "latest" for a poster's own
+ * bookkeeping and for whether there is still time before a deadline.
+ */
+export type BlockTag = "finalized" | "safe" | "latest";
+
 /** Internal. */
 export interface AgreedBlock {
   at: Block;
@@ -201,7 +209,7 @@ export interface AgreedBlock {
  * (1) + (2): the chain id, the tagged block and the latest block from each operator; then one block both show:
  * the lower of the two tagged blocks, which the other must show with the same hash and time. Internal.
  */
-export async function agreedBlock(ops: [Operator, Operator], chainId: bigint, tagName: "finalized" | "latest"): Promise<AgreedBlock> {
+export async function agreedBlock(ops: [Operator, Operator], chainId: bigint, tagName: BlockTag): Promise<AgreedBlock> {
   const tops = await Promise.all(
     ops.map((op) =>
       ask(op, [
@@ -239,7 +247,7 @@ export async function agreedBlock(ops: [Operator, Operator], chainId: bigint, ta
     fin[hi] = other;
   }
   if (!equal(fin[hi]!.hash, at.hash) || fin[hi]!.time !== at.time || fin[hi]!.number !== at.number) {
-    throw new SyncError("operators-disagree", `${tagName === "finalized" ? "finalised" : "latest"} block ${at.number}`);
+    throw new SyncError("operators-disagree", `${tagName === "finalized" ? "finalised" : tagName} block ${at.number}`);
   }
   const tag = { blockHash: hex(at.hash), requireCanonical: true };
   return {
@@ -337,8 +345,8 @@ export interface StreamSync {
 }
 
 export interface StreamSyncOptions extends SyncOptions {
-  /** "finalized" (default) for anything that decides a ticket; "latest" for a poster's own bookkeeping. */
-  blockTag?: "finalized" | "latest";
+  /** "finalized" (default) for anything that decides a ticket; "safe" for a poster's right to post (BlockTag). */
+  blockTag?: BlockTag;
   /** Skip payloads (records only). */
   recordsOnly?: boolean;
 }
@@ -473,8 +481,8 @@ export interface PostersSync {
 }
 
 export interface PostersSyncOptions {
-  /** "finalized" (default) for anything that decides a ticket; "latest" for a poster's own bookkeeping. */
-  blockTag?: "finalized" | "latest";
+  /** "finalized" (default) for anything that decides a ticket; "safe" for a poster's right to post (BlockTag). */
+  blockTag?: BlockTag;
   /** Tried before the operators, in order. */
   payloadSources?: PayloadSource[];
   /** Records per ownRecords call (default 256). */
