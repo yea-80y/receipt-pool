@@ -668,13 +668,14 @@ export const resumeRefusals: ResumeRefusal[] = [
   },
   // A state no reader writes. Each names the TypeScript reader's reason: another check catching the same state would
   // hide a check that is gone.
-  never("chain-id-negative", "chainId -1", "chainId", (s) => (s.chainId = "-1")),
+  // The JSON form has no sign, so it refuses -1 first; the reader's own check is test/resume-v2.test.ts's.
+  never("chain-id-negative", "chainId -1", 'chainId is not a decimal string: "-1"', (s) => (s.chainId = "-1")),
   never("pool-length", "pool of 19 bytes", "a binding field of the wrong size", (s) => (s.pool = s.pool.slice(0, -2))),
   never("claim-key-length", "claimKey of 31 bytes", "a binding field of the wrong size", (s) => (s.claimKey = s.claimKey.slice(0, -2))),
   never("n-negative", "N -1", "N, count or atBlock", (s) => (s.N = -1)),
   never("n-fraction", "N 1.5", "N, count or atBlock", (s) => (s.N = 1.5)),
   never("count-negative", "count -1", "N, count or atBlock", (s) => (s.count = -1)),
-  never("at-block-negative", "atBlock -1", "N, count or atBlock", (s) => (s.atBlock = "-1")),
+  never("at-block-negative", "atBlock -1", 'atBlock is not a decimal string: "-1"', (s) => (s.atBlock = "-1")),
   never("book-length", "book of 19 bytes", "the seat book", (s) => (s.book = s.book.slice(0, -2))),
   never("no-version", "no version", "no version", (s) => (s.versions = [])),
   never("verdict-missing", "no verdict for a version below its count", "version 0's verdict", (s) => (s.versions[0].verdict = null)),
@@ -803,6 +804,20 @@ export const resumeRefusals: ResumeRefusal[] = [
   mirrored("at-block-too-wide", "atBlock 2^64, the input's the same", "N, count or atBlock", 4n, (s, x) => {
     s.atBlock = (1n << 64n).toString();
     x.atBlock = s.atBlock;
+  }),
+  // A state's decimal strings have the one form too (no sign, no leading zero, at most 78 digits). The input carries
+  // the same chainId in that form, so a reader that read the state's would resume, or refuse the input (79 digits).
+  mirrored("chain-id-minus-zero", 'chainId "-0", the input\'s "0"', 'chainId is not a decimal string: "-0"', 4n, (s, x) => {
+    s.chainId = "-0";
+    x.event.chainId = "0";
+  }),
+  mirrored("chain-id-leading-zeros", 'chainId "007", the input\'s "7"', 'chainId is not a decimal string: "007"', 4n, (s, x) => {
+    s.chainId = "007";
+    x.event.chainId = "7";
+  }),
+  mirrored("chain-id-79-digits", "chainId 10^78 (79 digits), the input's the same", `chainId is not a decimal string: "1${"0".repeat(78)}"`, 4n, (s, x) => {
+    s.chainId = `1${"0".repeat(78)}`;
+    x.event.chainId = s.chainId;
   }),
   mirrored("void-owned", "a void ticket (v 0, flags 0, no misses) with an owner", "ticket 12's state", 9n, (s) => (ticket(s, SEAT.hidden4).state.owner = hex(A.addr))),
   // The second and the fourth ticket, so that neither is the first and the two are not next to each other; at the

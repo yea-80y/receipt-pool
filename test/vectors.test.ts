@@ -60,6 +60,7 @@ import {
   promiseStructHash,
   readEvent,
   readEventV2,
+  CheckpointMismatch,
   recoverDigest,
   recoverDoorPass,
   recoverPromise,
@@ -106,7 +107,7 @@ import {
   syncFromJson,
   verdictToJson,
 } from "../scripts/lib/json.ts";
-import { readInputV2FromJson } from "../scripts/lib/json-v2.ts";
+import { readEventV2FromJson, readInputV2FromJson } from "../scripts/lib/json-v2.ts";
 
 const DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "vectors");
 const load = (f: string): any => JSON.parse(readFileSync(join(DIR, f), "utf8"));
@@ -458,7 +459,8 @@ test("door: every case", () => {
 });
 
 // The same fields and forms as py/run_vectors.py's check_json_forms: a form the JSON does not write is refused by both
-// readers, or the two would read one input two ways (a JSON number above 2^53, or BigInt's " 5", "" and "0x10").
+// readers, or the two would read one value two ways (a JSON number above 2^53, BigInt's " 5", "" and "0x10", "-0"
+// and "007", which BigInt reads and the one form does not have, a digit of another script, which Python's int reads).
 const JSON_FORM_FIELDS: (string | number)[][] = [
   ["event", "chainId"],
   ["event", "versions", 0, "time"],
@@ -468,18 +470,62 @@ const JSON_FORM_FIELDS: (string | number)[][] = [
   ["seats", "versionBlocks", 0],
   ["seats", "sales", 0, "block"],
 ];
+/** A state's: chainId, atBlock, a version's block, a sale's block and a ticket's saleBlock (its index found below). */
+const JSON_FORM_STATE_FIELDS: (string | number)[][] = [["chainId"], ["atBlock"], ["versions", 0, "block"], ["sales", 0, "block"], ["tickets", -1, "saleBlock"]];
+/** Every one is another spelling of the field's value s, or not a decimal string at all. */
+const otherForms = (s: string): unknown[] => [
+  Number(s),
+  true,
+  [],
+  ` ${s}`,
+  "",
+  `0x${BigInt(s).toString(16)}`,
+  `0${s}`,
+  `+${s}`,
+  `${s}\n`,
+  `١${s}`,
+  "-0",
+  `1${"0".repeat(78)}`,
+];
 
-test("reader v2 JSON form: chainId, times and block numbers are read only as decimal strings", () => {
-  const base = load("reader-v2.json").cases.find((c: any) => c.name === "seat/ticket").input;
-  readEventV2(readInputV2FromJson(base));
-  for (const path of JSON_FORM_FIELDS) {
-    const at = (x: any) => path.slice(0, -1).reduce((o: any, k) => o[k], x);
-    const last = path[path.length - 1]!;
-    const s: string = at(base)[last];
-    for (const form of [Number(s), true, [], ` ${s}`, "", `0x${BigInt(s).toString(16)}`]) {
-      const x = JSON.parse(JSON.stringify(base));
-      at(x)[last] = form;
-      assert.throws(() => readEventV2(readInputV2FromJson(x)), `${path.join(".")} ${JSON.stringify(form)}`);
+test("reader v2 JSON form: chainId, times and block numbers are read only as decimal strings in the one form", () => {
+  const v = load("reader-v2.json");
+  const outcome = (run: () => unknown): string => {
+    try {
+      run();
+      return "read";
+    } catch (e) {
+      return e instanceof CheckpointMismatch ? "contradiction" : "refused";
     }
+  };
+  const forms = (base: any, paths: (string | number)[][], want: string, run: (x: any) => unknown) => {
+    assert.equal(outcome(() => run(base)), "read");
+    for (const path of paths) {
+      const at = (x: any) => path.slice(0, -1).reduce((o: any, k) => o[k], x);
+      const last = path[path.length - 1]!;
+      const s: string = at(base)[last];
+      assert.equal(typeof s, "string", path.join("."));
+      for (const form of otherForms(s)) {
+        const x = JSON.parse(JSON.stringify(base));
+        at(x)[last] = form;
+        assert.equal(outcome(() => run(x)), want, `${path.join(".")} ${JSON.stringify(form)}`);
+      }
+    }
+  };
+  const base = v.cases.find((c: any) => c.name === "seat/ticket").input;
+  forms(base, JSON_FORM_FIELDS, "refused", (x) => readEventV2(readInputV2FromJson(x)));
+  // The form's two ends read: "0", and 2^256 - 1 (78 digits, the most), as the chainId and as both times.
+  const top = ((1n << 256n) - 1n).toString();
+  for (const [chainId, time] of [["0", top], [top, "0"]]) {
+    const x = JSON.parse(JSON.stringify(base));
+    x.event.chainId = chainId;
+    x.event.versions[0].time = time;
+    x.batches[0].time = time;
+    assert.equal(outcome(() => readEventV2(readInputV2FromJson(x))), "read", `chainId ${chainId}, times ${time}`);
   }
+  // A state: no reader writes one, so it is a contradiction (check 1), never a read and never a refused input.
+  const c = v.resumed.find((r: any) => r.state.sales.length > 0 && r.state.tickets.some((t: any) => t.saleBlock !== null));
+  const k = c.state.tickets.findIndex((t: any) => t.saleBlock !== null);
+  const paths = JSON_FORM_STATE_FIELDS.map((p) => p.map((q) => (q === -1 ? k : q)));
+  forms(c.state, paths, "contradiction", (x) => readEventV2FromJson(c.input, x));
 });

@@ -6,8 +6,10 @@ The chain id is 31337 (a local development chain); nothing here depends on a par
 
 JSON conventions: bytes are `0x`-prefixed lowercase hex; integers of 64 bits or more (chain id, times and
 durations in seconds, schema numbers, secp256k1 scalars) are decimal strings; smaller integers are JSON numbers.
-In `reader-v2.json` an input's chain id, times and block numbers are read only as decimal strings (ASCII digits): a
-JSON number in their place is refused, since above 2^53 JavaScript and Python read one number two ways.
+In `reader-v2.json` an input's or a state's chain id, times and block numbers are read only as decimal strings in one
+form: ASCII digits, no sign, no leading zero, at most 78 (`0|[1-9][0-9]{0,77}`; 2^256 - 1 has 78). Anything else
+("-0", "007", a JSON number) is refused, or in a state a contradiction: above 2^53 JavaScript and Python read one
+JSON number two ways.
 
 | File | What it pins |
 |---|---|

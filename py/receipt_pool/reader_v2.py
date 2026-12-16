@@ -10,6 +10,7 @@ the batches and sales after it. Resume is part of the rule because a door may ru
 one that wrote its checkpoint: a resumed read gives what a full read of the whole input gives.
 """
 
+import re
 from dataclasses import dataclass, field, replace
 
 from .batch import PAYLOAD, PLACES, entry_at, tag_at
@@ -198,14 +199,26 @@ def _batch(x, what: str) -> int:
     return n
 
 
+# The one decimal-string form, in an input and in a state: no sign, no leading zero, at most 78 digits (2^256 - 1 has
+# 78). It is the only form a writer makes (Python's str, JavaScript's BigInt toString), and the TypeScript reader takes
+# no other. [0-9] and fullmatch, not isdigit or $: those also take other scripts' digits and a trailing newline. Past
+# 78 digits no field's value fits, and int() stops at 4,300 digits: refused here, before any conversion.
+_DECIMAL = re.compile(r"0|[1-9][0-9]{0,77}")
+
+
+def _digits(x):
+    """The whole number a decimal string in the one form writes, or None for anything else."""
+    return int(x) if isinstance(x, str) and _DECIMAL.fullmatch(x) else None
+
+
 def _uint(x, what: str) -> int:
     """chainId, a time or a block number: a whole number >= 0 the JSON form writes as a decimal string, and read only
     as one. A JSON number is refused, as the TypeScript reader's JSON form refuses it: above 2^53 the two languages
     would read one number two ways."""
-    # ASCII only: str.isdigit also takes other scripts' digits (and int() reads some of them), which no writer emits.
-    if isinstance(x, str) and x.isascii() and x.isdigit():
-        return int(x)
-    raise InputError(f"{what} is not a decimal string")
+    n = _digits(x)
+    if n is None:
+        raise InputError(f"{what} is not a decimal string")
+    return n
 
 
 def _u256(x, what: str) -> int:
@@ -222,8 +235,9 @@ BLOCK_MAX = (1 << 64) - 1
 
 def _block(n: int, what: str) -> int:
     """A block number, in an input or a state: a whole number from 0 to 2^64 - 1 (SPEC 6.2). The checkpoint holds a
-    block as a u64 (SPEC 7.8): a reader of any wider block would write a state no file holds."""
-    if not 0 <= n <= BLOCK_MAX:
+    block as a u64 (SPEC 7.8): a reader of any wider block would write a state no file holds. n comes from a decimal
+    string in the one form, so it is never below 0."""
+    if n > BLOCK_MAX:
         raise InputError(f"{what} is not a block number")
     return n
 
@@ -278,10 +292,11 @@ def _u32(x, what: str) -> int:
 
 def _decimal(x, what: str) -> int:
     """A chain or block number in a state: a decimal string, the only way a reader writes one (never a JSON number,
-    which a state's reader does not write and another JSON reader may not read exactly)."""
-    if isinstance(x, str) and x.isascii() and x.isdigit():
-        return int(x)
-    _bad(f"{what} is not a decimal string")
+    which a state's reader does not write and another JSON reader may not read exactly), in the one form."""
+    n = _digits(x)
+    if n is None:
+        _bad(f"{what} is not a decimal string")
+    return n
 
 
 def _listed(x, what: str) -> list:

@@ -1252,6 +1252,26 @@ const baseThrowCases: ThrowCase[] = [
     reason: /^chainId/,
     input: () => { const j = baseJson("refuse/21", true); j.event.chainId = (1n << 256n).toString(); return j; },
   },
+  // A decimal string has one form: no sign, no leading zero, at most 78 digits. "-0" and "007" write a chainId that is
+  // fine (0, 7), so only the form refuses them.
+  {
+    name: "refuse/chain-id-minus-zero",
+    about: 'chainId "-0": a sign is not in the decimal-string form, even on 0',
+    reason: /^chainId is not a decimal string: "-0"$/,
+    input: () => { const j = baseJson("refuse/38", true); j.event.chainId = "-0"; return j; },
+  },
+  {
+    name: "refuse/chain-id-leading-zeros",
+    about: 'chainId "007": a leading zero is not in the decimal-string form',
+    reason: /^chainId is not a decimal string: "007"$/,
+    input: () => { const j = baseJson("refuse/39", true); j.event.chainId = "007"; return j; },
+  },
+  {
+    name: "refuse/chain-id-79-digits",
+    about: "chainId 10^78, 79 digits: a decimal string has at most 78 (2^256 - 1 has 78)",
+    reason: /^chainId is not a decimal string: "10{78}"$/,
+    input: () => { const j = baseJson("refuse/40", true); j.event.chainId = `1${"0".repeat(78)}`; return j; },
+  },
   // N alone: the only version is unsupported (empty terms read as schema 0), so no class table is checked against N.
   { name: "refuse/n-zero", about: "N 0: an event has at least one slot", reason: /^N /, input: () => unsupportedWithN("refuse/22", 0) },
   { name: "refuse/n-too-wide", about: "N 2^32: a slot number is a uint32", reason: /^N /, input: () => unsupportedWithN("refuse/23", 2 ** 32) },
@@ -1279,7 +1299,8 @@ const baseThrowCases: ThrowCase[] = [
   {
     name: "refuse/batch-time-negative",
     about: "a batch's time -1",
-    reason: /^batch 0's time is not a whole number from 0 to 2\^256 - 1$/,
+    // The JSON form has no sign, so it refuses -1 first; the reader's own check is test/reader-v2.test.ts's.
+    reason: /^a batch's time is not a decimal string: "-1"$/,
     input: () => { const j = baseJson("refuse/28", true); j.batches[0].time = "-1"; return j; },
   },
   {
@@ -1291,7 +1312,7 @@ const baseThrowCases: ThrowCase[] = [
   {
     name: "refuse/version-time-negative",
     about: "a version's time -1",
-    reason: /^version 0's time is not a whole number from 0 to 2\^256 - 1$/,
+    reason: /^a version's time is not a decimal string: "-1"$/,
     input: () => { const j = baseJson("refuse/30", true); j.event.versions[0].time = "-1"; return j; },
   },
   {

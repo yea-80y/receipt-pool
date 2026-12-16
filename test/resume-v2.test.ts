@@ -6,7 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CheckpointMismatch, CheckpointNotResumable, OWNER_ALLOWANCE, readEventV2, toHex, type ReadResultV2 } from "../src/index.ts";
+import { CheckpointMismatch, CheckpointNotResumable, OWNER_ALLOWANCE, readEventV2, toHex, type ReadResultV2, type ReaderStateV2 } from "../src/index.ts";
 import { cutAt, cutBlocks, restAfter, resumeDiffers } from "../scripts/lib/cut-v2.ts";
 import { checkpointAt, ownersChain, resumeCases, resumeRefusals, seatedLife, UNSUPPORTED_KEY } from "../scripts/lib/resume-v2-cases.ts";
 import { SEAT, SEAT_CLASSES, SLOT, W, WorldV2 } from "../scripts/lib/world-v2.ts";
@@ -84,6 +84,23 @@ test("each refusal's base is resumed: every one is refused for the edit it makes
   const cut = cutAt(j, 4n)!;
   const cp = checkpointAt(cut, 4n);
   assert.doesNotThrow(() => read(restAfter(cut, cp), cp));
+});
+
+test("a state's chainId or block below 0 is no state this rule writes, by the reader's own check (the JSON form has no sign)", () => {
+  const { j } = seatedLife();
+  const cp = checkpointAt(j, 4n);
+  const input = readInputV2FromJson(restAfter(j, cp));
+  const resume = (edit: (s: ReaderStateV2) => void) => {
+    const s = readerStateV2FromJson(copy(cp));
+    edit(s);
+    return () => readEventV2(input, s);
+  };
+  const never = (why: string) => (e: unknown) => e instanceof CheckpointMismatch && e.message.endsWith(`never writes: ${why}`);
+  assert.doesNotThrow(resume(() => {}));
+  assert.throws(resume((s) => (s.chainId = -1n)), never("chainId"));
+  assert.throws(resume((s) => (s.atBlock = -1n)), never("N, count or atBlock"));
+  assert.throws(resume((s) => (s.versions[0]!.block = -1n)), never("version 0's block"));
+  assert.throws(resume((s) => (s.sales[0]!.block = -1n)), never("a sale"));
 });
 
 // ------------------------------------------------------------------ resume = full read

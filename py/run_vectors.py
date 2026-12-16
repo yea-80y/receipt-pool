@@ -311,30 +311,58 @@ def check_typed_data(tally, v):
 # The same fields and forms as test/vectors.test.ts: a form the JSON does not write is refused by both readers.
 JSON_FORM_FIELDS = (("event", "chainId"), ("event", "versions", 0, "time"), ("atBlock",), ("batches", 0, "time"),
                     ("batches", 0, "blockNumber"), ("seats", "versionBlocks", 0), ("seats", "sales", 0, "block"))
+# A state's; -1 is the first ticket with a saleBlock.
+JSON_FORM_STATE_FIELDS = (("chainId",), ("atBlock",), ("versions", 0, "block"), ("sales", 0, "block"),
+                          ("tickets", -1, "saleBlock"))
+
+
+def other_forms(s):
+    """Every one is another spelling of the field's value s, or not a decimal string at all."""
+    return (int(s), True, [], " " + s, "", hex(int(s)), "0" + s, "+" + s, s + "\n", "١" + s, "-0", "1" + "0" * 78)
 
 
 def check_json_forms(tally, v2):
-    """chainId, times and block numbers are read only as decimal strings: a JSON number above 2^53 is one value here
-    and another in JavaScript, so a reader that took one would differ from the other reader on the same input."""
+    """chainId, times and block numbers are read only as decimal strings in the one form: a JSON number above 2^53 is
+    one value here and another in JavaScript, and "-0" or "007" is a spelling BigInt reads and no writer makes, so a
+    reader that took one would differ from the other reader on the same input. In a state: a contradiction."""
+    def forms(base, paths, want, run):
+        tally.check("json forms", "the base", run(base) == "read", "the base does not read")
+        for path in paths:
+            s = base
+            for k in path:
+                s = s[k]
+            for form in other_forms(s):
+                x = json.loads(json.dumps(base))
+                at = x
+                for k in path[:-1]:
+                    at = at[k]
+                at[path[-1]] = form
+                got = run(x)
+                tally.check("json forms", f"{'.'.join(map(str, path))} {json.dumps(form)}", got == want,
+                            f"got {got}, want {want}")
+
+    def full(x):
+        try:
+            read_v2(x)
+        except ValueError:
+            return "refused"
+        return "read"
+
     base = next(c["input"] for c in v2["cases"] if c["name"] == "seat/ticket")
-    read_v2(base)
-    for path in JSON_FORM_FIELDS:
-        s = base
-        for k in path:
-            s = s[k]
-        for form in (int(s), True, [], " " + s, "", hex(int(s))):
-            x = json.loads(json.dumps(base))
-            at = x
-            for k in path[:-1]:
-                at = at[k]
-            at[path[-1]] = form
-            try:
-                read_v2(x)
-                refused = False
-            except ValueError:
-                refused = True
-            tally.check("json forms", f"{'.'.join(map(str, path))} {json.dumps(form)}", refused,
-                        "accepted a form the JSON does not write")
+    forms(base, JSON_FORM_FIELDS, "refused", full)
+    # The form's two ends read: "0", and 2^256 - 1 (78 digits, the most), as the chainId and as both times.
+    top = str((1 << 256) - 1)
+    for chain_id, t in (("0", top), (top, "0")):
+        x = json.loads(json.dumps(base))
+        x["event"]["chainId"] = chain_id
+        x["event"]["versions"][0]["time"] = t
+        x["batches"][0]["time"] = t
+        tally.check("json forms", f"chainId {chain_id}, times {t}", full(x) == "read", "refused a value in the form")
+    c = next(r for r in v2["resumed"]
+             if r["state"]["sales"] and any(t["saleBlock"] is not None for t in r["state"]["tickets"]))
+    k = next(i for i, t in enumerate(c["state"]["tickets"]) if t["saleBlock"] is not None)
+    paths = tuple(tuple(k if q == -1 else q for q in p) for p in JSON_FORM_STATE_FIELDS)
+    forms(c["state"], paths, "contradiction", lambda x: resume_outcome(c["input"], x))
 
 
 def main():

@@ -41,9 +41,14 @@ export function readInputV2ToJson(x: ReadInputV2): J {
   };
 }
 
-/** A big integer in the file's decimal-string form; anything else is an error, never a default. */
+/**
+ * A big integer in the file's one decimal-string form: no sign, no leading zero, at most 78 digits (2^256 - 1 has 78).
+ * It is the only form a writer makes (BigInt's toString, Python's str), and the Python reader takes no other, so "-0"
+ * or "007" is refused, never read as some number. Past 78 digits no field's value fits, and Python's int() stops at
+ * 4,300: refused here, before any conversion.
+ */
 function big(v: unknown, what: string): bigint {
-  if (typeof v !== "string" || !/^-?[0-9]+$/.test(v)) throw new Error(`${what} is not a decimal string: ${JSON.stringify(v)}`);
+  if (typeof v !== "string" || !/^(?:0|[1-9][0-9]{0,77})$/.test(v)) throw new Error(`${what} is not a decimal string: ${JSON.stringify(v)}`);
   return BigInt(v);
 }
 
