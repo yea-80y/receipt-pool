@@ -52,9 +52,15 @@ test("a batch a window from keys in rotation; entries land once and leave when f
   chain.mine();
   assert.deepEqual((await engine.tick()).posted, []);
   advance(400);
-  assert.deepEqual((await engine.tick()).cancelled, [], "a landed post waits for finality, however long");
+  // Past its margin the landed post gets a cancel, from the journal alone: refused "nonce too low", it changes nothing.
+  const [x] = store.openBatches();
+  const late = await engine.tick();
+  assert.deepEqual([late.cancelled, late.dead, late.resigned, late.requeued], [[x!.root], [], [], []]);
+  assert.deepEqual([chain.pending(), chain.sent.length], [0, 1], "nothing in the pool, nothing sent again");
+  assert.deepEqual((await engine.tick()).cancelled, [], "once: a journaled cancel at a spent nonce is not sent again");
   chain.finalise();
-  assert.equal((await engine.tick()).finalised, 1);
+  assert.equal((await engine.tick()).finalised, 1, "a landed post waits for finality, however long");
+  assert.equal(x!.outcome, "final");
   assert.equal(store.entries.size, 6, "the till's 18 places, then the 6 the holders left free");
   at(1, 1);
   assert.deepEqual((await engine.tick()).posted, ["w:1001"]);

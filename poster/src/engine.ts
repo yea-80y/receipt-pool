@@ -1,6 +1,7 @@
 // The poster's loop, one tick at a time. It reads the batches of the two poster sets' keys and of no one else, each
-// key's through its own chain (SPEC §9, D19): a batch of any other key settles nothing. Each tick: take in newly
-// final batches; at the agreed safe block, find our batches that died and take apart a dead one only once one of its
+// key's through its own chain (SPEC §9, D19): a batch of any other key settles nothing. Each tick: first, from the
+// journal and the machine's clock alone, cancel every post past its margin; take in newly final batches; at the
+// agreed safe block, find our batches that died and take apart a dead one only once one of its
 // entries has landed in another batch of either poster set; at the agreed latest block, keep each key's post in
 // flight (sent again, raised, or cancelled at its margin); hold back every entry a batch of either set carries past
 // the final points, and post filler only while one of those batches' payloads is unknown; then, only in a turn (SPEC
@@ -148,6 +149,12 @@ export interface TickReport {
    */
   behind: BlockTag[];
   /**
+   * Reads that failed this tick, each as "tag: why" (no answer, operators that disagree, a contradiction): every step
+   * that needs one was skipped (finalised: intake; safe: death, taking apart and the turn; latest: everything after
+   * the clock's cancels).
+   */
+  failed: string[];
+  /**
    * This tick's posts carry filler only: a batch of either set has a payload no source gave, or the safe read is
    * missing (D19).
    */
@@ -244,9 +251,16 @@ export class Engine {
       vetoed: false,
       unsimulated: 0,
       behind: [],
+      failed: [],
       filler: false,
       turn: null,
     };
+
+    // (0) Before any read that can fail: every post in the journal that may still be mined and has no cancel is
+    // replaced once the machine's clock plus the margin is past its deadline. A read that fails, or blocks that stop
+    // coming, must not keep a post pending into a public refusal; a cancel at a nonce already spent is refused and
+    // harms nothing.
+    await this.clockCancels(report);
 
     // (1) Newly final batches of both sets, each key's in its own order, a key stopping at its first batch whose
     // payload no source gave (its places are unknown); taken in by stream index.
@@ -319,11 +333,14 @@ export class Engine {
     const turn = safe ? this.turnFor(safe, lat) : null;
     report.turn = turn;
     if (turn === null) return report;
+    // The clock never gives a turn, but it holds a send its next tick would cancel at once: before anything is signed
+    // or frozen, so a held batch stays queued for the next turn.
+    const sendable = fresh && this.now(T) + BigInt(this.cfg.marginSeconds) <= turn.deadline;
 
     // (6) A dead batch goes out again as the same bytes at its key's next turn, before any new batch takes the key.
     // One still open holds real entries (one without was retired in (2)), so while filler only it waits: a batch of
     // either set whose payload is unknown may carry them.
-    if (fresh && !filler) {
+    if (sendable && !filler) {
       for (const [k, lane] of lanes.entries()) {
         if (!lane.free || !lane.resign) continue;
         await this.sign(lane.resign, lat, turn, baseFee, report);
@@ -347,8 +364,8 @@ export class Engine {
     for (const s of slots) {
       const id = slotId(s);
       // While filler only, booked slots wait (never dropped): their capacity is for real entries. Nothing is sent
-      // under the freshness veto; the slot is due again on the next tick.
-      if (!fresh || (filler && s.kind === "booked")) {
+      // under the freshness veto or the clock's hold; the slot is due again on the next tick.
+      if (!sendable || (filler && s.kind === "booked")) {
         report.skipped.push(id);
         continue;
       }
@@ -371,18 +388,48 @@ export class Engine {
 
   /**
    * One read of both sets' keys, past the points taken in. A read below the block the points were read at is an
-   * operator's lag (F4): nothing is judged from it, and the next tick tries again. Every stored point carries that
-   * block, so at or past it a key with fewer batches than its point contradicts what was taken in as final: loud.
+   * operator's lag: nothing is judged from it, and the next tick tries again. Every stored point carries that block,
+   * so at or past it a key with fewer batches than its point contradicts what was taken in as final. Either way, and
+   * for a read that fails, this tick skips what needs the read and goes on with the rest; a failure is reported
+   * every tick it happens.
    */
   private async read(tag: BlockTag, report: TickReport): Promise<PostersSync | null> {
     try {
       return await this.chain.posters(tag, this.keys, this.keys.map((k) => this.store.pointOf(k)), this.store.finalAt);
     } catch (e) {
-      if (e instanceof SyncError && e.kind === "behind-checkpoint") {
-        report.behind.push(tag);
-        return null;
+      if (e instanceof SyncError && e.kind === "behind-checkpoint") report.behind.push(tag);
+      else report.failed.push(`${tag}: ${(e as Error).message}`);
+      return null;
+    }
+  }
+
+  /** The time a margin is judged by: the later of the latest agreed block's and the machine's clock. */
+  private now(latest: bigint | null): bigint {
+    const clock = BigInt(Math.floor(this.clock() / 1000));
+    return latest !== null && latest > clock ? latest : clock;
+  }
+
+  /**
+   * Each key's posts in the journal that may still be mined (their batch neither final nor taken apart) and have no
+   * cancel, once the clock plus the margin is past their deadline: a cancel each, from the journal alone, at a price
+   * from the replaced transaction alone (the upkeep re-prices it once it knows the base fee). Highest nonce first, the
+   * key's cancels above them sent again first, stopping at the first the operator does not take.
+   */
+  private async clockCancels(report: TickReport): Promise<void> {
+    const t = this.now(null) + BigInt(this.cfg.marginSeconds);
+    for (let k = 0; k < this.chain.keyCount; k++) {
+      const lane = this.store.lane(k).filter((a) => this.store.batches.get(a.root)!.outcome === "open");
+      const due = lane.filter((a) => a.cancel === null && t > a.deadline);
+      if (due.length === 0) continue;
+      const lowest = Math.min(...due.map((a) => a.nonce));
+      const go = this.store.lane(k).filter((a) => a.nonce >= lowest && (a.cancel !== null || due.includes(a)));
+      for (const a of go.sort((x, y) => y.nonce - x.nonce)) {
+        if (a.cancel === null) {
+          this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.txs[a.txs.length - 1]!, 0n)));
+          report.cancelled.push(a.root);
+        }
+        if (!taken(await this.chain.broadcast(a.cancel!.raw))) break;
       }
-      throw e;
     }
   }
 
@@ -455,7 +502,7 @@ export class Engine {
     for (const a of pending) {
       if (a.cancel) doomed ||= !landed(a);
       else if (landed(a)) cancels.push(a);
-      else if (doomed || T + BigInt(this.cfg.marginSeconds) > a.deadline) {
+      else if (doomed || this.now(T) + BigInt(this.cfg.marginSeconds) > a.deadline) {
         cancels.push(a);
         doomed = true;
       } else send ??= a;

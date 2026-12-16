@@ -219,7 +219,11 @@ test("at or past the block a point was read at, a key with fewer batches than it
   p.chain.landed.splice(0, 1);
   p.chain.finalCount = 0;
   p.advance(1);
-  await assert.rejects(p.engine.tick(), /head-below-checkpoint/);
+  // Every read contradicts the points: each is reported, and nothing that needs one is done.
+  const r = await p.engine.tick();
+  assert.deepEqual(r.failed.map((f) => f.split(":")[0]), ["finalized", "safe", "latest"]);
+  assert.ok(r.failed.every((f) => /head-below-checkpoint/.test(f)));
+  assert.deepEqual([r.finalised, r.dead, r.turn, r.posted], [0, [], null, []]);
 });
 
 test("a journal from a poster that took in every key's batches as one stream is refused, never carried over", async () => {

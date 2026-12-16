@@ -17,6 +17,8 @@ let url = "";
 let pool: "shows" | "null" | "unknown" = "unknown";
 /** The one txpool method `pool` holds for (the others unknown), or all of them. */
 let poolOnly: string | null = null;
+/** When set, every gas key's nonce, so the program starts and ticks (every read of the stream still fails). */
+let nonce: string | null = null;
 const asked: string[] = [];
 const dirs: string[] = [];
 
@@ -29,6 +31,7 @@ before(async () => {
       const list = Array.isArray(msgs) ? msgs : [msgs];
       const out = list.map((m) => {
         asked.push(m.method);
+        if (m.method === "eth_getTransactionCount" && nonce !== null) return { jsonrpc: "2.0", id: m.id, result: nonce };
         if (m.method.startsWith("txpool_") && pool !== "unknown" && (poolOnly === null || m.method === poolOnly)) {
           return { jsonrpc: "2.0", id: m.id, result: pool === "shows" ? { pending: {}, queued: {} } : null };
         }
@@ -50,7 +53,7 @@ after(() => {
 const key = () => `0x${randomBytes(32).toString("hex")}`;
 
 /** Runs main.ts on a config (with key files written owner-only unless `mode` says otherwise). */
-async function run(cfg: Record<string, unknown>, mode = 0o600): Promise<{ code: number; err: string; dataDir: string }> {
+async function run(cfg: Record<string, unknown>, mode = 0o600, stopAfterMs = 60_000): Promise<{ code: number; err: string; out: string; dataDir: string }> {
   const d = mkdtempSync(join(tmpdir(), "rp-main-"));
   dirs.push(d);
   const posterKeysFile = join(d, "poster-keys.json");
@@ -79,8 +82,8 @@ async function run(cfg: Record<string, unknown>, mode = 0o600): Promise<{ code: 
   const path = join(d, "config.json");
   writeFileSync(path, JSON.stringify(full));
   return new Promise((resolve) => {
-    execFile(process.execPath, ["--import", "tsx", new URL("../src/main.ts", import.meta.url).pathname, path], { timeout: 60_000 }, (e, _out, err) => {
-      resolve({ code: e ? ((e as { code?: number }).code ?? -1) : 0, err: String(err), dataDir });
+    execFile(process.execPath, ["--import", "tsx", new URL("../src/main.ts", import.meta.url).pathname, path], { timeout: stopAfterMs }, (e, out, err) => {
+      resolve({ code: e ? ((e as { code?: number }).code ?? -1) : 0, err: String(err), out: String(out), dataDir });
     });
   });
 }
@@ -141,6 +144,18 @@ test("the margin has no default; every other sending setting does", async () => 
   assert.doesNotMatch(set.err, /Seconds/, "the engine took the defaults");
   assert.ok(asked.includes("eth_getTransactionCount"));
   assert.equal(existsSync(set.dataDir), true);
+});
+
+test("a read that fails is logged on every tick it fails, never once for a run of them", async () => {
+  nonce = "0x0";
+  try {
+    const r = await run({ marginSeconds: 30, tickSeconds: 0.2 }, 0o600, 4_000);
+    const lines = r.out.split("\n").filter((l) => / read failed: finalized: /.test(l));
+    assert.ok(lines.length >= 3, r.out + r.err);
+    for (const tag of ["safe", "latest"]) assert.equal(r.out.split("\n").filter((l) => l.includes(` read failed: ${tag}: `)).length, lines.length);
+  } finally {
+    nonce = null;
+  }
 });
 
 test("a key file anyone else may read is refused", async () => {

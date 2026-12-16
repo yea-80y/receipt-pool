@@ -112,6 +112,8 @@ export class FakeChain implements ChainPort {
   readonly censorKeys = new Set<number>();
   /** Simulations get no answer while set. */
   simulateFails = false;
+  /** Reads of these tags fail (an operator that does not answer, or two that disagree). */
+  readonly failReads = new Set<BlockTag>();
   /** A broadcast this answers for is lost on the way, with that answer (one request that fails). */
   lose: ((tx: { key: number; nonce: number; kind: Kind }) => string | null) | null = null;
   /** Payloads no source gives, by root (a batch whose places are unknown). */
@@ -299,6 +301,7 @@ export class FakeChain implements ChainPort {
     if (this.autoSafe) this.makeSafe(this.head.number);
     this.reads.push(tag);
     for (const k of keys) this.asked.add(k.toLowerCase());
+    if (this.failReads.has(tag)) throw new SyncError("rpc", `operator b: no answer at ${tag}`);
     const as = this.asOf(tag);
     const block = this.blocks[Math.max(0, Number(as.block.number) - (this.lag[tag] ?? 0))]!;
     if (fromBlock !== null && block.number < fromBlock) throw new SyncError("behind-checkpoint", `the ${tag} block is ${block.number}, the points were read at ${fromBlock}`);
