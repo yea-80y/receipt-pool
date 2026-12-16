@@ -392,10 +392,11 @@ test("a torn last line is cut back to the last whole line before anything is app
   assert.equal(s.add(entry(), TILL, 1), "stored");
   s.close();
   const whole = readFileSync(file);
-  // Each way a crash mid-write can leave the last line: half a record; garbage with its newline; a whole record whose
-  // newline never reached the disk (its write never returned, so nothing acted on it).
+  // Each way a crash mid-write can leave the last line: the next record cut at every byte, the whole record with its
+  // newline missing included (its write never returned, so nothing acted on it); garbage with its newline.
   const record = JSON.stringify({ t: "add", e: toHex(entry()), src: TILL, at: 2 });
-  for (const torn of ['{"t":"add","e":"0x12', "\u0000\u0000\u0000\n", record]) {
+  const cuts = Array.from({ length: record.length + 1 }, (_, n) => record.slice(0, n)).filter((c) => c !== "");
+  for (const torn of [...cuts, "\u0000\u0000\u0000\n"]) {
     writeFileSync(file, Buffer.concat([whole, Buffer.from(torn)]));
     s = Store.open(d);
     assert.equal(s.entries.size, 1, "the torn line never took effect");
@@ -411,6 +412,10 @@ test("a torn last line is cut back to the last whole line before anything is app
     s.close();
     writeFileSync(file, whole);
   }
+  writeFileSync(file, Buffer.concat([whole, Buffer.from(record + "\n")]));
+  s = Store.open(d);
+  assert.equal(s.entries.size, 2, "with its newline the record is whole");
+  s.close();
   // Only the last line can be torn: a bad line anywhere before it (also before a torn last one) refuses to start.
   writeFileSync(file, Buffer.concat([Buffer.from('{"t":"add"\n'), whole]));
   assert.throws(() => Store.open(d), /journal line 1 does not parse/);
