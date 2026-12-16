@@ -469,6 +469,55 @@ test("a key with a post in flight is passed over; with every key busy the slot w
   assert.deepEqual((await one.engine.tick()).skipped, [only]);
 });
 
+test("a main holding a window keeps it once its batches there are final: every final batch of its set in the window counts, not only a key's last", async () => {
+  const p = await setup(1);
+  const start = 1000 * W + 100;
+  p.store.addBooking(book(start - 3600, start, 18 * 18) as Booking, T0); // items 200 s apart: 100, 300, 500 s in
+  const turns: (bigint | undefined)[] = [];
+  const posted: string[][] = [];
+  for (const s of [1, 101, 301, 501]) {
+    p.at(0, s);
+    const r = await p.engine.tick();
+    turns.push(r.turn?.deadline);
+    posted.push(r.posted);
+    p.chain.mine();
+    p.chain.finalise();
+  }
+  const w = BigInt(1000 * W);
+  assert.deepEqual(turns, [w + 299n, w + 599n, w + 599n, w + 599n], "held from the tick after its first batch landed");
+  assert.deepEqual(posted.map((x) => x.length), [1, 1, 1, 1], "the base batch, then each booked item");
+  assert.equal(p.store.finals.get(toHex(posterAddress(0)) as `0x${string}`)!.times.length, 3, "the hold read from final batches only");
+  assert.ok(p.chain.landed.every((b) => b.time / BigInt(W) === 1000n));
+});
+
+test("booked items due between two ticks go out at bookedPerSecond per second of chain time between them", async () => {
+  const p = await setup(10);
+  const start = 1000 * W + 10;
+  p.store.addBooking(book(start - 3600, start, 18 * 36) as Booking, T0); // items 100 s apart from 10 s in
+  assert.deepEqual((await p.engine.tick()).posted, ["w:1000"]);
+  p.chain.mine();
+  p.at(0, 521);
+  const r = await p.engine.tick();
+  assert.equal(r.posted.length, 6, "six due (10 .. 510 s); 520 s of chain time allows 4 a second");
+});
+
+test("what is due is read at the latest block's time, never the machine's clock", async () => {
+  const p = await setup(1);
+  const start = 1000 * W + 100;
+  p.store.addBooking(book(start - 3600, start, 18 * 18) as Booking, T0); // the first item due 100 s in
+  assert.deepEqual((await p.engine.tick()).posted, ["w:1000"]);
+  p.chain.mine();
+  p.chain.heartbeat = false;
+  p.clock.t = (1000 * W + 95) * 1000;
+  p.chain.mine(); // the latest block at 95 s
+  p.chain.makeSafe();
+  p.advance(8); // the clock at 103 s: fresh, and past the item by itself
+  const early = await p.engine.tick();
+  assert.deepEqual([early.vetoed, early.turn === null, early.posted, early.skipped], [false, false, [], []]);
+  p.chain.mine(); // a block at 103 s
+  assert.equal((await p.engine.tick()).posted.length, 1);
+});
+
 test("an entry the other set's batch carries waits for it: gone when that batch is final, back if it is reorged away", async () => {
   const { chain, store, engine, advance } = await setup(4, SIDES);
   chain.autoSafe = true;

@@ -161,6 +161,37 @@ test("a dead batch is taken apart only once one of its entries landed in a batch
   assert.deepEqual(p.chain.refused, []);
 });
 
+test("an entry of a dead batch final in the other set's batch, never seen at a safe block first, takes it apart all the same", async () => {
+  const p = await setup(1, { otherKeys: [OTHER_HEX] });
+  const es = Array.from({ length: 4 }, entry);
+  for (const e of es) p.store.add(e, TILL, T0);
+  p.chain.censorPosts = true;
+  await p.engine.tick();
+  const [x] = p.store.openBatches();
+  p.at(0, 270);
+  await p.engine.tick();
+  p.chain.mine();
+  // Between two ticks the other set lands one of its entries and that batch goes final: the next read takes it in
+  // as final, and the safe read, past the points, no longer holds it.
+  p.chain.external(carrying(es[0]!), OTHER);
+  p.chain.finalise();
+  p.at(0, 300);
+  p.chain.makeSafe();
+  const dead = await p.engine.tick();
+  assert.deepEqual([dead.finalised, dead.dead, dead.requeued], [1, [x!.root], [x!.root]]);
+  p.chain.censorPosts = false;
+  for (let w = 1; w <= 4; w++) {
+    p.at(w, 1);
+    p.chain.makeSafe();
+    await p.engine.tick();
+    p.chain.mine();
+    p.chain.finalise();
+  }
+  await p.engine.tick();
+  for (const e of es) assert.equal(occurrences(p.chain, e), 1, "once in the batches of the two sets");
+  assert.equal(p.store.entries.size, 0);
+});
+
 test("an entry of a dead batch landed by a poster outside both sets takes nothing apart: the same bytes go out again at the key's next turn", async () => {
   const p = await setup(1);
   const es = Array.from({ length: 4 }, entry);
@@ -441,11 +472,18 @@ test("under the freshness veto nothing is raised, sent again or signed again; a 
   p.chain.makeSafe(); // safe at T0 + 301, past the deadline
   const dead = await p.engine.tick();
   assert.deepEqual([dead.vetoed, dead.dead, dead.resigned], [true, [x!.root], []], "dead, but no new Post under the veto");
+  // The next window's first half: a turn, the key free, the clock 11 s behind the chain. Still no new Post.
+  p.at(1, 12);
+  p.chain.mineEmpty(1);
+  p.chain.makeSafe();
+  p.advance(-11);
+  const turned = await p.engine.tick();
+  assert.deepEqual([turned.vetoed, turned.turn?.deadline, turned.resigned, turned.posted], [true, T0S + 600n + 298n, [], []]);
   assert.equal(p.chain.shown.get(x!.root)!.deadlines.length, 2, "the first Post's simulation and broadcast only");
-  p.at(1, 1);
+  p.at(1, 13);
   p.chain.makeSafe();
   const after = await p.engine.tick();
-  assert.deepEqual([after.dead, after.resigned], [[], [x!.root]], "found dead once");
+  assert.deepEqual([after.vetoed, after.dead, after.resigned], [false, [], [x!.root]], "found dead once");
 });
 
 test("a dead batch with no entry left waiting is retired: never sent again", async () => {

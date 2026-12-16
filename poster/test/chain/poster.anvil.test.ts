@@ -98,17 +98,51 @@ function keySet(keys: number) {
   return { set, addresses: set.poster.map((k) => privateKeyToAccount(k).address.toLowerCase() as Hex) };
 }
 
-async function poster(keys = 2, cfg: EngineConfig = CFG, sub = "", set = keySet(keys).set) {
+async function poster(keys = 2, cfg: EngineConfig = CFG, sub = "", set = keySet(keys).set, readUrl = a.url) {
   // Only the gas keys are funded: a poster key holds nothing and never sends.
   for (const k of set.gas) await a.fund(Buffer.from(privateKeyToAccount(k).address.slice(2), "hex"));
   const chain = new RpcChain(
-    { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }], sendUrl: a.url },
+    { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: readUrl }, { name: "b", url: readUrl }], sendUrl: a.url },
     set,
   );
   const store = Store.open(join(dir, sub));
   const engine = new Engine(store, chain, cfg, () => clock.t);
   await engine.init();
   return { chain, store, engine };
+}
+
+type Msg = { jsonrpc: string; id: number; method: string; params: unknown[] };
+/**
+ * An operator in front of anvil that can show an older finalised block (an operator lagging), or stop giving payloads
+ * (no logs, no blocks with their transactions) as one that keeps only recent history does.
+ */
+async function operatorProxy() {
+  const mode = { finalizedAt: null as bigint | null, noPayloads: false };
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", async () => {
+      const parsed = JSON.parse(body) as Msg | Msg[];
+      const local: unknown[] = [];
+      const forward: Msg[] = [];
+      for (const m of Array.isArray(parsed) ? parsed : [parsed]) {
+        if (mode.noPayloads && (m.method === "eth_getLogs" || (m.method === "eth_getBlockByNumber" && m.params[1] === true))) {
+          local.push({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "history not kept" } });
+          continue;
+        }
+        if (mode.finalizedAt !== null && m.method === "eth_getBlockByNumber" && m.params[0] === "finalized") {
+          m.params = [`0x${mode.finalizedAt.toString(16)}`, ...m.params.slice(1)];
+        }
+        forward.push(m);
+      }
+      const got = forward.length ? ((await (await fetch(a.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(forward) })).json()) as unknown[]) : [];
+      const all = [...got, ...local];
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(Array.isArray(parsed) ? all : all[0]));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, mode, close: () => server.close() };
 }
 
 const entry = () => new Uint8Array(randomBytes(160));
@@ -220,6 +254,39 @@ test("main and standby on a real node, in turns from block times: the standby ta
   for (const e of [...es, ...late]) assert.equal(count(all, e), 1);
   assert.equal(main.store.entries.size + sb.store.entries.size, 0);
   assert.deepEqual(await reverted(), []);
+});
+
+test("through operators that lag or forget: a finalised block below the points' block is behind, never a contradiction; a payload read once stays known", async () => {
+  const W0 = await aWindow();
+  await blocksAt(W0 + 1n, W0 + 2n);
+  const op = await operatorProxy();
+  try {
+    const other = new Uint8Array(randomBytes(20)); // a key of the other poster set
+    const { store, engine } = await poster(1, { ...CFG, otherKeys: [toHex(other) as Hex] }, "", keySet(1).set, op.url);
+    const before = BigInt(await a.rpc("eth_blockNumber", []));
+    await nextAt(W0 + 3n);
+    await post(a, other, new Uint8Array(randomBytes(4000)));
+    await blocksAt(W0 + 4n); // its block is the safe one, not yet final
+    await nextAt(W0 + 5n);
+    const seen = await engine.tick();
+    assert.deepEqual([seen.filler, seen.finalised, seen.posted.length], [false, 0, 1], "read at the safe block with its payload");
+    // The operators keep no history from here: the next read finds that payload in no log and no block.
+    op.mode.noPayloads = true;
+    await finalise();
+    const taken = await engine.tick();
+    assert.deepEqual([taken.filler, taken.finalised], [false, 2], "both final, the other set's payload kept from the earlier read");
+    assert.equal(store.pointOf(toHex(other) as Hex).count, 1);
+    // Both operators' finalised block below the one the points were read at, and below the other set's batch.
+    op.mode.noPayloads = false;
+    op.mode.finalizedAt = before;
+    const lagged = await engine.tick();
+    assert.deepEqual([lagged.behind, lagged.finalised], [["finalized"], 0]);
+    op.mode.finalizedAt = null;
+    assert.deepEqual((await engine.tick()).behind, []);
+    assert.deepEqual(await reverted(), []);
+  } finally {
+    op.close();
+  }
 });
 
 test("the mirror on a real node: page 0 is the stream's records(0, 64) byte for byte, once batch 63 is final", async () => {

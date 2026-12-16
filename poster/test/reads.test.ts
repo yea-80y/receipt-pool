@@ -124,6 +124,43 @@ test("a batch of the other set whose payload no source gives: every batch filler
   assert.equal(p.store.entries.size, 0);
 });
 
+test("a key's final batches are taken in up to its first unknown payload and no further: the rest wait, held, until it is found", async () => {
+  const p = await setup(1);
+  const es = [entry(), entry()];
+  for (const e of es) p.store.add(e, TILL, T0);
+  const first = carrying(es[0]!);
+  p.chain.external(first, OTHER);
+  p.chain.hidden.add(rootOf(first));
+  p.chain.external(carrying(es[1]!), OTHER);
+  p.chain.finalise();
+  const r = await p.engine.tick();
+  assert.deepEqual([r.finalised, r.filler, r.held], [0, true, 1], "neither taken in; the second's entry held");
+  assert.equal(p.store.pointOf(toHex(OTHER) as Hex).count, 0, "the point stays before the unknown one");
+  p.chain.hidden.clear();
+  p.chain.mine();
+  p.chain.finalise();
+  p.advance(1);
+  const s = await p.engine.tick();
+  assert.equal(s.filler, false);
+  assert.equal(p.store.pointOf(toHex(OTHER) as Hex).count, 2);
+  for (const e of es) assert.equal(p.store.add(e, TILL, T0), "in-stream");
+});
+
+test("the store keys a final batch's point by its lowercase address, whatever case it is handed in, across a restart", () => {
+  const d = mkdtempSync(join(tmpdir(), "rp-reads-"));
+  dirs.push(d);
+  const upper = `0x${"AB".repeat(20)}` as Hex;
+  const lowerHex = upper.toLowerCase() as Hex;
+  let store = Store.open(d);
+  store.final({ poster: upper, index: 3, root: `0x${"11".repeat(32)}`, ids: [], count: 1, fingerprint: `0x${"22".repeat(26)}`, block: 5n, time: 9n, at: 7n });
+  for (const s of [store, ((store.close(), (store = Store.open(d))))]) {
+    assert.equal(s.pointOf(lowerHex).count, 1);
+    assert.equal(s.pointOf(upper).count, 1);
+    assert.deepEqual([...s.finals.keys()], [lowerHex]);
+  }
+  store.close();
+});
+
 test("an unknown payload in our own set's batch, or no safe read at all, is filler only too", async () => {
   const p = await setup(1);
   const e = entry();
@@ -139,6 +176,8 @@ test("an unknown payload in our own set's batch, or no safe read at all, is fill
   p.advance(W);
   const s = await p.engine.tick();
   assert.deepEqual([s.behind, s.filler], [["safe"], true]);
+  // A new window's first half by the latest block: still no turn, the right comes from the safe block only.
+  assert.deepEqual([s.turn, s.posted], [null, []]);
 });
 
 test("a read below the block the points were read at is a lag: nothing judged, tried again; after a restart too", async () => {

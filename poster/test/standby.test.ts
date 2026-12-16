@@ -129,6 +129,47 @@ test("a stuck main post is dead past W + L/2 - 1, and the standby posts once, in
   assert.equal(p.byMain().length, 0);
 });
 
+test("a main gone with its post pending: no standby turn while the safe block is before W + L/2, so a rebuilt block landing that post leaves W to the main", async () => {
+  const p = await pair();
+  p.chain.autoSafe = false;
+  for (const e of Array.from({ length: 3 }, entry)) p.both(e);
+  for (const k of MAIN_KEYS) p.chain.censorKeys.add(k);
+  const blockAt = (s: number) => {
+    p.clock.t = (1000 * W + s) * 1000;
+    p.chain.mine();
+  };
+  blockAt(1);
+  p.chain.makeSafe();
+  assert.deepEqual((await p.main.tick()).posted, ["w:1000"]);
+  // The main is gone from here, so nothing cancels its post. The safe block stops at 285 s; the latest runs on.
+  blockAt(285);
+  p.chain.makeSafe();
+  blockAt(290);
+  blockAt(320);
+  const s = await p.standby.tick();
+  assert.deepEqual([s.vetoed, s.turn, s.posted], [false, null, []], "a latest block timed past W + L/2 gives it no right");
+  // The unsafe blocks are rebuilt; the first, at 290 s, carries the pool.
+  p.chain.censorKeys.clear();
+  p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.safeBlock), true);
+  p.chain.mine();
+  assert.deepEqual(p.byMain().map((b) => [windowOf(b), offsetOf(b)]), [[1000, 290]], "the main's post landed in W's first half");
+  assert.deepEqual(p.shared(), []);
+});
+
+test("the standby's own batches in a window never shut it out: each item booked in that second half goes out in it", async () => {
+  const p = await pair();
+  for (const k of MAIN_KEYS) p.chain.censorKeys.add(k);
+  const start = 1000 * W + 302;
+  const b = book(start - 3600, start, 18 * 18) as Booking; // items 200 s apart: 302 s and 502 s into window 1000
+  p.ms.addBooking(b, T0);
+  p.ss.addBooking(b, T0);
+  for (let m = 0; m < 10; m++) await p.minute([p.main, p.standby]);
+  const inW = p.byStandby().filter((x) => windowOf(x) === 1000);
+  assert.equal(inW.length, 3, "its base batch, then both booked items");
+  assert.ok(inW.every((x) => offsetOf(x) >= W / 2));
+  assert.deepEqual([p.byMain(), p.shared()], [[], []]);
+});
+
 test("the main back the next window drops the standby's entries: each lands once, and the standby stands down", async () => {
   const p = await stuckMain();
   p.chain.censorKeys.clear();
