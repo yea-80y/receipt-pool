@@ -754,6 +754,24 @@ export const resumeRefusals: ResumeRefusal[] = [
     s.N = 2 ** 32;
     x.event.N = 2 ** 32;
   }),
+  // A state's batch numbers are batch numbers (6.2). 2^53 is the nearest value above the bound that this generator
+  // writes exactly (2^53 + 1 is no double); a reader without the clause refuses the input instead.
+  mirrored("count-too-wide", "count 2^53, the input as it was (its batches, from 3, are below that count)", "N, count or atBlock", 4n, (s) => {
+    s.count = 2 ** 53;
+  }),
+  mirrored("version-from-too-wide", "a third version from batch 2^53, the input the same", "version 2", 9n, (s, x) => {
+    x.event.versions.push({ ...copy(x.event.versions[1]), fromBatch: 2 ** 53 });
+    x.seats.versionBlocks.push(null);
+    s.versions.push({ pin: hex(versionPin(readInputV2FromJson(x).event.versions[2]!)), fromBatch: 2 ** 53, verdict: null, block: null });
+  }),
+  mirrored("key-from-too-wide", "a third key from batch 2^53, the input the same", "account key 2", 9n, (s, x) => {
+    s.keys.push({ key: hex(W.stranger.addr), fromBatch: 2 ** 53 });
+    x.event.keys.push({ key: hex(W.stranger.addr), fromBatch: 2 ** 53 });
+  }),
+  mirrored("cancelled-from-too-wide", "cancelledFromBatch 2^53, not cancelled, the input the same", "the cancel", 4n, (s, x) => {
+    s.cancelledFromBatch = 2 ** 53;
+    x.event.cancelledFromBatch = 2 ** 53;
+  }),
   mirrored("void-owned", "a void ticket (v 0, flags 0, no misses) with an owner", "ticket 12's state", 9n, (s) => (ticket(s, SEAT.hidden4).state.owner = hex(A.addr))),
   // The second and the fourth ticket, so that neither is the first and the two are not next to each other; at the
   // life's end, with nothing after the state, so a reader without the clause reads it without judging an entry.

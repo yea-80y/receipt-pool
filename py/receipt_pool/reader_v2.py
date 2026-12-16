@@ -286,7 +286,9 @@ def _load_checkpoint(st) -> Checkpoint:
     root = _sized(st["root"], 32, "root")
     claim_key = _sized(st["claimKey"], 32, "claimKey")
     n_slots = _u32(st["N"], "N")
-    count = _whole(st["count"], "count")
+    # A state's batch numbers are bounded as an input's (SPEC 6.2), or the two readers would hold one state two ways
+    # above 2^53 - 1. Its other ones (an unsupported class's from, claimBatch, lastTouch) must be below count: bounded.
+    count = _batch(st["count"], "count")
     at_block = _decimal(st["atBlock"], "atBlock")
     book = None if st["book"] is None else _sized(st["book"], 20, "book")
 
@@ -294,7 +296,7 @@ def _load_checkpoint(st) -> Checkpoint:
     top = None  # the block of the last version that has one
     for x in _listed(st["versions"], "versions"):
         pin = _sized(x["pin"], 32, "a version's pin")
-        f = _whole(x["fromBatch"], "a version's fromBatch")
+        f = _batch(x["fromBatch"], "a version's fromBatch")
         if versions and f < versions[-1].from_batch:
             _bad("a version's fromBatch is below the one before it")
         verdict, block = x["verdict"], x["block"]
@@ -325,7 +327,7 @@ def _load_checkpoint(st) -> Checkpoint:
     keys = []
     for x in _listed(st["keys"], "keys"):
         key = _sized(x["key"], 20, "a key")
-        f = _whole(x["fromBatch"], "a key's fromBatch")
+        f = _batch(x["fromBatch"], "a key's fromBatch")
         if keys and f < keys[-1][0]:
             _bad("a key's fromBatch is below the one before it")
         keys.append((f, key))
@@ -333,7 +335,7 @@ def _load_checkpoint(st) -> Checkpoint:
     cancelled = st["cancelled"]
     if not isinstance(cancelled, bool):
         _bad("cancelled is not true or false")
-    cancelled_from = _whole(st["cancelledFromBatch"], "cancelledFromBatch")
+    cancelled_from = _batch(st["cancelledFromBatch"], "cancelledFromBatch")
 
     unsupported = []
     for x in _listed(st["unsupportedClasses"], "unsupportedClasses"):

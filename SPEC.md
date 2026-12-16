@@ -640,9 +640,10 @@ At batch b: T(b)    = the last version, in list order, with fromBatch <= b
 ### 6.2 Refused input
 
 An input that is not what its type says is refused, never read some other way, so two readers cannot differ on it.
-A batch number (count, cancelledFromBatch, a version's or a key's fromBatch, a batch's index) is a whole number from 0
-to 2^53 - 1: the most a JSON number holds exactly in JavaScript, and the checkpoint's own limit (§7.8). The registry
-keeps a fromBatch as a uint48, so no real stream comes near it.
+A batch number (count, cancelledFromBatch, a version's or a key's fromBatch, a batch's index; the same fields of a
+state, §6.11) is a whole number from 0 to 2^53 - 1: the most a JSON number holds exactly in JavaScript, and the
+checkpoint's own limit (§7.8). The registry keeps a fromBatch as a uint48, so no real stream comes near it. A state's
+other batch numbers (an unsupported class's from, a ticket's claimBatch and lastTouch) must be below its count.
 Refused: pool not 20 bytes; eventKey, root or claimSecret not 32; count not a batch number; no version; a
 version's or a key's fromBatch not a batch number, or below the one before it; an account key not 20 bytes; a
 hint not a 32-byte tag; atBlock not a whole number >= 0; a batch's time, or a version's time, not a whole number from
@@ -903,13 +904,13 @@ Input.      read(input, state). The input is as for a full read, at the same or 
             is every batch from the state's count to count. hints none.
 Checks, in this order. The first that fails decides the outcome.
  1. A STATE NO READER WRITES -> contradiction. Any of: chainId not a whole number >= 0; pool not 20 bytes; eventKey,
-    root or claimKey not 32; N not a whole number 0 .. 2^32 - 1; count or atBlock not a whole number >= 0; book given
-    and not 20 bytes. No version. A version whose pin is not 32 bytes, whose fromBatch is not a whole number >= 0 or
-    is below the fromBatch of the version before it; whose verdict is not valid or invalid when fromBatch < count, or
-    not none when fromBatch >= count; whose block, when book is given and fromBatch < count, is not a whole number
-    >= 0, is below the block of an earlier such version, or is above atBlock; whose block is not none otherwise. The
-    first version's fromBatch above count. A key not 20 bytes, or whose fromBatch is not a whole number >= 0 or is
-    below the one before it. cancelled not true or false; cancelledFromBatch not a whole number >= 0. An
+    root or claimKey not 32; N not a whole number 0 .. 2^32 - 1; count not a batch number (§6.2); atBlock not a whole
+    number >= 0; book given and not 20 bytes. No version. A version whose pin is not 32 bytes, whose fromBatch is not
+    a batch number or is below the fromBatch of the version before it; whose verdict is not valid or invalid when
+    fromBatch < count, or not none when fromBatch >= count; whose block, when book is given and fromBatch < count, is
+    not a whole number >= 0, is below the block of an earlier such version, or is above atBlock; whose block is not
+    none otherwise. The first version's fromBatch above count. A key not 20 bytes, or whose fromBatch is not a batch
+    number or is below the one before it. cancelled not true or false; cancelledFromBatch not a batch number. An
     unsupportedClasses entry whose id is not a whole number 0 .. 2^32 - 1 or not above the id before it, or whose
     from is not a whole number >= 0 or is >= count. A sale when book is none. A sale whose slot is not a whole
     number 0 .. 2^32 - 1 or is the slot of an earlier sale; whose block is not a whole number >= 0, is below the

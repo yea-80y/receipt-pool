@@ -530,7 +530,9 @@ function checkStateShape(s: ReaderStateV2): void {
     throw new CheckpointMismatch(`a state this rule never writes: ${what}`);
   }
   const bytes = (b: unknown, n: number) => b instanceof Uint8Array && b.length === n;
-  const batchNo = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0;
+  // Bounded as in an input (6.2): above 2^53 - 1 a JSON number is one value in JavaScript and another in Python, so two
+  // readers would judge one state two ways. The state's other batch numbers must be below count, so bounded with it.
+  const batchNo = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
   const u32 = (n: unknown): n is number => batchNo(n) && n <= UINT32_MAX;
   const blockNo = (n: unknown): n is bigint => typeof n === "bigint" && n >= 0n;
 
