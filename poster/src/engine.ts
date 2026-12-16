@@ -1,17 +1,18 @@
-// The poster's loop, one tick at a time. Each tick: take in newly final batches; at the agreed safe block, find our
-// batches that died and take apart a dead one only once one of its entries has landed in another batch of either
-// poster set; at the agreed latest block, hold back entries another batch carries and keep each key's post in flight
-// (sent again, raised, or cancelled at its margin); then sign again a dead batch whose key is free, and post what the
-// timetable says is due. Sending follows SPEC §9: a sent payload is frozen, one unlanded post a poster key, nothing
-// pending past its margin, one operator. When a batch goes out, from which key and at what fee depends only on the
-// clock, the chain and the timetable: never on the queue.
+// The poster's loop, one tick at a time. It reads the batches of the two poster sets' keys and of no one else, each
+// key's through its own chain (SPEC §9, D19): a batch of any other key settles nothing. Each tick: take in newly
+// final batches; at the agreed safe block, find our batches that died and take apart a dead one only once one of its
+// entries has landed in another batch of either poster set; at the agreed latest block, keep each key's post in
+// flight (sent again, raised, or cancelled at its margin); hold back every entry a batch of either set carries past
+// the final points, and post filler only while one of those batches' payloads is unknown; then sign again a dead
+// batch whose key is free, and post what the timetable says is due. Sending follows SPEC §9: a sent payload is
+// frozen, one unlanded post a poster key, nothing pending past its margin, one operator. When a batch goes out, from
+// which key and at what fee depends only on the clock, the chain and the timetable: never on the queue.
 
-import { BATCH_ENTRIES, chunkAddress, entryAt, fromHex, toHex, type Bytes } from "../../src/index.ts";
-import { accNext } from "../../src/stream.ts";
-import type { BlockTag, StreamPoint, StreamSync } from "../../src/chain/index.ts";
+import { BATCH_ENTRIES, chunkAddress, encodeRecord, entryAt, fromHex, toHex, type Bytes } from "../../src/index.ts";
+import { SyncError, foldOwn, type BlockTag, type OwnPoint, type PostersSync, type StreamBatchRecord } from "../../src/chain/index.ts";
 import { assemble, checkShares, systemRandom, type Random, type Shares } from "./assemble.ts";
 import { due, slotId, TILL_PLACES, type ScheduleConfig, type Slot } from "./schedule.ts";
-import { entryId, type Attempt, type LastBatch, type OurBatch, type SignedTx, type Store } from "./store.ts";
+import { entryId, type Attempt, type FinalBatch, type OurBatch, type SignedTx, type Store } from "./store.ts";
 
 type Hex = `0x${string}`;
 
@@ -47,7 +48,12 @@ export interface ChainPort {
   baseFee(): Promise<bigint>;
   /** Gas key k's next nonce, counting the transactions the send operator holds ("pending"), or as of a block. */
   nonce(key: number, at: "pending" | BlockRef): Promise<number>;
-  stream(tag: BlockTag, from: StreamPoint): Promise<StreamSync>;
+  /**
+   * The batches of the given poster keys and of no one else, each key's past its point, at the agreed block of `tag`
+   * (the library's syncPosters). `fromBlock` is the block the points were read at: a read at a block below it throws
+   * SyncError "behind-checkpoint", and at or past it a key with fewer batches than its point is a contradiction.
+   */
+  posters(tag: BlockTag, keys: readonly Hex[], from: readonly OwnPoint[], fromBlock: bigint | null): Promise<PostersSync>;
   /** Poster key k's signature of Post(root, deadline, seq) (deterministic); nothing is sent. */
   signPost(key: number, root: Bytes, deadline: bigint, seq: number): Promise<Bytes>;
   /** Gas key k's postFor of `call` at `nonce` (deterministic); nothing is sent. */
@@ -90,7 +96,10 @@ export interface EngineConfig {
   resendSeconds: number;
   /** "main" posts on the timetable; "standby" only while the main's keys have been silent long enough (§9). */
   role: "main" | "standby";
-  /** The other side's published poster addresses: the main's for a standby, the standby's for the main. */
+  /**
+   * The other poster set's published keys: the main's for a standby, the standby's for the main. Its batches and our
+   * own set's are the only ones read (D19).
+   */
   otherKeys: readonly Hex[];
   /** After a batch from the other side: filler only until this many blocks have passed with none (§9 handover). */
   handoverQuietBlocks: bigint;
@@ -134,14 +143,22 @@ export interface TickReport {
   requeued: Hex[];
   /** Dead batches with no entry left waiting: never sent again. */
   retired: Hex[];
-  shadowed: number;
-  unshadowed: number;
+  /** Entries waiting that a batch of either poster set carries past the final points: not placed this tick. */
+  held: number;
   skipped: string[];
   /** The machine's clock was too far from the latest block's time: no post was sent. */
   vetoed: boolean;
   /** Simulations that got no answer: nothing sent for them. */
   unsimulated: number;
-  /** This tick's posts carried filler only (the other side posted recently). */
+  /**
+   * The reads at these blocks were below the block the points were read at (an operator lags): nothing was judged
+   * from them this tick, and the next tries again.
+   */
+  behind: BlockTag[];
+  /**
+   * This tick's posts carried filler only: a batch of either set has a payload no source gave, or the safe read is
+   * missing (D19), or the other side posted recently.
+   */
   filler: boolean;
   /** A standby's state this tick; null for the main. */
   standby: "idle" | "active" | null;
@@ -174,6 +191,10 @@ export class Engine {
   private lastTick: number | null = null;
   /** Per attempt, the block time its post was last sent at, and the price it was then. */
   private readonly sentAt = new Map<Attempt, { at: bigint; version: number; since: bigint }>();
+  /** Our set's keys, then the other set's: the only batches read (D19). */
+  private readonly keys: readonly Hex[];
+  private readonly own: ReadonlySet<Hex>;
+  private readonly other: ReadonlySet<Hex>;
 
   constructor(
     private readonly store: Store,
@@ -183,6 +204,13 @@ export class Engine {
     private readonly rnd: Random = systemRandom,
   ) {
     checkShares(cfg.tills);
+    this.own = new Set(chain.addresses.map(lower));
+    this.other = new Set(cfg.otherKeys.map(lower));
+    this.keys = [...this.own, ...this.other];
+    for (const k of cfg.otherKeys) if (!/^0x[0-9a-fA-F]{40}$/.test(k)) throw new Error(`otherKeys: ${k} is not an address`);
+    if (this.own.size !== chain.addresses.length || this.keys.length !== chain.addresses.length + cfg.otherKeys.length) {
+      throw new Error("otherKeys: a key listed twice, or one of our own: the two poster sets share no key");
+    }
     const whole = (v: unknown, min: number) => Number.isSafeInteger(v) && (v as number) >= min;
     if (!whole(cfg.marginSeconds, 1)) throw new Error("marginSeconds: required, a whole number of seconds above 0 (SPEC §9)");
     if (!whole(cfg.deadlineSeconds, cfg.marginSeconds + 1)) throw new Error("deadlineSeconds: a whole number of seconds above marginSeconds");
@@ -219,85 +247,70 @@ export class Engine {
       dead: [],
       requeued: [],
       retired: [],
-      shadowed: 0,
-      unshadowed: 0,
+      held: 0,
       skipped: [],
       vetoed: false,
       unsimulated: 0,
+      behind: [],
       filler: false,
       standby: null,
     };
     const now = this.nowSeconds();
-    const sides = new Set([...this.chain.addresses, ...this.cfg.otherKeys].map(lower));
 
-    // (1) Newly final batches, in order; stop at one whose payload no source gave (its tags are unknown).
-    const fin = await this.chain.stream("finalized", { count: this.store.point.count, acc: hexBytes(this.store.point.acc) });
-    let acc = hexBytes(this.store.point.acc);
-    for (const b of fin.batches) {
-      if (!b.payload) break;
-      acc = accNext(acc, b);
-      const ids = payloadIds(b.payload);
-      const poster = lower(toHex(b.poster));
-      this.noteElsewhere(toHex(b.root) as Hex, poster, ids, sides);
-      this.store.final({ index: b.index, root: toHex(b.root) as Hex, ids, acc: toHex(acc) as Hex, poster, block: b.blockNumber, time: b.time });
-      report.finalised++;
-    }
+    // (1) Newly final batches of both sets, each key's in its own order, a key stopping at its first batch whose
+    // payload no source gave (its places are unknown); taken in by stream index.
+    const fin = await this.read("finalized", report);
+    const unread = fin ? this.takeIn(fin, report) : [];
 
-    // (2) At the agreed safe block: a batch whose every post is past its deadline there, its root not in the stream
-    // as of it, is dead (SPEC §9). A dead batch is taken apart only once one of its entries has landed in another
-    // batch of either poster set; before that its entries could still show beside it, so it goes out again whole.
-    const point = { count: this.store.point.count, acc: hexBytes(this.store.point.acc) };
-    const safe = await this.chain.stream("safe", point);
-    const safeRoots = new Set(safe.batches.map((b) => toHex(b.root) as Hex));
-    for (const b of safe.batches) if (b.payload) this.noteElsewhere(toHex(b.root) as Hex, lower(toHex(b.poster)), payloadIds(b.payload), sides);
-    for (const x of this.store.openBatches()) {
-      if (safeRoots.has(x.root)) continue;
-      const n = x.attempts.length;
-      if (x.dead < n && x.attempts.every((a) => a.deadline < safe.block.time)) {
-        this.store.dead(x.root, n, safe.block);
-        report.dead.push(x.root);
-      }
-      if (x.dead < n) continue;
-      if (this.waiting(x).length === 0) {
-        this.store.apart(x.root);
-        report.retired.push(x.root);
-      } else if (x.elsewhere !== null) {
-        this.store.apart(x.root);
-        report.requeued.push(x.root);
+    // (2) At the agreed safe block: a batch whose every post is past its deadline there, its root not among its
+    // key's batches as of it, is dead (SPEC §9). A dead batch is taken apart only once one of its entries has landed
+    // in another batch of either poster set; before that its entries could still show beside it, so it goes out
+    // again whole. A read below the points' block judges nothing this tick.
+    const safe = await this.read("safe", report);
+    if (safe) {
+      const safeRoots = new Set(batchesOf(safe).map((b) => toHex(b.root) as Hex));
+      for (const b of batchesOf(safe)) if (b.payload) this.noteElsewhere(toHex(b.root) as Hex, payloadIds(b.payload));
+      for (const x of this.store.openBatches()) {
+        if (safeRoots.has(x.root)) continue;
+        const n = x.attempts.length;
+        if (x.dead < n && x.attempts.every((a) => a.deadline < safe.block.time)) {
+          this.store.dead(x.root, n, safe.block);
+          report.dead.push(x.root);
+        }
+        if (x.dead < n) continue;
+        if (this.waiting(x).length === 0) {
+          this.store.apart(x.root);
+          report.retired.push(x.root);
+        } else if (x.elsewhere !== null) {
+          this.store.apart(x.root);
+          report.requeued.push(x.root);
+        }
       }
     }
 
-    // (3) The agreed latest block: what has landed, and whether the machine's clock agrees with the chain's.
-    const lat = await this.chain.stream("latest", point);
+    // (3) The agreed latest block: what has landed, and whether the machine's clock agrees with the chain's. Without
+    // it nothing can be judged in time or sent.
+    const lat = await this.read("latest", report);
+    if (!lat) return report;
     const latestRoots = new Map<Hex, number>();
-    const latestIds = new Map<Hex, { index: number; root: Hex }>();
-    for (const b of lat.batches) {
-      const root = toHex(b.root) as Hex;
-      latestRoots.set(root, b.index);
-      if (b.payload) for (const id of payloadIds(b.payload)) if (!latestIds.has(id)) latestIds.set(id, { index: b.index, root });
-    }
+    for (const b of batchesOf(lat)) latestRoots.set(toHex(b.root) as Hex, b.index);
     const fresh = Math.abs(this.clock() - Number(lat.block.time) * 1000) <= this.cfg.freshnessSeconds * 1000;
     report.vetoed = !fresh;
     const baseFee = await this.chain.baseFee();
 
-    // Entries another batch carries (the same bytes: a tag under other bytes may be junk) wait for it to be final;
-    // back in the queue if that batch is gone.
-    for (const x of [...this.store.entries.values()]) {
-      if (x.state === "queued") {
-        const seen = latestIds.get(x.id);
-        if (seen) {
-          this.store.shadow(x.hex, seen.index, seen.root);
-          report.shadowed++;
-        }
-      } else if (x.state === "shadowed" && x.index! >= this.store.point.count && x.index! < lat.head.count) {
-        // Only a different batch at that index sends it back, never a shorter stream: a lagging read must not.
-        const root = lat.batches.find((b) => b.index === x.index);
-        if (!root || (toHex(root.root) as Hex) !== x.root) {
-          this.store.unshadow(x.hex);
-          report.unshadowed++;
-        }
-      }
+    // D19: an entry whose own bytes a batch of either set carries, final but not yet taken in, safe or latest, is not
+    // placed again (a tag under other bytes may be junk, and settles nothing); once that batch is final it leaves for
+    // good, and if the batch is gone it is placed again. Before any batch carries entries, every batch of both sets
+    // up to the safe block has been read with its payload: while one is unknown, or the safe read is missing,
+    // filler only.
+    const held = new Set<Hex>();
+    let unknown = safe === null;
+    for (const b of [...unread, ...(safe ? batchesOf(safe) : []), ...batchesOf(lat)]) {
+      if (b.payload) for (const id of payloadIds(b.payload)) held.add(id);
+      else unknown = true;
     }
+    const free = () => this.store.queued().filter((x) => !held.has(x.id));
+    report.held = this.store.queued().length - free().length;
 
     // (4) Each key's posts in flight, whatever the role: what is pending is sent again, raised or cancelled.
     const lanes: LaneState[] = [];
@@ -309,9 +322,9 @@ export class Engine {
     const elapsed = this.lastTick === null ? 1 : Math.max(1, now - this.lastTick);
     this.lastTick = now;
     const gas = baseFee + this.cfg.priorityFeeWei;
-    const lastOwn = this.lastOf(new Set(this.chain.addresses.map(lower)), lat);
-    const lastOther = this.lastOf(new Set(this.cfg.otherKeys.map(lower)), lat);
-    const filler = lastOther !== null && ((lastOwn === null || lastOther.index > lastOwn.index) || lat.block.number - lastOther.block < this.cfg.handoverQuietBlocks);
+    const lastOwn = this.lastOf(this.own, lat);
+    const lastOther = this.lastOf(this.other, lat);
+    const filler = unknown || (lastOther !== null && ((lastOwn === null || lastOther.index > lastOwn.index) || lat.block.number - lastOther.block < this.cfg.handoverQuietBlocks));
     report.filler = filler;
     if (this.cfg.role === "standby") {
       // Silent whole windows of the main, by chain time; a main batch ends it at once. A main never seen: no trigger.
@@ -357,7 +370,7 @@ export class Engine {
         report.skipped.push(id);
         continue;
       }
-      const queue = filler ? [] : this.store.queued().map((x) => ({ entry: x.entry, source: x.source }));
+      const queue = filler ? [] : free().map((x) => ({ entry: x.entry, source: x.source }));
       const { payload, placed } = assemble(queue, this.sharesFor(s), this.rnd, this.cfg.spareToTills ?? true);
       const root = toHex(chunkAddress(payload)) as Hex;
       // Frozen before any operator sees it: a simulation shows it as much as a broadcast does.
@@ -369,9 +382,55 @@ export class Engine {
     return report;
   }
 
+  /**
+   * One read of both sets' keys, past the points taken in. A read below the block the points were read at is an
+   * operator's lag (F4): nothing is judged from it, and the next tick tries again. Every stored point carries that
+   * block, so at or past it a key with fewer batches than its point contradicts what was taken in as final: loud.
+   */
+  private async read(tag: BlockTag, report: TickReport): Promise<PostersSync | null> {
+    try {
+      return await this.chain.posters(tag, this.keys, this.keys.map((k) => this.store.pointOf(k)), this.store.finalAt);
+    } catch (e) {
+      if (e instanceof SyncError && e.kind === "behind-checkpoint") {
+        report.behind.push(tag);
+        return null;
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Takes in a finalised read's batches, each key's from its point until one whose payload no source gave, each with
+   * that key's point after it; in stream index order. Returns the batches left out.
+   */
+  private takeIn(fin: PostersSync, report: TickReport): StreamBatchRecord[] {
+    const next: FinalBatch[] = [];
+    const left: StreamBatchRecord[] = [];
+    for (const ps of fin.posters) {
+      let { count, fingerprint } = ps.from;
+      let stopped = false;
+      for (const b of ps.batches) {
+        stopped ||= !b.payload;
+        if (stopped) {
+          left.push(b);
+          continue;
+        }
+        fingerprint = foldOwn(fingerprint, b.index, encodeRecord(b));
+        count++;
+        const poster = lower(toHex(b.poster));
+        next.push({ poster, index: b.index, root: toHex(b.root) as Hex, ids: payloadIds(b.payload!), count, fingerprint: toHex(fingerprint) as Hex, block: b.blockNumber, time: b.time, at: fin.block.number });
+      }
+    }
+    for (const f of next.sort((a, b) => a.index - b.index)) {
+      this.noteElsewhere(f.root, f.ids);
+      this.store.final(f);
+      report.finalised++;
+    }
+    return left;
+  }
+
   /** Records, once, that one of an open batch's places landed in another batch of either poster set. */
-  private noteElsewhere(root: Hex, poster: Hex, ids: Hex[], sides: Set<Hex>): void {
-    if (!sides.has(poster)) return;
+  private noteElsewhere(root: Hex, ids: Hex[]): void {
     for (const id of ids) {
       const x = this.store.openBatchWith(id);
       if (x && x.root !== root && x.elsewhere === null) this.store.elsewhere(x.root, id);
@@ -393,7 +452,7 @@ export class Engine {
    * out highest nonce first, so no later post is ever mined behind the cancel that dooms it. The lowest live post is
    * sent again when due, raised when stuck, each time simulated first; a refused simulation is a cancel.
    */
-  private async upkeep(k: number, lat: StreamSync, landedNow: Map<Hex, number>, fresh: boolean, baseFee: bigint, report: TickReport): Promise<LaneState> {
+  private async upkeep(k: number, lat: PostersSync, landedNow: Map<Hex, number>, fresh: boolean, baseFee: bigint, report: TickReport): Promise<LaneState> {
     const spent = await this.chain.nonce(k, lat.block);
     const next = this.store.nextNonce(k);
     if (spent > next) throw new Error(`gas key ${k} has sent ${spent} transactions, the journal holds ${next}`);
@@ -476,7 +535,7 @@ export class Engine {
   }
 
   /** Simulates an attempt's call at the agreed latest block; a refusal cancels nothing by itself. */
-  private async simulate(a: Attempt, lat: StreamSync, report: TickReport): Promise<"ok" | "refused" | "unanswered"> {
+  private async simulate(a: Attempt, lat: PostersSync, report: TickReport): Promise<"ok" | "refused" | "unanswered"> {
     try {
       return (await this.chain.simulate(a.key, this.callOf(a), lat.block, this.cfg.gasLimit)) === null ? "ok" : "refused";
     } catch {
@@ -490,10 +549,11 @@ export class Engine {
    * transaction at the key's next nonce: journaled, simulated, then sent. A refused simulation is cancelled at once
    * (its nonce must be spent); one with no answer stays journaled and the next tick's upkeep sends it.
    */
-  private async sign(x: OurBatch, lat: StreamSync, baseFee: bigint, report: TickReport): Promise<void> {
+  private async sign(x: OurBatch, lat: PostersSync, baseFee: bigint, report: TickReport): Promise<void> {
     const k = x.key;
     const payload = fromHex(x.payload);
-    const seq = this.countAt(k, lat);
+    // The key's own count at the latest block, from both operators.
+    const seq = lat.posters[k]!.count;
     const deadline = lat.block.time + BigInt(this.cfg.deadlineSeconds);
     const sig = await this.chain.signPost(k, chunkAddress(payload), deadline, seq);
     const nonce = this.store.nextNonce(k);
@@ -512,10 +572,12 @@ export class Engine {
   }
 
   /** The last batch, final or latest, from any of `keys`. */
-  private lastOf(keys: Set<Hex>, lat: StreamSync): LastBatch | null {
+  private lastOf(keys: ReadonlySet<Hex>, lat: PostersSync): LastBatch | null {
     let best: LastBatch | null = null;
-    for (const [p, l] of this.store.lastBy) if (keys.has(p) && (!best || l.index > best.index)) best = l;
-    for (const b of lat.batches) {
+    for (const [p, f] of this.store.finals) {
+      if (keys.has(p) && (!best || f.last > best.index)) best = { index: f.last, block: f.lastBlock, time: f.times[f.times.length - 1]! };
+    }
+    for (const b of batchesOf(lat)) {
       if (keys.has(lower(toHex(b.poster))) && (!best || b.index > best.index)) best = { index: b.index, block: b.blockNumber, time: b.time };
     }
     return best;
@@ -558,18 +620,19 @@ export class Engine {
     const b = this.store.bookings.find((x) => x.id === s.booking);
     return b ? new Map([[b.till, TILL_PLACES]]) : new Map();
   }
+}
 
-  /** Poster key k's batches in the stream as of a latest read: the final ones taken in, then those the read adds. */
-  private countAt(key: number, lat: StreamSync): number {
-    const who = this.chain.addresses[key]!;
-    return (this.store.countBy.get(who) ?? 0) + lat.batches.filter((b) => lower(toHex(b.poster)) === who).length;
-  }
+interface LastBatch {
+  index: number;
+  block: bigint;
+  time: bigint;
 }
 
 const lower = (h: string) => h.toLowerCase() as Hex;
 
-function hexBytes(h: string): Bytes {
-  return Uint8Array.from(Buffer.from(h.slice(2), "hex"));
+/** A read's batches of every key asked, in stream order. */
+function batchesOf(s: PostersSync): StreamBatchRecord[] {
+  return s.posters.flatMap((p) => p.batches).sort((a, b) => a.index - b.index);
 }
 
 function maxB(...xs: bigint[]): bigint {

@@ -6,7 +6,7 @@
 import { keccak256, type Hex } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { chunkAddress, fromHex, keccakString, signPost, toHex, type Bytes, type StreamContext } from "../../src/index.ts";
-import { httpTransport, postForCalldata, syncStream, type BlockTag, type Operator, type StreamPoint, type StreamSync } from "../../src/chain/index.ts";
+import { httpTransport, postForCalldata, syncPosters, syncStream, type BlockTag, type Operator, type OwnPoint, type PostersSync } from "../../src/chain/index.ts";
 import { batch, quantity, type Transport } from "../../src/chain/rpc.ts";
 import type { BlockRef, ChainPort, Fees, PostCall } from "./engine.ts";
 import { checkPosterSet, type PosterSetKeys } from "./keys.ts";
@@ -82,10 +82,16 @@ export class RpcChain implements ChainPort {
     return Number(quantity(r, "nonce"));
   }
 
-  async stream(tag: BlockTag, from: StreamPoint): Promise<StreamSync> {
+  async posters(tag: BlockTag, keys: readonly Hex[], from: readonly OwnPoint[], fromBlock: bigint | null): Promise<PostersSync> {
     const cached = async (_i: number, root: Bytes) => this.cache.get(toHex(root)) ?? null;
-    const s = await syncStream(this.ops, { chainId: this.cfg.chainId, stream: this.ctx.pool }, { blockTag: tag, from, payloadSources: [cached] });
-    for (const b of s.batches) if (b.payload) this.cache.set(toHex(b.root), b.payload);
+    const s = await syncPosters(
+      this.ops,
+      { chainId: this.cfg.chainId, stream: this.ctx.pool },
+      keys.map((k) => fromHex(k, 20)),
+      [...from],
+      { blockTag: tag, payloadSources: [cached], ...(fromBlock === null ? {} : { fromBlock }) },
+    );
+    for (const p of s.posters) for (const b of p.batches) if (b.payload) this.cache.set(toHex(b.root), b.payload);
     while (this.cache.size > 4096) this.cache.delete(this.cache.keys().next().value!);
     return s;
   }

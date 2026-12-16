@@ -125,7 +125,8 @@ test("a dead batch is taken apart only once one of its entries landed in a batch
   p.chain.makeSafe();
   const dead = await p.engine.tick();
   assert.deepEqual([dead.dead, dead.requeued, dead.resigned], [[x!.root], [x!.root], []]);
-  assert.deepEqual(new Set(p.store.queued().map((q) => q.hex)), new Set(es.slice(1).map(hexOf)), "its other entries wait again");
+  assert.deepEqual(new Set(p.store.queued().map((q) => q.hex)), new Set(es.map(hexOf)), "its entries wait again");
+  assert.equal(dead.held, 1, "the one the other set carries is held for its batch");
   // Out again in new batches with new filler, once the other side has been passed.
   p.chain.censorPosts = false;
   for (let w = 0; w < 4; w++) {

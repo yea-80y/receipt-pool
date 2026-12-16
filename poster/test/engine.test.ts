@@ -7,10 +7,13 @@ import { randomBytes } from "node:crypto";
 import { buildBatch, entryAt, equal, toHex, type Bytes } from "../../src/index.ts";
 import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, raise, type EngineConfig } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
-import { Store } from "../src/store.ts";
-import { FakeChain, TILL, TILLS } from "./fake-chain.ts";
+import { Store, type FinalBatch } from "../src/store.ts";
+import { FakeChain, TILL, TILLS, posterAddress } from "./fake-chain.ts";
 
 const CFG: EngineConfig = { schedule: DEFAULT_SCHEDULE, priorityFeeWei: 1_000_000n, gasLimit: 250_000n, ...SEND_DEFAULTS, marginSeconds: 30, ...ROLE_DEFAULTS, tills: TILLS };
+/** A key of the other poster set, and a main that reads it. */
+const OTHER_SET = posterAddress(9);
+const SIDES: EngineConfig = { ...CFG, otherKeys: [toHex(OTHER_SET) as `0x${string}`], handoverQuietBlocks: 0n };
 const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, TILL);
 const W = 600;
 const T0 = 1000 * W * 1000 + 1000; // 1 s into window 1000, in ms
@@ -313,21 +316,14 @@ test("a lost broadcast is sent again, and lands without a cancel", async () => {
   assert.ok(chain.sent.every((s) => s.kind === "post"));
 });
 
-test("a held entry: a shorter stream keeps it held; another batch at its index, final between ticks, sends it out", async () => {
-  const { chain, store, engine, advance } = await setup();
+test("a held entry: the other set's batch carrying it holds it; that batch replaced by another, final between ticks, sends it out", async () => {
+  const { chain, store, engine, advance } = await setup(4, SIDES);
   const e = entry();
   store.add(e, TILL, T0);
   const other = (x: Bytes | null) => buildBatch(Array.from({ length: 25 }, (_, k) => (k === 7 && x ? x : new Uint8Array(randomBytes(160)))));
-  chain.external(other(e));
-  await engine.tick(); // held for index 0; our window batch goes out without it
-  assert.equal([...store.entries.values()][0]!.state, "shadowed");
+  chain.external(other(e), OTHER_SET);
+  assert.equal((await engine.tick()).held, 1, "our window batch goes out without it");
   chain.mine();
-  // A read that shows fewer batches than the one that held it back (a lagging operator) releases nothing.
-  const saved = chain.landed.splice(0);
-  advance(1);
-  await engine.tick();
-  assert.equal([...store.entries.values()][0]!.state, "shadowed");
-  chain.landed.push(...saved);
   // Between two ticks the batch at index 0 is replaced and becomes final.
   chain.replaceAt(0, other(null));
   chain.finalise();
@@ -365,7 +361,12 @@ test("the store: matched by bytes; a till one entry a tag, open entries two a ta
   assert.equal(s.add(freshThird, "open", 0), "tag-full", "a third is not");
   assert.equal(s.add(sameTag(3), "open", 0), "tag-full", "two waiting from tills fill the tag for open entries too");
   assert.throws(() => s.add(new Uint8Array(161), TILL, 0));
-  assert.throws(() => s.final({ index: 1, root: "0x00", ids: [], acc: "0x00", poster: "0x00", block: 0n, time: 0n }), /out of order/);
+  const fin: FinalBatch = { poster: OTHER, index: 1, root: "0x00", ids: [], count: 1, fingerprint: "0x00", block: 9n, time: 0n, at: 9n };
+  assert.throws(() => s.final({ ...fin, count: 2 }), /out of order/, "a key's batches one at a time");
+  s.final(fin);
+  assert.throws(() => s.final({ ...fin, count: 2 }), /out of order/, "each at a later index");
+  assert.throws(() => s.final({ ...fin, count: 2, index: 2, at: 8n }), /below 9/, "never from a read below the last one's block");
+  assert.deepEqual(s.pointOf(OTHER.toUpperCase().replace("0X", "0x") as typeof OTHER), { count: 1, fingerprint: new Uint8Array([0]) });
   s.close();
   const again = Store.open(d);
   assert.equal(again.add(sameTag(1), TILL, 0), "tag-waiting", "after a restart too");
@@ -373,14 +374,17 @@ test("the store: matched by bytes; a till one entry a tag, open entries two a ta
   again.close();
 });
 
-test("junk at a ticket's tag, final in another poster's batch, neither stands in for the real entry nor keeps it out", async () => {
-  const { chain, store, engine, advance } = await setup();
+test("junk at a ticket's tag, final in the other set's batch, neither stands in for the real entry nor keeps it out", async () => {
+  const { chain, store, engine, advance } = await setup(4, SIDES);
   const real = entry();
   const junk = new Uint8Array(real);
   for (let k = 32; k < 160; k++) junk[k] = junk[k]! ^ 0x5a; // same tag, other body
   const other = (x: Bytes) => buildBatch(Array.from({ length: 25 }, (_, k) => (k === 3 ? x : new Uint8Array(randomBytes(160)))));
-  // The junk lands first, in someone else's batch, and goes final.
-  chain.external(other(junk));
+  // The junk lands first, in the other set's batch, and goes final; our own batch then lands after it.
+  chain.external(other(junk), OTHER_SET);
+  chain.finalise();
+  await engine.tick();
+  chain.mine();
   chain.finalise();
   await engine.tick();
   assert.equal(store.add(real, TILL, T0), "stored", "a tag final under other bytes refuses nothing");
@@ -397,16 +401,18 @@ test("junk at a ticket's tag, final in another poster's batch, neither stands in
   const junk2 = new Uint8Array(real2);
   junk2[50] = junk2[50]! ^ 1;
   assert.equal(store.add(real2, TILL, T0), "stored");
-  chain.external(other(junk2));
+  chain.external(other(junk2), OTHER_SET);
   chain.finalise();
   advance(1);
   await engine.tick();
   assert.equal(store.entries.has(`0x${Buffer.from(real2).toString("hex")}`), true, "not forgotten for another entry's bytes");
-  advance(W);
-  await engine.tick();
-  chain.mine();
-  chain.finalise();
-  await engine.tick();
+  for (let w = 0; w < 2; w++) {
+    advance(W);
+    await engine.tick();
+    chain.mine();
+    chain.finalise();
+    await engine.tick();
+  }
   assert.equal(occurrences(chain, real2), 1);
   // Two open entries at one tag go out; the tag is free again for a third (a real move after two junk ones).
   const a = entry();
@@ -449,19 +455,18 @@ test("a key with a post in flight is passed over; with every key busy the slot w
   void engine;
 });
 
-test("an entry another batch carries waits for it: gone when that batch is final, back if it is reorged away", async () => {
-  const { chain, store, engine, advance } = await setup();
+test("an entry the other set's batch carries waits for it: gone when that batch is final, back if it is reorged away", async () => {
+  const { chain, store, engine, advance } = await setup(4, SIDES);
   const [e, f, g] = [entry(), entry(), entry()];
   store.add(e, TILL, T0);
   store.add(f, TILL, T0);
   const other = (x: Bytes) => buildBatch(Array.from({ length: 25 }, (_, k) => (k === 3 ? x : new Uint8Array(randomBytes(160)))));
-  chain.external(other(e));
-  chain.external(other(f));
-  await engine.tick(); // both held back, a batch without them goes out
+  chain.external(other(e), OTHER_SET);
+  chain.external(other(f), OTHER_SET);
+  assert.equal((await engine.tick()).held, 2, "both held back, a batch without them goes out");
   chain.mine();
   assert.equal(occurrences(chain, e), 1);
   assert.equal(occurrences(chain, f), 1);
-  assert.equal([...store.entries.values()].filter((x) => x.state === "shadowed").length, 2);
   // The batch carrying f disappears; e's is final.
   chain.landed.splice(1, 1);
   chain.finaliseTo(1);
@@ -476,8 +481,8 @@ test("an entry another batch carries waits for it: gone when that batch is final
   await engine.tick();
   assert.equal(occurrences(chain, f), 1, "f went out once, after its other batch was gone");
   assert.equal(store.entries.size, 0);
-  // An entry whose bytes are final in the stream is refused at the door.
-  chain.external(other(g));
+  // An entry whose bytes are final in the other set's batch is refused at the door.
+  chain.external(other(g), OTHER_SET);
   chain.finalise();
   await engine.tick();
   assert.equal(store.add(g, TILL, T0), "in-stream");

@@ -8,9 +8,9 @@
 // can be compared, and every payload the operator is shown, so the privacy rule can be checked.
 
 import type { Hex } from "viem";
-import { chunkAddress, concat, equal, keccak256, toHex, uintBE, type Bytes } from "../../src/index.ts";
+import { chunkAddress, concat, encodeRecord, equal, fromHex as fromHexBytes, keccak256, toHex, uintBE, type Bytes } from "../../src/index.ts";
 import { accNext } from "../../src/stream.ts";
-import type { BlockTag, StreamPoint, StreamSync } from "../../src/chain/index.ts";
+import { OWN_START, SyncError, foldOwn, type BlockTag, type OwnPoint, type PostersSync, type StreamPoint, type StreamSync } from "../../src/chain/index.ts";
 import type { BlockRef, ChainPort, Fees, PostCall } from "../src/engine.ts";
 import type { SignedTx } from "../src/store.ts";
 
@@ -109,6 +109,13 @@ export class FakeChain implements ChainPort {
   censorPosts = false;
   /** Simulations get no answer while set. */
   simulateFails = false;
+  /** Payloads no source gives, by root (a batch whose places are unknown). */
+  readonly hidden = new Set<Hex>();
+  /** Per tag, how many blocks below it the agreed block of a read is (an operator lagging). */
+  readonly lag: Partial<Record<BlockTag, number>> = {};
+  /** Every read of the poster sets, by tag, in order; and every key a read asked for. */
+  readonly reads: BlockTag[] = [];
+  readonly asked = new Set<string>();
   readonly sent: Sent[] = [];
   readonly refused: Refused[] = [];
   readonly landed: Landed[] = [];
@@ -171,7 +178,7 @@ export class FakeChain implements ChainPort {
       addresses: this.addresses.slice(offset, offset + count),
       baseFee: () => c.baseFee(),
       nonce: (k, at) => c.nonce(offset + k, at),
-      stream: (tag, from) => c.stream(tag, from),
+      posters: (tag, keys, from, fromBlock) => c.posters(tag, keys, from, fromBlock),
       signPost: (k, root, deadline, seq) => c.signPost(offset + k, root, deadline, seq),
       signPostFor: (k, n, call, f) => c.signPostFor(offset + k, n, call, f),
       signCancel: (k, n, f) => c.signCancel(offset + k, n, f),
@@ -270,6 +277,53 @@ export class FakeChain implements ChainPort {
     if (tag === "finalized") return { block: this.blocks[Number(this.finalBlock)]!, batches: this.landed.slice(0, this.finalCount) };
     if (tag === "safe") return { block: this.blocks[Number(this.safeBlock)]!, batches: this.landed.slice(0, this.safeCount) };
     return { block: this.head, batches: [...this.landed] };
+  }
+
+  /**
+   * syncPosters as the library answers it: the given keys' batches only, each key's past its point, at the tag's
+   * block less its lag; "behind-checkpoint" below `fromBlock`, "head-below-checkpoint" for a key with fewer batches
+   * than its point. A point that does not fold over its key's batches is a test's mistake.
+   */
+  async posters(tag: BlockTag, keys: readonly Hex[], from: readonly OwnPoint[], fromBlock: bigint | null): Promise<PostersSync> {
+    this.beat();
+    this.reads.push(tag);
+    for (const k of keys) this.asked.add(k.toLowerCase());
+    const as = this.asOf(tag);
+    const block = this.blocks[Math.max(0, Number(as.block.number) - (this.lag[tag] ?? 0))]!;
+    if (fromBlock !== null && block.number < fromBlock) throw new SyncError("behind-checkpoint", `the ${tag} block is ${block.number}, the points were read at ${fromBlock}`);
+    const all = as.batches.filter((b) => b.blockNumber <= block.number);
+    let acc = new Uint8Array(32) as Bytes;
+    for (const b of all) acc = accNext(acc, b);
+    const posters = keys.map((k, i) => {
+      const start = from[i] ?? OWN_START;
+      const mine = all.map((b, index) => ({ b, index })).filter(({ b }) => toHex(b.poster) === k.toLowerCase());
+      if (mine.length < start.count) throw new SyncError("head-below-checkpoint", `poster ${k} shows ${mine.length} batches, the checkpoint read ${start.count}`);
+      let fp: Bytes = OWN_START.fingerprint;
+      const fold = ({ b, index }: { b: Landed; index: number }) => (fp = foldOwn(fp, index, encodeRecord(b)));
+      mine.slice(0, start.count).forEach(fold);
+      if (!equal(fp, start.fingerprint)) throw new Error(`fake chain: poster ${k}'s point does not fold over its batches`);
+      mine.slice(start.count).forEach(fold);
+      return {
+        poster: fromHexBytes(k),
+        from: start,
+        count: mine.length,
+        fingerprint: fp,
+        batches: mine.slice(start.count).map(({ b, index }) => ({
+          root: b.root,
+          poster: b.poster,
+          time: b.time,
+          blockNumber: b.blockNumber,
+          index,
+          payload: this.hidePayloads || this.hidden.has(toHex(b.root) as Hex) ? null : b.payload,
+        })),
+      };
+    });
+    return {
+      block: { number: block.number, hash: block.hash, time: block.time },
+      head: { count: all.length, acc },
+      posters,
+      latestBlockTimes: [this.head.time, this.head.time],
+    };
   }
 
   async stream(tag: BlockTag, from: StreamPoint): Promise<StreamSync> {
