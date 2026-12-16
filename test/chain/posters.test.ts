@@ -384,3 +384,49 @@ test("a read at the safe block: the lower of the operators' safe blocks, shown a
   // An operator with no safe block at all: an "rpc" failure, never a read at another tag.
   await assert.rejects(read("safe", at("safe", () => null)), failsWith("rpc"));
 });
+
+test("syncPosters from points read at a block: an operator below it is behind, asked nothing more; at or past it, fewer batches is a contradiction", async () => {
+  const { receipts } = await postEach([A, B, A], "from-block");
+  await a.finalise();
+  const first = await syncPosters(ops(), TARGET, [A, B]);
+  const points = first.posters.map((p) => ({ count: p.count, fingerprint: p.fingerprint }));
+  const readAt = first.block.number;
+  const lastA = BigInt(receipts[2].blockNumber);
+  /** An operator whose `tag` block is block n. */
+  const lagTo = (n: bigint, tag = "finalized") =>
+    lying(a.url, async (req, res: unknown, inner) => {
+      if (req.method !== "eth_getBlockByNumber" || req.params[0] !== tag) return res;
+      const got = (await inner.send([{ jsonrpc: "2.0", id: 0, method: "eth_getBlockByNumber", params: ["0x" + n.toString(16), false] }])) as { result: unknown }[];
+      return got[0]!.result;
+    });
+  // Below the block A's last batch is in, A shows one batch fewer than its point: a lag, read with no block, looks
+  // like a contradiction.
+  await assert.rejects(syncPosters(ops(lagTo(lastA - 1n)), TARGET, [A, B], points), failsWith("head-below-checkpoint"));
+  // With the block the points were read at, it is a lag, from either operator and at any tag: nothing asked past
+  // the blocks.
+  for (const tag of ["finalized", "safe", "latest"] as const) {
+    for (const lagging of [0, 1]) {
+      const seen: Req[] = [];
+      const lag = counting(a.url, seen, lagTo(lastA - 1n, tag));
+      const fine = counting(a.url, seen);
+      const read = syncPosters(ops(...((lagging === 0 ? [lag, fine] : [fine, lag]) as [Transport, Transport])), TARGET, [A, B], points, { fromBlock: readAt, blockTag: tag });
+      await assert.rejects(read, (e: unknown) => failsWith("behind-checkpoint")(e) && (e as Error).message.includes(`the ${tag} block both operators show is ${lastA - 1n}`));
+      assert.ok(!seen.some((q) => q.method === "eth_call"), `${tag}: no view asked`);
+    }
+  }
+  // At the block itself the points carry on, and past it.
+  const same = await syncPosters(ops(lagTo(readAt)), TARGET, [A, B], points, { fromBlock: readAt });
+  assert.deepEqual([same.block.number, same.posters.map((p) => p.batches.length)], [readAt, [0, 0]]);
+  await post(a, A, payload("from-block/3"));
+  await a.finalise();
+  const on = await syncPosters(ops(), TARGET, [A, B], points, { fromBlock: readAt });
+  assert.deepEqual(on.posters.map((p) => p.batches.length), [1, 0]);
+  // At or past the block, a poster with fewer batches than its point contradicts it.
+  const beyond = { count: points[0]!.count + 1, fingerprint: points[0]!.fingerprint };
+  await assert.rejects(syncPosters(ops(lagTo(readAt)), TARGET, [A], [beyond], { fromBlock: readAt }), failsWith("head-below-checkpoint"));
+  // A block that is not a block number is refused before anything is asked.
+  const no: Transport = { send: async () => { throw new Error("asked: the misuse was not refused first"); } };
+  for (const bad of [-1n, 5 as unknown as bigint]) {
+    await assert.rejects(syncPosters(operators(a.url, no, no), TARGET, [A], [], { fromBlock: bad }), /^Error: fromBlock must be a block number/);
+  }
+});

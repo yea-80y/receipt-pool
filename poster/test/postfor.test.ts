@@ -52,16 +52,21 @@ test("a batch is postFor of the poster key's Post signature, sent and paid by it
   assert.equal(cancel.data, undefined);
 });
 
-test("the send operator's answers: txpool_status shows a pool unless null or unknown; a simulation is a pass, a named refusal, a revert, or no answer", async () => {
+test("the send operator's answers: each txpool method on its own shows a pool unless null or unknown; a simulation is a pass, a named refusal, a revert, or no answer", async () => {
   let answer: unknown = null;
+  /** A pool method's own answer, over `answer`. */
+  const pools = new Map<string, unknown>();
   let asked: { method: string; params: unknown[] } | null = null;
+  const methods: string[] = [];
   const server = createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
-      asked = (JSON.parse(body) as { method: string; params: unknown[] }[])[0]!;
+      const all = JSON.parse(body) as { method: string; params: unknown[] }[];
+      asked = all[0]!;
+      methods.push(...all.map((m) => m.method));
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify([{ jsonrpc: "2.0", id: 0, ...(answer as object) }]));
+      res.end(JSON.stringify([{ jsonrpc: "2.0", id: 0, ...((pools.get(asked.method) ?? answer) as object) }]));
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -70,13 +75,30 @@ test("the send operator's answers: txpool_status shows a pool unless null or unk
     const url = `http://127.0.0.1:${typeof a === "object" && a ? a.port : 0}`;
     const chain = new RpcChain({ ...CFG, sendUrl: url }, { poster: POSTER, gas: GAS });
     const open = new RpcChain({ ...CFG, sendUrl: url, sendPrivate: true }, { poster: POSTER, gas: GAS });
+    const ALL = ["txpool_status", "txpool_content", "txpool_inspect"];
+    const unknown = { error: { code: -32601, message: "the method does not exist" } };
     answer = { result: { pending: "0x0", queued: "0x0" } };
-    await assert.rejects(chain.checkSendOperator(), /shows its pool/);
+    await assert.rejects(chain.checkSendOperator(), /answers txpool_status, so it shows its pool/);
+    methods.length = 0;
     await open.checkSendOperator();
-    for (const quiet of [{ result: null }, { error: { code: -32601, message: "the method txpool_status does not exist" } }]) {
+    assert.deepEqual(methods, ALL, "a node of our own is asked too, every answer accepted");
+    for (const quiet of [{ result: null }, unknown]) {
       answer = quiet;
+      methods.length = 0;
       await chain.checkSendOperator();
+      assert.deepEqual(methods, ALL, "each asked, one request apiece");
     }
+    // Any one of them alone shows the pool, even an empty one, whatever the other two say.
+    for (const m of ALL) {
+      for (const rest of [unknown, { result: null }]) {
+        answer = rest;
+        pools.clear();
+        pools.set(m, { result: m === "txpool_status" ? { pending: "0x0", queued: "0x0" } : { pending: {}, queued: {} } });
+        await assert.rejects(chain.checkSendOperator(), new RegExp(`answers ${m}, so it shows its pool`));
+        await open.checkSendOperator();
+      }
+    }
+    pools.clear();
     const call = { payload: new Uint8Array(4000), seq: 0, deadline: 1n, sig: new Uint8Array(64) };
     const at = { number: 1n, hash: new Uint8Array(32) };
     const sim = () => chain.simulate(0, call, at, 250_000n);

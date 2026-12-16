@@ -2,17 +2,20 @@
 // whole state rebuilt by replaying it. An entry is on disk before its sender hears back. A batch's 4,000 bytes are on
 // disk (frozen) before any operator is shown them, and every Post signature (seq, deadline) and every transaction
 // (hash and raw bytes, at its gas nonce) before it is simulated or sent: after a crash anywhere the same bytes go out
-// again or are cancelled, never different ones (SPEC §9, Sending).
+// again or are cancelled, never different ones (SPEC §9, Sending). Final batches are taken in per poster key of the
+// two poster sets, each key's point with the finalised block it was read at, so a read below that block is known for
+// a lag and not taken for a contradiction (Fable's round-2 F4).
 
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { BATCH_ENTRIES, entryAt, fromHex, keccak256, toHex, type Bytes } from "../../src/index.ts";
+import { OWN_START, type OwnPoint } from "../../src/chain/index.ts";
 import type { Source } from "./assemble.ts";
 import type { Booking } from "./schedule.ts";
 
 type Hex = `0x${string}`;
 
-export type EntryState = "queued" | "placed" | "shadowed";
+export type EntryState = "queued" | "placed";
 
 export interface LiveEntry {
   hex: Hex;
@@ -23,9 +26,8 @@ export interface LiveEntry {
   source: Source;
   at: number;
   state: EntryState;
-  /** placed: our batch's root. shadowed: the root of the batch that carries its tag, at `index`. */
+  /** placed: our batch's root. */
   root?: Hex;
-  index?: number;
 }
 
 export interface SignedTx {
@@ -84,9 +86,7 @@ type Rec =
   | { t: "dead"; root: Hex; attempts: number; block: string; time: string }
   | { t: "elsewhere"; root: Hex; id: Hex }
   | { t: "apart"; root: Hex }
-  | { t: "shadow"; e: Hex; index: number; root: Hex }
-  | { t: "unshadow"; e: Hex }
-  | { t: "fin"; index: number; root: Hex; ids: Hex[]; acc: Hex; poster: Hex; block: string; time: string }
+  | { t: "fin"; poster: Hex; index: number; root: Hex; ids: Hex[]; count: number; fp: Hex; block: string; time: string; at: string }
   | { t: "booking"; id: string; start: number; count: number; till: Hex; at: number };
 
 /**
@@ -102,23 +102,30 @@ export type AddResult = "stored" | "duplicate" | "in-stream" | "tag-waiting" | "
  */
 export const MAX_OPEN_PER_TAG = 2;
 
-/** Where a poster's last final batch sits. */
-export interface LastBatch {
-  index: number;
-  block: bigint;
-  time: bigint;
+/** A poster key's batches taken in as final. */
+export interface PosterFinal {
+  /** Its point after them: how many, and its fingerprint over them (the stream's accOf, 26 bytes). */
+  count: number;
+  fingerprint: Hex;
+  /** The stream index of the last. */
+  last: number;
+  /** Their block times, in order: a turn's snapshot reads those in its window. */
+  times: bigint[];
 }
 
-/** A final batch as the engine hands it over. */
+/** A final batch of a poster key as the engine hands it over: with that key's point after it. */
 export interface FinalBatch {
+  poster: Hex;
   index: number;
   root: Hex;
   /** The ids (entryId) of its 25 places. */
   ids: Hex[];
-  acc: Hex;
-  poster: Hex;
+  count: number;
+  fingerprint: Hex;
   block: bigint;
   time: bigint;
+  /** The finalised block of the read that proved it. */
+  at: bigint;
 }
 
 const tagOf = (e: Bytes): Hex => toHex(e.slice(0, 32)) as Hex;
@@ -131,8 +138,9 @@ export class Store {
   private readonly byTag = new Map<Hex, Set<Hex>>();
   private readonly byId = new Map<Hex, Hex>();
   /**
-   * Ids of every place of every final batch: those exact bytes never go out again. A tag final under other bytes
-   * blocks nothing: the reader keeps a tag awaited past an entry that fails, so the real one still counts.
+   * Ids of every place of every final batch of either poster set: those exact bytes never go out again. A tag final
+   * under other bytes blocks nothing: the reader keeps a tag awaited past an entry that fails, so the real one still
+   * counts. A batch of any other key is never taken in: a stranger's copy of a waiting entry settles nothing (D19).
    */
   readonly finalIds = new Set<Hex>();
   readonly batches = new Map<Hex, OurBatch>();
@@ -145,12 +153,13 @@ export class Store {
   readonly bookedCount = new Map<string, number>();
   lastBaseWindow: number | null = null;
   readonly bookings: Booking[] = [];
-  /** Each poster address's last final batch (a handful of posters, so a small map). */
-  readonly lastBy = new Map<Hex, LastBatch>();
-  /** Each poster address's number of final batches taken in: with a latest read, a poster key's seq. */
-  readonly countBy = new Map<Hex, number>();
-  /** The stream point every final batch up to has been taken in. */
-  point: { count: number; acc: Hex } = { count: 0, acc: toHex(new Uint8Array(32)) as Hex };
+  /** Per poster key of either set (lowercase), its batches taken in as final. */
+  readonly finals = new Map<Hex, PosterFinal>();
+  /**
+   * The finalised block of the last read that moved a point: every point was read at or below it. Null until one
+   * moved, and then every point but the start carries it.
+   */
+  finalAt: bigint | null = null;
   private fd: number;
 
   private constructor(readonly dir: string) {
@@ -214,7 +223,6 @@ export class Store {
           if (x) {
             x.state = "placed";
             x.root = r.root;
-            delete x.index;
           }
         }
         return;
@@ -263,25 +271,9 @@ export class Store {
         }
         return;
       }
-      case "shadow": {
-        const x = this.entries.get(r.e);
-        if (x && x.state === "queued") {
-          x.state = "shadowed";
-          x.root = r.root;
-          x.index = r.index;
-        }
-        return;
-      }
-      case "unshadow": {
-        const x = this.entries.get(r.e);
-        if (x && x.state === "shadowed") {
-          x.state = "queued";
-          delete x.root;
-          delete x.index;
-        }
-        return;
-      }
       case "fin": {
+        // A journal of a poster that took in every key's batches as one stream: its intake cannot be carried over.
+        if (r.fp === undefined || r.at === undefined) throw new Error("a final batch recorded without its poster's point: a journal of an older poster");
         for (const id of r.ids) this.finalIds.add(id);
         const ours = this.batches.get(r.root);
         if (ours && ours.outcome === "open") {
@@ -292,17 +284,14 @@ export class Store {
           const e = this.byId.get(id);
           if (e) this.forget(e);
         }
-        // An entry held back for a batch at this index that turned out to be another: it goes back.
-        for (const x of this.entries.values()) {
-          if (x.state === "shadowed" && x.index === r.index && x.root !== r.root) {
-            x.state = "queued";
-            delete x.root;
-            delete x.index;
-          }
-        }
-        this.lastBy.set(r.poster, { index: r.index, block: BigInt(r.block), time: BigInt(r.time) });
-        this.countBy.set(r.poster, (this.countBy.get(r.poster) ?? 0) + 1);
-        this.point = { count: r.index + 1, acc: r.acc };
+        const f = this.finals.get(r.poster) ?? { count: 0, fingerprint: toHex(OWN_START.fingerprint) as Hex, last: -1, times: [] };
+        f.count = r.count;
+        f.fingerprint = r.fp;
+        f.last = r.index;
+        f.times.push(BigInt(r.time));
+        this.finals.set(r.poster, f);
+        const at = BigInt(r.at);
+        if (this.finalAt === null || at > this.finalAt) this.finalAt = at;
         return;
       }
       case "booking":
@@ -416,17 +405,31 @@ export class Store {
     for (const id of placeIds(b.payload)) if (this.openIds.get(id) === b.root) this.openIds.delete(id);
   }
 
-  shadow(e: Hex, index: number, root: Hex): void {
-    this.write({ t: "shadow", e, index, root });
-  }
-
-  unshadow(e: Hex): void {
-    this.write({ t: "unshadow", e });
-  }
-
+  /** A final batch of a poster key, the next of that key: its count one more, its index past the last. */
   final(f: FinalBatch): void {
-    if (f.index !== this.point.count) throw new Error(`final batch ${f.index} out of order (at ${this.point.count})`);
-    this.write({ t: "fin", index: f.index, root: f.root, ids: f.ids, acc: f.acc, poster: f.poster, block: f.block.toString(), time: f.time.toString() });
+    const poster = f.poster.toLowerCase() as Hex;
+    const now = this.finals.get(poster);
+    const [count, last] = now ? [now.count, now.last] : [0, -1];
+    if (f.count !== count + 1 || f.index <= last) throw new Error(`final batch ${f.index} of ${poster} out of order (its ${f.count}th, after its ${count}th at ${last})`);
+    if (this.finalAt !== null && f.at < this.finalAt) throw new Error(`final batch ${f.index} read at block ${f.at}, below ${this.finalAt}`);
+    this.write({
+      t: "fin",
+      poster,
+      index: f.index,
+      root: f.root,
+      ids: f.ids,
+      count: f.count,
+      fp: f.fingerprint,
+      block: f.block.toString(),
+      time: f.time.toString(),
+      at: f.at.toString(),
+    });
+  }
+
+  /** Where a poster key's batches start that are not yet taken in: its point, or its start. */
+  pointOf(poster: Hex): OwnPoint {
+    const f = this.finals.get(poster.toLowerCase() as Hex);
+    return f ? { count: f.count, fingerprint: fromHex(f.fingerprint) } : { count: OWN_START.count, fingerprint: OWN_START.fingerprint.slice() };
   }
 
   addBooking(b: Booking, at: number): void {

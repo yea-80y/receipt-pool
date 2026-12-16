@@ -8,9 +8,9 @@
 // can be compared, and every payload the operator is shown, so the privacy rule can be checked.
 
 import type { Hex } from "viem";
-import { chunkAddress, concat, equal, keccak256, toHex, uintBE, type Bytes } from "../../src/index.ts";
+import { chunkAddress, concat, encodeRecord, equal, fromHex as fromHexBytes, keccak256, toHex, uintBE, type Bytes } from "../../src/index.ts";
 import { accNext } from "../../src/stream.ts";
-import type { BlockTag, StreamPoint, StreamSync } from "../../src/chain/index.ts";
+import { OWN_START, SyncError, foldOwn, type BlockTag, type OwnPoint, type PostersSync, type StreamPoint, type StreamSync } from "../../src/chain/index.ts";
 import type { BlockRef, ChainPort, Fees, PostCall } from "../src/engine.ts";
 import type { SignedTx } from "../src/store.ts";
 
@@ -94,6 +94,7 @@ export function fakePostSig(key: number, root: Bytes, deadline: bigint, seq: num
 }
 
 const slotOf = (key: number, nonce: number) => `${key}:${nonce}`;
+const ACC_START = new Uint8Array(32) as Bytes;
 
 export class FakeChain implements ChainPort {
   baseFeeWei = 5_000_000n;
@@ -107,15 +108,28 @@ export class FakeChain implements ChainPort {
   stalled = false;
   /** Posts stay in the pool, unmined, while set (a sequencer or builder that leaves them out); cancels still go. */
   censorPosts = false;
+  /** The same for the posts of these keys only (a stuck main poster beside a standby that lands). */
+  readonly censorKeys = new Set<number>();
   /** Simulations get no answer while set. */
   simulateFails = false;
+  /** Payloads no source gives, by root (a batch whose places are unknown). */
+  readonly hidden = new Set<Hex>();
+  /** Before every read, every block is safe (a safe head that keeps up with the latest). */
+  autoSafe = false;
+  /** Per tag, how many blocks below it the agreed block of a read is (an operator lagging). */
+  readonly lag: Partial<Record<BlockTag, number>> = {};
+  /** Every read of the poster sets, by tag, in order; and every key a read asked for. */
+  readonly reads: BlockTag[] = [];
+  readonly asked = new Set<string>();
   readonly sent: Sent[] = [];
   readonly refused: Refused[] = [];
+  /** Every post a reorg put back in the pool after it had been mined, with the clock (ms) of that reorg. */
+  readonly putBack: { key: number; nonce: number; root: Hex; deadline: bigint; at: number }[] = [];
   readonly landed: Landed[] = [];
   /** Every payload the operator was shown (in a simulation or a broadcast), by root, with each deadline it carried. */
-  readonly shown = new Map<Hex, { payload: Bytes; deadlines: bigint[] }>();
-  /** Called the first time the operator is shown a payload, before the call that shows it does anything else. */
-  onFirstShown: ((root: Hex, payload: Bytes) => void) | null = null;
+  readonly shown = new Map<Hex, { payload: Bytes; key: number; deadlines: bigint[] }>();
+  /** Called the first time the operator is shown a payload, with the key whose post carried it, before anything else. */
+  onFirstShown: ((root: Hex, payload: Bytes, key: number) => void) | null = null;
   /** Per Post (root and deadline), the batches as of the safe head when the operator first saw it. */
   readonly safeCountAtPost = new Map<string, number>();
   finalBlock = 0n;
@@ -171,7 +185,7 @@ export class FakeChain implements ChainPort {
       addresses: this.addresses.slice(offset, offset + count),
       baseFee: () => c.baseFee(),
       nonce: (k, at) => c.nonce(offset + k, at),
-      stream: (tag, from) => c.stream(tag, from),
+      posters: (tag, keys, from, fromBlock) => c.posters(tag, keys, from, fromBlock),
       signPost: (k, root, deadline, seq) => c.signPost(offset + k, root, deadline, seq),
       signPostFor: (k, n, call, f) => c.signPostFor(offset + k, n, call, f),
       signCancel: (k, n, f) => c.signCancel(offset + k, n, f),
@@ -211,7 +225,8 @@ export class FakeChain implements ChainPort {
     for (let progress = true; progress; ) {
       progress = false;
       for (const tx of [...this.mempool.values()].sort((a, b) => a.nonce - b.nonce)) {
-        if (tx.nonce !== this.nonces[tx.key] || tx.fees.maxFeePerGas < this.baseFeeWei || (this.censorPosts && tx.kind === "post")) continue;
+        if (tx.nonce !== this.nonces[tx.key] || tx.fees.maxFeePerGas < this.baseFeeWei) continue;
+        if ((this.censorPosts || this.censorKeys.has(tx.key)) && tx.kind === "post") continue;
         this.mempool.delete(slotOf(tx.key, tx.nonce));
         this.mined.add(tx.hash);
         this.nonces[tx.key]!++;
@@ -272,6 +287,74 @@ export class FakeChain implements ChainPort {
     return { block: this.head, batches: [...this.landed] };
   }
 
+  /**
+   * syncPosters as the library answers it: the given keys' batches only, each key's past its point, at the tag's
+   * block less its lag; "behind-checkpoint" below `fromBlock`, "head-below-checkpoint" for a key with fewer batches
+   * than its point. A point that does not fold over its key's batches is a test's mistake.
+   */
+  async posters(tag: BlockTag, keys: readonly Hex[], from: readonly OwnPoint[], fromBlock: bigint | null): Promise<PostersSync> {
+    this.beat();
+    if (this.autoSafe) this.makeSafe(this.head.number);
+    this.reads.push(tag);
+    for (const k of keys) this.asked.add(k.toLowerCase());
+    const as = this.asOf(tag);
+    const block = this.blocks[Math.max(0, Number(as.block.number) - (this.lag[tag] ?? 0))]!;
+    if (fromBlock !== null && block.number < fromBlock) throw new SyncError("behind-checkpoint", `the ${tag} block is ${block.number}, the points were read at ${fromBlock}`);
+    const all = as.batches.filter((b) => b.blockNumber <= block.number);
+    // Folds are kept per batch with the index and the fold before it, so a long schedule hashes each batch once.
+    let acc = ACC_START;
+    for (const [index, b] of all.entries()) acc = this.cached(this.accs, b, index, acc, () => accNext(acc, b));
+    const posters = keys.map((k, i) => {
+      const start = from[i] ?? OWN_START;
+      const mine = all.map((b, index) => ({ b, index })).filter(({ b }) => this.posterHex(b) === k.toLowerCase());
+      if (mine.length < start.count) throw new SyncError("head-below-checkpoint", `poster ${k} shows ${mine.length} batches, the checkpoint read ${start.count}`);
+      let fp: Bytes = OWN_START.fingerprint;
+      const fold = ({ b, index }: { b: Landed; index: number }) => (fp = this.cached(this.folds, b, index, fp, () => foldOwn(fp, index, encodeRecord(b))));
+      mine.slice(0, start.count).forEach(fold);
+      if (!equal(fp, start.fingerprint)) throw new Error(`fake chain: poster ${k}'s point does not fold over its batches`);
+      mine.slice(start.count).forEach(fold);
+      return {
+        poster: fromHexBytes(k),
+        from: start,
+        count: mine.length,
+        fingerprint: fp,
+        batches: mine.slice(start.count).map(({ b, index }) => ({
+          root: b.root,
+          poster: b.poster,
+          time: b.time,
+          blockNumber: b.blockNumber,
+          index,
+          payload: this.hidePayloads || this.hidden.has(toHex(b.root) as Hex) ? null : b.payload,
+        })),
+      };
+    });
+    return {
+      block: { number: block.number, hash: block.hash, time: block.time },
+      head: { count: all.length, acc },
+      posters,
+      latestBlockTimes: [this.head.time, this.head.time],
+    };
+  }
+
+  private readonly accs = new WeakMap<Landed, { index: number; prev: Bytes; out: Bytes }>();
+  private readonly folds = new WeakMap<Landed, { index: number; prev: Bytes; out: Bytes }>();
+  private readonly hexes = new WeakMap<Landed, string>();
+
+  /** f(prev) for batch b at index, computed once while b sits at that index after that same prev. */
+  private cached(memo: WeakMap<Landed, { index: number; prev: Bytes; out: Bytes }>, b: Landed, index: number, prev: Bytes, f: () => Bytes): Bytes {
+    const c = memo.get(b);
+    if (c && c.index === index && c.prev === prev) return c.out;
+    const out = f();
+    memo.set(b, { index, prev, out });
+    return out;
+  }
+
+  private posterHex(b: Landed): string {
+    let h = this.hexes.get(b);
+    if (h === undefined) this.hexes.set(b, (h = toHex(b.poster)));
+    return h;
+  }
+
   async stream(tag: BlockTag, from: StreamPoint): Promise<StreamSync> {
     this.beat();
     const { block, batches: all } = this.asOf(tag);
@@ -313,12 +396,12 @@ export class FakeChain implements ChainPort {
     return this.signed(key, nonce, "cancel", null, fees);
   }
 
-  private show(call: PostCall): void {
+  private show(key: number, call: PostCall): void {
     const root = toHex(chunkAddress(call.payload)) as Hex;
     let s = this.shown.get(root);
     if (!s) {
-      this.onFirstShown?.(root, call.payload);
-      s = { payload: call.payload, deadlines: [] };
+      this.onFirstShown?.(root, call.payload, key);
+      s = { payload: call.payload, key, deadlines: [] };
       this.shown.set(root, s);
     }
     s.deadlines.push(call.deadline);
@@ -328,7 +411,7 @@ export class FakeChain implements ChainPort {
 
   /** eth_call of a postFor at a block: null when it would land there, else the stream's refusal. */
   async simulate(key: number, call: PostCall, at: BlockRef, _gas: bigint): Promise<string | null> {
-    this.show(call);
+    this.show(key, call);
     if (this.simulateFails) throw new Error("no answer");
     const b = this.canonical(at);
     const root = chunkAddress(call.payload);
@@ -342,7 +425,7 @@ export class FakeChain implements ChainPort {
     const tx = this.byRaw.get(raw);
     if (!tx) return "unknown transaction";
     // The operator has the bytes once they are sent, whatever it then does with them.
-    if (tx.call) this.show(tx.call);
+    if (tx.call) this.show(tx.key, tx.call);
     if (this.dropBroadcasts) return "dropped";
     if (this.mined.has(tx.hash)) return null;
     if (tx.nonce < this.nonces[tx.key]!) return "nonce too low";
@@ -448,7 +531,9 @@ export class FakeChain implements ChainPort {
     for (const b of dropped) {
       for (const tx of b.txs) {
         this.mined.delete(tx.hash);
-        if (reinject) this.mempool.set(slotOf(tx.key, tx.nonce), tx);
+        if (!reinject) continue;
+        this.mempool.set(slotOf(tx.key, tx.nonce), tx);
+        if (tx.call) this.putBack.push({ key: tx.key, nonce: tx.nonce, root: toHex(chunkAddress(tx.call.payload)) as Hex, deadline: tx.call.deadline, at: this.clock() });
       }
     }
     while (this.landed.length && this.landed.at(-1)!.blockNumber > keep) this.landed.pop();

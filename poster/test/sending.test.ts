@@ -1,6 +1,7 @@
 // The sending rules (SPEC §9, Sending), one at a time on the fake chain: seq from the stream, one unlanded post a
 // key, a sent payload frozen until it is dead and one of its entries landed in another batch of either poster set,
-// a cancel at the margin, a simulation before every send, the freshness veto, and a restart at any point.
+// a cancel at the margin, a simulation before every send, the freshness veto, and a restart at any point. Every
+// post goes out under a turn (§9, Turns): a main's first in a window has deadline W + L/2 - 1, here 298 s after T0.
 
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
@@ -10,15 +11,16 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { buildBatch, chunkAddress, entryAt, equal, fromHex, toHex, type Bytes } from "../../src/index.ts";
 import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, payloadIds, raise, type EngineConfig } from "../src/engine.ts";
-import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
+import { DEFAULT_SCHEDULE, makeBooking, slotId, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
 import { FakeChain, STRANGER, TILL, TILLS, posterAddress } from "./fake-chain.ts";
 
 type Hex = `0x${string}`;
 const W = 600;
-const T0 = 1000 * W * 1000 + 1000;
+const T0 = 1000 * W * 1000 + 1000; // 1 s into window 1000
 const T0S = BigInt(T0 / 1000);
 const OTHER = posterAddress(9); // a key of the other poster set
+const OTHER_HEX = toHex(OTHER) as Hex;
 const CFG: EngineConfig = { schedule: DEFAULT_SCHEDULE, priorityFeeWei: 1_000_000n, gasLimit: 250_000n, ...SEND_DEFAULTS, marginSeconds: 30, ...ROLE_DEFAULTS, tills: TILLS };
 
 const dirs: string[] = [];
@@ -36,6 +38,8 @@ async function setup(keys = 1, cfg: Partial<EngineConfig> = {}) {
   let engine = new Engine(store, chain, full, () => clock.t);
   await engine.init();
   const advance = (s: number) => (clock.t += s * 1000);
+  /** The clock at `s` seconds into window 1000 + w. */
+  const at = (w: number, s: number) => (clock.t = ((1000 + w) * W + s) * 1000);
   const restart = async () => {
     store.close();
     store = Store.open(d);
@@ -46,6 +50,7 @@ async function setup(keys = 1, cfg: Partial<EngineConfig> = {}) {
     chain,
     clock,
     advance,
+    at,
     restart,
     get store() {
       return store;
@@ -62,8 +67,14 @@ const occurrences = (chain: FakeChain, e: Bytes) =>
   chain.landed.reduce((n, b) => n + Array.from({ length: 25 }, (_, k) => k).filter((k) => equal(entryAt(b.payload, k), e)).length, 0);
 const carrying = (e: Bytes) => buildBatch(Array.from({ length: 25 }, (_, k) => (k === 4 ? e : filler())));
 const hexOf = (e: Bytes) => toHex(e) as Hex;
+/** A booking made an hour before `start`, of `items` booked batches; returns the slot ids of its items. */
+function book(store: Store, start: bigint, items: number): string[] {
+  const b = makeBooking(Number(start) - 3600, Number(start), 18 * items, TILL) as Booking;
+  store.addBooking(b, T0);
+  return Array.from({ length: items }, (_, item) => slotId({ kind: "booked", booking: b.id, item, dueAt: 0 }));
+}
 
-test("the sending settings are refused unless whole seconds: a margin above 0, a deadline above the margin", () => {
+test("the settings are refused unless whole seconds, a margin under half a window, a role with the keys it needs", () => {
   const d = mkdtempSync(join(tmpdir(), "rp-send-"));
   dirs.push(d);
   const store = Store.open(d);
@@ -72,33 +83,41 @@ test("the sending settings are refused unless whole seconds: a margin above 0, a
   assert.throws(make({ marginSeconds: undefined as unknown as number }), /marginSeconds: required/);
   assert.throws(make({ marginSeconds: 0 }), /marginSeconds: required/);
   assert.throws(make({ marginSeconds: 1.5 }), /marginSeconds: required/);
-  assert.throws(make({ deadlineSeconds: 30 }), /deadlineSeconds/);
-  assert.doesNotThrow(make({ deadlineSeconds: 31 }));
-  assert.doesNotThrow(make({ marginSeconds: 1, deadlineSeconds: 2, freshnessSeconds: 0, stuckSeconds: 1, resendSeconds: 1 }));
+  assert.throws(make({ marginSeconds: 300 }), /below half the window/, "each half keeps a second to send in");
+  assert.doesNotThrow(make({ marginSeconds: 299 }));
+  assert.throws(make({ schedule: { ...DEFAULT_SCHEDULE, windowSeconds: 601 } }), /positive even/);
+  assert.doesNotThrow(make({ marginSeconds: 1, freshnessSeconds: 0, stuckSeconds: 1, resendSeconds: 1 }));
   assert.throws(make({ freshnessSeconds: -1 }), /freshnessSeconds/);
   assert.throws(make({ stuckSeconds: 0 }), /stuckSeconds/);
   assert.throws(make({ resendSeconds: 0 }), /resendSeconds/);
+  assert.throws(make({ role: "backup" as "main" }), /role backup/);
+  assert.throws(make({ role: "standby" }), /a standby takes its turns from the main's batches/);
+  assert.doesNotThrow(make({ role: "standby", otherKeys: [OTHER_HEX] }));
+  assert.throws(make({ otherKeys: [toHex(posterAddress(0)) as Hex] }), /share no key/, "one of our own");
+  assert.throws(make({ otherKeys: [OTHER_HEX, OTHER_HEX.replace("0a", "0A") as Hex] }), /share no key/, "listed twice, in any case");
+  assert.throws(make({ otherKeys: ["0x12"] }), /not an address/);
   store.close();
 });
 
 test("seq is the poster key's count in the stream; no second Post is signed for a key while its post is unlanded", async () => {
-  const p = await setup(1, { deadlineSeconds: 10_000 });
+  const p = await setup(1);
+  const [item] = book(p.store, T0S + 2n, 1);
   p.chain.censorPosts = true;
   assert.deepEqual((await p.engine.tick()).posted, ["w:1000"]);
-  p.advance(W);
+  p.at(0, 3);
   const busy = await p.engine.tick();
-  assert.deepEqual(busy.skipped, ["w:1001"], "the only key has a post neither landed nor dead");
+  assert.deepEqual(busy.skipped, [item], "the only key has a post neither landed nor dead");
   assert.equal(p.chain.shown.size, 1, "no second batch was even shown to the operator");
   p.chain.censorPosts = false;
   p.chain.mine(); // landed at the latest block, not final
-  p.advance(1);
-  const next = await p.engine.tick();
-  assert.deepEqual(next.posted, ["w:1001"], "landed: the key is free again before finality");
+  p.at(0, 4);
+  assert.deepEqual((await p.engine.tick()).posted, [item], "landed: the key is free again before finality");
   const [a, b] = [...p.store.batches.values()];
   assert.deepEqual([a!.attempts[0]!.seq, b!.attempts[0]!.seq], [0, 1]);
   p.chain.mine();
   p.chain.finalise();
-  p.advance(W);
+  p.at(1, 1);
+  p.chain.makeSafe();
   await p.engine.tick();
   p.chain.mine();
   assert.deepEqual(p.chain.landed.map((l) => p.chain.countOf(0, l.blockNumber)), [1, 2, 3]);
@@ -106,13 +125,13 @@ test("seq is the poster key's count in the stream; no second Post is signed for 
 });
 
 test("a dead batch is taken apart only once one of its entries landed in a batch of either poster set", async () => {
-  const p = await setup(1, { deadlineSeconds: 60, otherKeys: [toHex(OTHER) as Hex], handoverQuietBlocks: 0n });
+  const p = await setup(1, { otherKeys: [OTHER_HEX] });
   const es = Array.from({ length: 4 }, entry);
   for (const e of es) p.store.add(e, TILL, T0);
   p.chain.censorPosts = true;
   await p.engine.tick();
   const [x] = p.store.openBatches();
-  p.advance(31);
+  p.at(0, 270);
   assert.equal((await p.engine.tick()).cancelled.length, 1);
   p.chain.mine();
   // The other set lands one of its entries while it is not yet dead (the deadline not past at a safe block).
@@ -121,15 +140,17 @@ test("a dead batch is taken apart only once one of its entries landed in a batch
   const early = await p.engine.tick();
   assert.deepEqual([early.dead, early.requeued], [[], []]);
   assert.equal(x!.elsewhere !== null, true, "seen, and remembered");
-  p.advance(40);
+  p.at(0, 300);
   p.chain.makeSafe();
   const dead = await p.engine.tick();
   assert.deepEqual([dead.dead, dead.requeued, dead.resigned], [[x!.root], [x!.root], []]);
-  assert.deepEqual(new Set(p.store.queued().map((q) => q.hex)), new Set(es.slice(1).map(hexOf)), "its other entries wait again");
-  // Out again in new batches with new filler, once the other side has been passed.
+  assert.deepEqual(new Set(p.store.queued().map((q) => q.hex)), new Set(es.map(hexOf)), "its entries wait again");
+  assert.equal(dead.held, 1, "the one the other set carries is held for its batch");
+  // Out again in new batches with new filler.
   p.chain.censorPosts = false;
-  for (let w = 0; w < 4; w++) {
-    p.advance(W);
+  for (let w = 1; w <= 4; w++) {
+    p.at(w, 1);
+    p.chain.makeSafe();
     await p.engine.tick();
     p.chain.mine();
     p.chain.finalise();
@@ -140,22 +161,58 @@ test("a dead batch is taken apart only once one of its entries landed in a batch
   assert.deepEqual(p.chain.refused, []);
 });
 
-test("an entry of a dead batch landed by a poster outside both sets takes nothing apart: the same bytes go out again", async () => {
-  const p = await setup(1, { deadlineSeconds: 60 });
+test("an entry of a dead batch final in the other set's batch, never seen at a safe block first, takes it apart all the same", async () => {
+  const p = await setup(1, { otherKeys: [OTHER_HEX] });
   const es = Array.from({ length: 4 }, entry);
   for (const e of es) p.store.add(e, TILL, T0);
   p.chain.censorPosts = true;
   await p.engine.tick();
   const [x] = p.store.openBatches();
-  p.advance(31);
+  p.at(0, 270);
+  await p.engine.tick();
+  p.chain.mine();
+  // Between two ticks the other set lands one of its entries and that batch goes final: the next read takes it in
+  // as final, and the safe read, past the points, no longer holds it.
+  p.chain.external(carrying(es[0]!), OTHER);
+  p.chain.finalise();
+  p.at(0, 300);
+  p.chain.makeSafe();
+  const dead = await p.engine.tick();
+  assert.deepEqual([dead.finalised, dead.dead, dead.requeued], [1, [x!.root], [x!.root]]);
+  p.chain.censorPosts = false;
+  for (let w = 1; w <= 4; w++) {
+    p.at(w, 1);
+    p.chain.makeSafe();
+    await p.engine.tick();
+    p.chain.mine();
+    p.chain.finalise();
+  }
+  await p.engine.tick();
+  for (const e of es) assert.equal(occurrences(p.chain, e), 1, "once in the batches of the two sets");
+  assert.equal(p.store.entries.size, 0);
+});
+
+test("an entry of a dead batch landed by a poster outside both sets takes nothing apart: the same bytes go out again at the key's next turn", async () => {
+  const p = await setup(1);
+  const es = Array.from({ length: 4 }, entry);
+  for (const e of es) p.store.add(e, TILL, T0);
+  p.chain.censorPosts = true;
+  await p.engine.tick();
+  const [x] = p.store.openBatches();
+  p.at(0, 270);
   await p.engine.tick();
   p.chain.mine();
   p.chain.external(carrying(es[0]!), STRANGER);
-  p.advance(40);
+  p.at(0, 300);
   p.chain.makeSafe();
   const r = await p.engine.tick();
-  assert.deepEqual([r.dead, r.requeued, r.resigned], [[x!.root], [], [x!.root]]);
+  assert.deepEqual([r.dead, r.requeued, r.resigned, r.turn], [[x!.root], [], [], null], "dead in a second half the main does not hold: no turn");
   assert.equal(x!.elsewhere, null);
+  p.at(1, 1);
+  p.chain.makeSafe();
+  const next = await p.engine.tick();
+  assert.deepEqual([next.resigned, next.posted, next.skipped], [[x!.root], [], ["w:1001"]], "its key's next turn, before the window's own slot");
+  assert.equal(x!.attempts[1]!.deadline, T0S + 600n + 298n, "the turn's deadline");
   assert.equal(p.chain.shown.size, 1, "only ever these 4,000 bytes");
 });
 
@@ -167,21 +224,22 @@ test("a cancelled post landed by a third party after its cancel is final, before
   await p.engine.tick();
   const [x] = p.store.openBatches();
   const signed = x!.attempts[0]!.txs[0]!.raw;
-  p.advance(600 - 29);
+  p.at(0, 270);
   assert.equal((await p.engine.tick()).cancelled.length, 1);
   p.chain.mine();
   p.chain.finalise(); // the cancel is final: gas nonce 0 spent, the root not in the stream
-  p.advance(5);
+  p.at(0, 275);
   const before = await p.engine.tick();
   assert.deepEqual([before.dead, before.requeued, before.resigned, before.retired], [[], [], [], []], "a spent nonce revokes nothing: the signed post is good until its deadline");
   assert.equal(p.store.queued().length, 0);
   p.chain.frontRun(signed); // anyone who saw it sends it, still before the deadline
   p.chain.finalise();
-  p.advance(100);
+  p.at(0, 375);
   p.chain.finalise();
   const after = await p.engine.tick();
   assert.deepEqual([after.dead, after.requeued, after.resigned], [[], [], []]);
-  p.advance(W);
+  p.at(1, 1);
+  p.chain.makeSafe();
   await p.engine.tick();
   p.chain.mine();
   p.chain.finalise();
@@ -201,35 +259,37 @@ test("a third party lands our pending post first: ours is replaced by a cancel, 
     const [x] = p.store.openBatches();
     p.chain.frontRun(x!.attempts[0]!.txs[0]!.raw);
     if (final) p.chain.finalise(); // taken in as final this tick: no longer in the latest read
-    p.advance(1);
+    p.at(0, 2);
     const r = await p.engine.tick();
     assert.deepEqual(r.cancelled, [x!.root], "our copy would be refused BadSeq: replaced at once, not at the margin");
-    p.advance(W);
+    p.at(1, 1);
+    p.chain.makeSafe();
     const held = await p.engine.tick();
     assert.deepEqual([held.posted, held.skipped], [[], ["w:1001"]], "its batch landed, but no new post queues behind an unmined cancel");
     p.chain.censorPosts = false;
     p.chain.mine();
     assert.deepEqual(p.chain.refused, []);
-    p.advance(1);
+    p.at(1, 2);
     assert.deepEqual((await p.engine.tick()).posted, ["w:1001"]);
   }
 });
 
 test("a post behind a cancel that a reorg unlanded is cancelled too: it would follow it into BadSeq", async () => {
-  const p = await setup(1, { deadlineSeconds: 700 });
+  const p = await setup(1);
   p.store.add(entry(), TILL, T0);
+  const [item] = book(p.store, T0S + 2n, 1);
   p.chain.censorPosts = true;
   await p.engine.tick();
   const [x1] = p.store.openBatches();
   p.chain.frontRun(x1!.attempts[0]!.txs[0]!.raw); // a third party lands it
-  p.advance(1);
+  p.at(0, 2);
   assert.deepEqual((await p.engine.tick()).cancelled, [x1!.root]);
   p.chain.mine(); // our cancel, at nonce 0
-  p.advance(W);
-  assert.deepEqual((await p.engine.tick()).posted, ["w:1001"], "landed, every nonce spent: the key is free");
+  p.at(0, 3);
+  assert.deepEqual((await p.engine.tick()).posted, [item], "landed, every nonce spent: the key is free");
   const x2 = p.store.openBatches().find((b) => b.root !== x1!.root)!;
   assert.equal(x2.attempts[0]!.seq, 1);
-  // Every block since is replaced: the third party's batch is gone, our cancel back in the pool, not mined.
+  // Every block since the safe one is replaced: the third party's batch is gone, our cancel back in the pool.
   p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.safeBlock), true);
   p.chain.simulateFails = true; // cancelled by the rule, not by a simulation's BadSeq
   const r = await p.engine.tick();
@@ -242,42 +302,51 @@ test("a post behind a cancel that a reorg unlanded is cancelled too: it would fo
 });
 
 test("rule 3: after its post is cancelled, a key takes no new batch until that batch is dead (its Post is good till then)", async () => {
-  const p = await setup(1, { deadlineSeconds: 700 });
+  const p = await setup(1);
   p.store.add(entry(), TILL, T0);
-  p.chain.censorPosts = true;
+  // 13 booked items an hour: the first 2 s after the window's base slot, the second 276 s after that.
+  const [first, second] = book(p.store, T0S + 2n, 13);
   await p.engine.tick();
-  const [x] = p.store.openBatches();
-  p.advance(671);
+  p.chain.mine(); // the window's base batch lands in its first half: the main holds the window
+  p.store.add(entry(), TILL, T0);
+  p.at(0, 3);
+  p.chain.censorPosts = true;
+  assert.deepEqual((await p.engine.tick()).posted, [first]);
+  const x = p.store.batches.get([...p.store.batches.keys()][1]!)!;
+  p.at(0, 270);
   assert.equal((await p.engine.tick()).cancelled.length, 1);
   p.chain.mine();
-  p.advance(1);
+  p.at(0, 280);
+  p.chain.makeSafe();
   const r = await p.engine.tick();
-  assert.deepEqual([r.posted, r.skipped], [[], ["w:1001"]], "a new Post at the same seq could be refused BadSeq if the old one lands");
-  p.advance(30);
+  assert.deepEqual([r.turn?.deadline, r.posted, r.skipped], [T0S + 598n, [], [second]], "a new Post at the same seq could be refused BadSeq if the old one lands");
+  p.at(0, 300);
   p.chain.makeSafe();
   const d = await p.engine.tick();
-  assert.deepEqual([d.dead, d.resigned, d.posted], [[x!.root], [x!.root], []], "dead: the same bytes first, the window after");
+  assert.deepEqual([d.dead, d.resigned, d.posted], [[x.root], [x.root], []], "dead: the same bytes first, in the second half the main holds");
 });
 
 test("dead only once a safe block is timed past every deadline the batch was signed with: one at the deadline is not enough", async () => {
-  const p = await setup(1, { deadlineSeconds: 60 });
+  const p = await setup(1);
   p.store.add(entry(), TILL, T0);
   p.chain.censorPosts = true;
   await p.engine.tick();
   const [x] = p.store.openBatches();
-  assert.equal(x!.attempts[0]!.deadline, T0S + 60n);
-  p.advance(31);
+  assert.equal(x!.attempts[0]!.deadline, T0S + 298n, "W + L/2 - 1");
+  p.at(0, 270);
   assert.equal((await p.engine.tick()).cancelled.length, 1);
   p.chain.mine();
-  p.advance(29);
+  p.at(0, 299);
   p.chain.makeSafe();
-  assert.equal(p.chain.asOf("safe").block.time, T0S + 60n);
+  assert.equal(p.chain.asOf("safe").block.time, T0S + 298n);
   assert.deepEqual((await p.engine.tick()).dead, [], "a block timed at the deadline may still carry it");
-  p.advance(1);
+  p.at(0, 300);
   p.chain.makeSafe();
-  const r = await p.engine.tick();
-  assert.deepEqual([r.dead, r.resigned], [[x!.root], [x!.root]]);
-  p.advance(1);
+  assert.deepEqual((await p.engine.tick()).dead, [x!.root]);
+  p.at(1, 1);
+  p.chain.makeSafe();
+  assert.deepEqual((await p.engine.tick()).resigned, [x!.root]);
+  p.at(1, 2);
   p.chain.makeSafe();
   assert.deepEqual((await p.engine.tick()).dead, [], "its first deadline is past, its second is not");
 });
@@ -287,15 +356,15 @@ test("the margin's edge: a post is kept while the latest block's time plus the m
   p.store.add(entry(), TILL, T0);
   p.chain.censorPosts = true;
   await p.engine.tick();
-  p.advance(570);
+  p.at(0, 269);
   assert.deepEqual((await p.engine.tick()).cancelled, []);
   assert.equal(p.chain.pooled(0, 0)!.kind, "post");
   p.chain.dropBroadcasts = true; // the cancel is lost on the way
-  p.advance(1);
+  p.at(0, 270);
   assert.equal((await p.engine.tick()).cancelled.length, 1);
   assert.equal(p.chain.pooled(0, 0)!.kind, "post");
   p.chain.dropBroadcasts = false;
-  p.advance(1);
+  p.at(0, 271);
   await p.engine.tick();
   assert.equal(p.chain.pooled(0, 0)!.kind, "cancel", "a cancel goes again every tick, not every resend period");
 });
@@ -331,18 +400,19 @@ test("every send is simulated first: a refused simulation is never broadcast and
 });
 
 test("a pending post whose simulation is refused when sent again is cancelled, with every post of its key behind it", async () => {
-  const p = await setup(1, { deadlineSeconds: 700 });
+  const p = await setup(1);
   p.store.add(entry(), TILL, T0);
+  book(p.store, T0S + 2n, 1);
   await p.engine.tick();
   p.chain.mine(); // the first lands at the latest block
-  p.advance(W);
+  p.at(0, 3);
   p.chain.censorPosts = true;
   await p.engine.tick();
   const [x1, x2] = p.store.openBatches();
   // The block that carried the first is replaced; it is back in the pool, so the key has two posts pending.
   p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.landed[0]!.blockNumber) + 1, true);
   p.chain.simulate = async () => "BadSeq"; // stands for any refusal the stream would give it now
-  p.advance(1);
+  p.at(0, 40); // the first is due to be sent again
   const r = await p.engine.tick();
   assert.deepEqual(r.cancelled, [x2!.root, x1!.root]);
   assert.deepEqual([p.chain.pooled(0, 0)!.kind, p.chain.pooled(0, 1)!.kind], ["cancel", "cancel"]);
@@ -361,7 +431,7 @@ test("the freshness veto: nothing is sent while the machine's clock is more than
   const ok = await p.engine.tick();
   assert.deepEqual(ok.posted, ["w:1000"]);
   const [x] = p.store.openBatches();
-  assert.equal(x!.attempts[0]!.deadline, T0S + 600n, "the latest block's time plus deadlineSeconds, not the clock's");
+  assert.equal(x!.attempts[0]!.deadline, T0S + 298n, "the turn's, from the blocks' times, not the clock's");
 });
 
 test("the freshness veto either way: a clock 11 s behind the latest block sends nothing either", async () => {
@@ -377,7 +447,7 @@ test("the freshness veto either way: a clock 11 s behind the latest block sends 
 });
 
 test("under the freshness veto nothing is raised, sent again or signed again; a cancel at the margin still goes", async () => {
-  const p = await setup(1, { deadlineSeconds: 100 });
+  const p = await setup(1);
   p.store.add(entry(), TILL, T0);
   p.chain.censorPosts = true;
   await p.engine.tick();
@@ -394,29 +464,37 @@ test("under the freshness veto nothing is raised, sent again or signed again; a 
   assert.deepEqual([held.vetoed, held.raised, held.unsimulated], [true, [], 0]);
   assert.deepEqual(p.chain.pooled(0, 0)!.fees, orig);
   assert.equal(p.chain.sent.length, 1);
-  ahead(45); // the latest block at T0 + 76: past the margin
+  ahead(240); // the latest block at T0 + 271: past the margin
   assert.deepEqual((await p.engine.tick()).cancelled, [x!.root]);
   assert.equal(p.chain.pooled(0, 0)!.kind, "cancel");
   p.chain.mine();
   ahead(30);
-  p.chain.makeSafe(); // safe at T0 + 106, past the deadline
+  p.chain.makeSafe(); // safe at T0 + 301, past the deadline
   const dead = await p.engine.tick();
   assert.deepEqual([dead.vetoed, dead.dead, dead.resigned], [true, [x!.root], []], "dead, but no new Post under the veto");
+  // The next window's first half: a turn, the key free, the clock 11 s behind the chain. Still no new Post.
+  p.at(1, 12);
+  p.chain.mineEmpty(1);
+  p.chain.makeSafe();
+  p.advance(-11);
+  const turned = await p.engine.tick();
+  assert.deepEqual([turned.vetoed, turned.turn?.deadline, turned.resigned, turned.posted], [true, T0S + 600n + 298n, [], []]);
   assert.equal(p.chain.shown.get(x!.root)!.deadlines.length, 2, "the first Post's simulation and broadcast only");
-  p.advance(11);
+  p.at(1, 13);
+  p.chain.makeSafe();
   const after = await p.engine.tick();
-  assert.deepEqual([after.dead, after.resigned], [[], [x!.root]], "found dead once");
+  assert.deepEqual([after.vetoed, after.dead, after.resigned], [false, [], [x!.root]], "found dead once");
 });
 
 test("a dead batch with no entry left waiting is retired: never sent again", async () => {
-  const p = await setup(1, { deadlineSeconds: 60 });
+  const p = await setup(1);
   p.chain.censorPosts = true;
   await p.engine.tick(); // filler only: the queue is empty
   const [x] = p.store.openBatches();
-  p.advance(31);
+  p.at(0, 270);
   await p.engine.tick();
   p.chain.mine();
-  p.advance(30);
+  p.at(0, 300);
   p.chain.makeSafe();
   const r = await p.engine.tick();
   assert.deepEqual([r.dead, r.retired, r.resigned], [[x!.root], [x!.root], []]);
@@ -499,7 +577,8 @@ test("the journal refuses: an attempt off the key's next nonce or on a batch not
   assert.throws(() => p.store.freeze({ root: x!.root, slot: "w:1", payload: x!.payload, entries: [], key: 0, at: 0 }), /already frozen/);
   p.chain.mine();
   p.chain.finalise();
-  p.advance(W);
+  p.at(1, 1);
+  p.chain.makeSafe();
   await p.engine.tick(); // w:1001, on key 1
   assert.equal(x!.outcome, "final");
   assert.equal(p.store.openBatchWith(payloadIds(fromHex(x!.payload))[0]!), null, "a final batch's places are closed");
@@ -509,34 +588,36 @@ test("the journal refuses: an attempt off the key's next nonce or on a batch not
 });
 
 test("a dead booked batch taken apart gives its slot back: a booking is never dropped", async () => {
-  const p = await setup(4, { deadlineSeconds: 60, otherKeys: [toHex(OTHER) as Hex], handoverQuietBlocks: 0n });
+  const p = await setup(4, { otherKeys: [OTHER_HEX] });
   const now = Math.floor(T0 / 1000);
   const b = makeBooking(now, now + 3600, 18, TILL) as Booking;
   p.store.addBooking(b, T0);
   await p.engine.tick();
   p.chain.mine();
   p.chain.finalise();
-  p.advance(3600);
+  p.at(6, 1);
   const es = Array.from({ length: 30 }, entry);
   for (const e of es) p.store.add(e, TILL, T0);
   p.chain.censorPosts = true;
+  p.chain.makeSafe();
   assert.ok((await p.engine.tick()).posted.includes(`b:${b.id}:0`));
   const y = [...p.store.batches.values()].find((x) => x.slot === `b:${b.id}:0`)!;
-  p.advance(31);
+  p.at(6, 270);
   assert.equal((await p.engine.tick()).cancelled.length, 2);
   p.chain.mine();
   p.chain.external(carrying(fromHex(y.entries[0]!)), OTHER);
-  p.advance(40);
+  p.at(6, 300);
   p.chain.makeSafe();
   const r = await p.engine.tick();
   assert.deepEqual(r.requeued, [y.root]);
   assert.equal(p.store.bookedCount.get(b.id), 0, "its slot given back");
   assert.equal(p.store.placedSlots.has(y.slot), false);
-  // Here the other set posted after the slot was due, so the slot is its to post (§9 handover); the entries go out
-  // in our base batches.
+  // Here the other set posted after the slot was due, so the slot was its to post; the entries go out in our base
+  // batches.
   p.chain.censorPosts = false;
-  for (let w = 0; w < 3; w++) {
-    p.advance(W);
+  for (let w = 7; w <= 9; w++) {
+    p.at(w, 1);
+    p.chain.makeSafe();
     await p.engine.tick();
     p.chain.mine();
     p.chain.finalise();
@@ -548,20 +629,21 @@ test("a dead booked batch taken apart gives its slot back: a booking is never dr
 
 test("a reorg of the unsafe head unlands a post with a later one of its key behind it: re-sent in time, or both cancelled, the later first", async () => {
   for (const late of [false, true]) {
-    const p = await setup(1, { deadlineSeconds: 700 });
+    const p = await setup(1);
     p.store.add(entry(), TILL, T0);
+    const [item] = book(p.store, T0S + 2n, 1);
     await p.engine.tick();
     p.chain.mine(); // the first lands at the latest block
     p.store.add(entry(), TILL, T0);
-    p.advance(W);
+    p.at(0, 3);
     p.chain.censorPosts = true;
-    assert.deepEqual((await p.engine.tick()).posted, ["w:1001"], "the key is free: its post landed");
+    assert.deepEqual((await p.engine.tick()).posted, [item], "the key is free: its post landed");
     const [x1, x2] = p.store.openBatches();
     assert.equal(x2!.attempts[0]!.seq, 1);
     // The block that carried the first is replaced, the post gone from every pool.
     p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.landed[0]!.blockNumber) + 1, false);
     p.chain.forget(x1!.attempts[0]!.txs[0]!.hash);
-    if (late) p.advance(71); // the first is now past its margin (deadline T0 + 700)
+    p.at(0, late ? 270 : 40); // late: the first is past its margin (deadline T0 + 298); else due to be sent again
     p.chain.censorPosts = false;
     // No simulation answers this tick: the later post is cancelled by the rule, not by a simulation's BadSeq.
     if (late) p.chain.simulateFails = true;
@@ -578,7 +660,7 @@ test("a reorg of the unsafe head unlands a post with a later one of its key behi
     assert.deepEqual(p.chain.refused, [], late ? "both cancelled" : "both land, in order");
     assert.equal(p.chain.landed.length, late ? 0 : 2);
     if (late) {
-      p.advance(700); // past both deadlines
+      p.at(1, 1); // past both deadlines
       p.chain.makeSafe();
       const d = await p.engine.tick();
       assert.deepEqual([d.dead, d.resigned], [[x1!.root, x2!.root], [x1!.root]], "both dead: the older goes out again first");
@@ -587,27 +669,32 @@ test("a reorg of the unsafe head unlands a post with a later one of its key behi
 });
 
 test("while filler only, a dead batch holding real entries waits; its key posts filler meanwhile, and signs it again after", async () => {
-  const p = await setup(1, { deadlineSeconds: 60, otherKeys: [toHex(OTHER) as Hex], handoverQuietBlocks: 0n });
+  const p = await setup(1, { otherKeys: [OTHER_HEX] });
   p.store.add(entry(), TILL, T0);
   p.chain.censorPosts = true;
   await p.engine.tick();
   const [x] = p.store.openBatches();
-  p.advance(31);
+  p.at(0, 270);
   await p.engine.tick();
   p.chain.mine();
-  p.chain.external(carrying(filler()), OTHER); // the other set posts: filler only until one of ours lands after it
-  p.advance(30);
+  // A batch of the other set whose payload no source gives: it may carry the dead batch's entries.
+  const theirs = carrying(filler());
+  p.chain.external(theirs, OTHER);
+  p.chain.hidden.add(toHex(chunkAddress(theirs)) as Hex);
+  p.at(0, 300);
   p.chain.makeSafe();
   const d = await p.engine.tick();
   assert.deepEqual([d.filler, d.dead, d.resigned], [true, [x!.root], []]);
   p.chain.censorPosts = false;
-  p.advance(W);
+  p.at(1, 1);
+  p.chain.makeSafe();
   const f = await p.engine.tick();
   assert.deepEqual([f.posted, f.resigned], [["w:1001"], []], "the key is not held by the dead batch");
   const y = p.store.openBatches().find((b) => b.root !== x!.root)!;
   assert.deepEqual(y.entries, [], "filler only");
   p.chain.mine();
-  p.advance(1);
+  p.chain.hidden.clear();
+  p.at(1, 2);
   const after = await p.engine.tick();
   assert.deepEqual([after.filler, after.resigned], [false, [x!.root]]);
 });
@@ -617,7 +704,7 @@ test("a cancel pays at least the configured tip, even over a post signed under a
   p.store.add(entry(), TILL, T0);
   p.chain.censorPosts = true;
   await p.engine.tick();
-  p.advance(571);
+  p.at(0, 272);
   const higher = new Engine(p.store, p.chain, { ...CFG, priorityFeeWei: 5_000_000n }, () => p.clock.t);
   await higher.init();
   assert.equal((await higher.tick()).cancelled.length, 1);
@@ -629,7 +716,7 @@ test("a cancel the market passed is re-priced; a frozen batch never sent before 
   p.store.add(entry(), TILL, T0);
   p.chain.censorPosts = true;
   await p.engine.tick();
-  p.advance(600 - 29);
+  p.at(0, 270);
   await p.engine.tick();
   const first = p.chain.pooled(0, 0)!;
   assert.equal(first.kind, "cancel");
@@ -669,7 +756,7 @@ test("restart: a cancel journaled but lost is sent again; a gas key that sent wh
   p.store.add(entry(), TILL, T0);
   p.chain.censorPosts = true;
   await p.engine.tick();
-  p.advance(600 - 29);
+  p.at(0, 270);
   p.chain.dropBroadcasts = true;
   assert.equal((await p.engine.tick()).cancelled.length, 1);
   p.chain.dropBroadcasts = false;

@@ -75,11 +75,12 @@ export type SyncFailure =
   | "not-this-event"
   /**
    * The stream (or a poster) shows fewer batches than the checkpoint already read; or a seat book fewer sales. A
-   * starting point given alone (syncStream's `from`, syncPosters' points, syncSeatSales' head) carries no block, so
-   * this is also what an honest operator lagging below the block the point was read at gives (the sync reads at the
-   * lower of the two finalised blocks): the same point carries on once both are past it. Such a caller should try
-   * again before treating it as a contradiction. syncDoorV2 compares its checkpoint's block first, and answers a lag
-   * with "behind-checkpoint" instead.
+   * starting point given alone (syncStream's `from`, syncPosters' points without `fromBlock`, syncSeatSales' head)
+   * carries no block, so this is also what an honest operator lagging below the block the point was read at gives
+   * (the sync reads at the lower of the two operators' blocks): the same point carries on once both are past it.
+   * Such a caller should try again before treating it as a contradiction. syncDoorV2 compares its checkpoint's block
+   * first, and syncPosters the block given as `fromBlock`: each answers a lag with "behind-checkpoint" instead, so
+   * from them this is a contradiction.
    */
   | "head-below-checkpoint"
   /** No source gave records that continue from the starting pair to the head. */
@@ -108,9 +109,10 @@ export type SyncFailure =
    */
   | "checkpoint-contradicted"
   /**
-   * The finalised block both operators show is below the checkpoint's block: an operator lags (load-balanced backends
-   * differ by a few blocks, and the sync takes the lower). Nothing was read and nothing contradicts the checkpoint:
-   * not an alarm. Keep the view and the checkpoint, and try again later.
+   * The block both operators show (the finalised one, or the tag a read asked for) is below the block the checkpoint
+   * or the starting points were read at: an operator lags (load-balanced backends differ by a few blocks, and the
+   * sync takes the lower). Nothing was read and nothing contradicts the checkpoint: not an alarm. Keep the view and
+   * the checkpoint, and try again later.
    */
   | "behind-checkpoint";
 
@@ -494,6 +496,11 @@ export interface PostersSyncOptions {
   maxOwnBatches?: number;
   /** Skip payloads (records only). */
   recordsOnly?: boolean;
+  /**
+   * The block the starting points were read at. A read at a block below it throws "behind-checkpoint" before asking
+   * anything more; at or past it, a poster with fewer batches than its point is a contradiction.
+   */
+  fromBlock?: bigint;
 }
 
 /**
@@ -621,8 +628,14 @@ export async function syncPosters(
     return { count: f.count, fingerprint: f.fingerprint.slice() };
   });
   const limits = ownLimits(opts);
+  const fromBlock = opts.fromBlock;
+  if (fromBlock !== undefined && (typeof fromBlock !== "bigint" || fromBlock < 0n)) throw new Error("fromBlock must be a block number");
 
-  const ab = await agreedBlock(ops, target.chainId, opts.blockTag ?? "finalized");
+  const tag = opts.blockTag ?? "finalized";
+  const ab = await agreedBlock(ops, target.chainId, tag);
+  if (fromBlock !== undefined && ab.at.number < fromBlock) {
+    throw new SyncError("behind-checkpoint", `the ${tag} block both operators show is ${ab.at.number}, the points were read at ${fromBlock}`);
+  }
   const { head, posters: out } = await postersAt(ops, ab.call, target.stream, posters, starts, limits, null);
   if (!opts.recordsOnly) {
     const all = out.flatMap((s) => s.batches);
