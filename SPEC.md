@@ -1303,7 +1303,8 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
 - **Mirror.** Every batch from every poster goes to Swarm, junk included, as the chunk it already is, once it is in a
   finalised block; anyone checks it against the stored root. A poster does not upload its own batches separately:
   a batch uploaded before it is final could be replaced by a reorg and stay on Swarm beside the batch that replaced
-  it, for as long as its postage lasts. No reader needs a batch's Swarm copy before it is final.
+  it, for as long as its postage lasts. No reader needs a batch's Swarm copy before it is final. The mirror also
+  stores each record page (§4.13) through `/chunks`, once the last batch of the page is final.
 - **If the posters stop.** With the main and standby gone, the issuer key may post (it counts by rule), and a holder
   may post a move of their own ticket (§6.4 (b)), paying or through any relayer. The time of such a post shows. A
   first claim not yet in the stream rests on its promise until the doors close.
@@ -1370,7 +1371,7 @@ Limits, for technical readers:
 | Old issuer key | Can sign until `setKey` lands; the new key undoes it; registry actions need the account |
 | Junk batches | A reader asks the stream for its own posters' batches only: junk costs it nothing |
 | A hostile ticket holder posts junk | At most A batches per ticket and state are read by that event's readers. Doors that need the holder's key still fetch all of them (§14): a cost, and past the sync's limit a sync that fails, never a wrong answer |
-| A stuck or late batch | Dies at its deadline. Entries are kept by the device, the posters and the organiser's sealed order, and go in the next turn |
+| A stuck or late batch | Dies at its deadline. Entries are kept by the device, the posters and the organiser's sealed order; a batch that was sent goes out again in a later turn as the same bytes (§9, Sending) |
 | A relayer holds a signed post back | Until its deadline at most; any other relayer can send the same bytes |
 | A post dies unlanded | Its operator and the sequencer can compare it with what lands later and tell its real places from filler, for that batch. The public cannot, unless it was sent to an operator that shows its pool: never use one |
 | Poster key leaked | Junk under a listed name, read by readers (no ticket made, moved or read); a terms update removes the key |
