@@ -8,6 +8,7 @@ import { chunkAddress, toHex, type Bytes } from "../../src/index.ts";
 import { httpTransport, postCalldata, syncStream, type Operator, type StreamPoint, type StreamSync } from "../../src/chain/index.ts";
 import { batch, quantity, type Transport } from "../../src/chain/rpc.ts";
 import type { ChainPort, Fees } from "./engine.ts";
+import type { MirrorChain } from "./mirror.ts";
 import type { SignedTx } from "./store.ts";
 
 /** How long a signed post may wait to land, by default: the stream refuses it once a block's time is past this. */
@@ -120,11 +121,11 @@ export class RpcChain implements ChainPort {
 }
 
 /** The finalised stream from two operators, for a mirror: no keys, nothing sent. */
-export function finalStream(cfg: Omit<ChainConfig, "sendUrl">): { stream(tag: "finalized", from: StreamPoint): Promise<StreamSync> } {
+export function finalStream(cfg: Omit<ChainConfig, "sendUrl">): MirrorChain {
   const ops: [Operator, Operator] = [
     { name: cfg.operators[0].name, transport: httpTransport(cfg.operators[0].url), noLogs: cfg.operators[0].noLogs ?? false },
     { name: cfg.operators[1].name, transport: httpTransport(cfg.operators[1].url), noLogs: cfg.operators[1].noLogs ?? false },
   ];
   const stream = Buffer.from(cfg.stream.slice(2), "hex");
-  return { stream: (tag, from) => syncStream(ops, { chainId: cfg.chainId, stream }, { blockTag: tag, from }) };
+  return { stream: (tag, from, opts) => syncStream(ops, { chainId: cfg.chainId, stream }, { blockTag: tag, from, ...opts }) };
 }
