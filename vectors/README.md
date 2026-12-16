@@ -10,6 +10,9 @@ In `reader-v2.json` an input's or a state's chain id, times and block numbers ar
 form: ASCII digits, no sign, no leading zero, at most 78 (`0|[1-9][0-9]{0,77}`; 2^256 - 1 has 78). Anything else
 ("-0", "007", a JSON number) is refused, or in a state a contradiction: above 2^53 JavaScript and Python read one
 JSON number two ways.
+A JSON number in these files is written as plain digits (no sign, fraction or exponent), except a value a vector
+gives on purpose because no field takes it (-1, 0.5). Any other spelling (1.0, 1e3) is outside the JSON form, and
+readers may differ on it: JavaScript's JSON.parse cannot tell 1e3 from 1000.
 
 | File | What it pins |
 |---|---|
