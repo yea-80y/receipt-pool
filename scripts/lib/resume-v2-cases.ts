@@ -7,7 +7,7 @@
 import { CUTOFF, SEAT, SEAT_CLASSES, SLOT, W, WorldV2 } from "./world-v2.ts";
 import { DAY, testBytes32 } from "./fixtures.ts";
 import { cutAt, restAfter } from "./cut-v2.ts";
-import { readInputV2FromJson, readInputV2ToJson, readerStateV2FromJson, readerStateV2ToJson } from "./json-v2.ts";
+import { readEventV2FromJson, readInputV2FromJson, readInputV2ToJson, readerStateV2ToJson } from "./json-v2.ts";
 import type { J } from "./json.ts";
 import { x25519 } from "@noble/curves/ed25519.js";
 import {
@@ -235,7 +235,7 @@ export const resumeCases: ResumeCase[] = [
     build: () => {
       const { j } = seatedLife();
       const first = checkpointAt(j, 3n);
-      const mid = readEventV2(readInputV2FromJson(restAfter(cutAt(j, 7n)!, first)), readerStateV2FromJson(first));
+      const mid = readEventV2FromJson(restAfter(cutAt(j, 7n)!, first), first);
       if (mid.resume === null) throw new Error("no checkpoint from the resumed read");
       const state = readerStateV2ToJson(mid.resume);
       return { state, input: restAfter(j, state), whole: j };
@@ -367,6 +367,37 @@ export const resumeCases: ResumeCase[] = [
       state.versions[1]?.verdict === "invalid" && r.sales.length === 2 && r.sales[1].verdict === "ticket" && r.tickets.length === 2
         ? null
         : `held ${state.versions[1]?.verdict}, sales ${JSON.stringify(r.sales)}`,
+  },
+  {
+    name: "resume/blocks-at-the-top",
+    about:
+      "a checkpoint at block 2^64 - 1, the largest block number (a version's block 2^64 - 3, a sale's 2^64 - 2), resumed at that block with nothing new: read, and given back",
+    build: () => {
+      const top = (1n << 64n) - 1n;
+      const w = new WorldV2("resume/blocks-at-the-top", { classes: SEAT_CLASSES, seatBook: W.book.addr });
+      w.setKey(W.issuer);
+      w.terms(w.termsV2());
+      w.post(P1, [], undefined, top - 2n);
+      const b = w.purchase([SEAT.seat], A.addr, top - 1n);
+      w.post(P1, [w.move(b.ticket(SEAT.seat), { n: 0, v: 0 }, B.addr, A)], undefined, top);
+      return at(readInputV2ToJson(w.input()), top);
+    },
+    expect: (r, state) =>
+      state.atBlock === ((1n << 64n) - 1n).toString() && JSON.stringify(r.resume) === JSON.stringify(state) ? null : `state atBlock ${state.atBlock}, given back ${JSON.stringify(r.resume) === JSON.stringify(state)}`,
+  },
+  {
+    name: "resume/chain-id-at-the-top",
+    about: "the seated life's state at its end, its chainId and the input's 2^256 - 1, the largest: resumed with nothing new, it is read and given back",
+    build: () => {
+      const { state, input } = at(seatedLife().j, 9n);
+      state.chainId = ((1n << 256n) - 1n).toString();
+      input.event.chainId = state.chainId;
+      return { state, input, whole: null };
+    },
+    expect: (r, state) =>
+      state.chainId === ((1n << 256n) - 1n).toString() && r.applied.length === 0 && JSON.stringify(r.resume) === JSON.stringify(state)
+        ? null
+        : `applied ${r.applied.length}, given back ${JSON.stringify(r.resume) === JSON.stringify(state)}`,
   },
 ];
 
@@ -584,6 +615,16 @@ export const resumeRefusals: ResumeRefusal[] = [
   },
   // A block the JSON cannot carry as a whole number: the state's first check, as any field of the wrong kind.
   contradiction("state-at-block-number", "the state's atBlock written as a JSON number, not a decimal string", /a state this rule never writes: atBlock/, seated(4n, false, (s) => (s.atBlock = Number(s.atBlock)))),
+  // Check 1 before check 2 also when each JSON is malformed: a reader that took the input's JSON first would refuse.
+  contradiction(
+    "state-before-input-form",
+    "the state's atBlock and the input's both written as JSON numbers: the state is checked first",
+    /a state this rule never writes: atBlock is not a decimal string: 4$/,
+    seated(4n, false, (s, x) => {
+      s.atBlock = Number(s.atBlock);
+      x.atBlock = Number(x.atBlock);
+    }),
+  ),
   // The same with a held verdict this reader does not give (unsupported here): not resumable, the claim key unread.
   {
     name: "resume-refuse/version-claim-key-unsupported",
@@ -641,13 +682,14 @@ export const resumeRefusals: ResumeRefusal[] = [
   },
   // A state no reader writes. Each names the TypeScript reader's reason: another check catching the same state would
   // hide a check that is gone.
-  never("chain-id-negative", "chainId -1", "chainId", (s) => (s.chainId = "-1")),
+  // The JSON form has no sign, so it refuses -1 first; the reader's own check is test/resume-v2.test.ts's.
+  never("chain-id-negative", "chainId -1", 'chainId is not a decimal string: "-1"', (s) => (s.chainId = "-1")),
   never("pool-length", "pool of 19 bytes", "a binding field of the wrong size", (s) => (s.pool = s.pool.slice(0, -2))),
   never("claim-key-length", "claimKey of 31 bytes", "a binding field of the wrong size", (s) => (s.claimKey = s.claimKey.slice(0, -2))),
   never("n-negative", "N -1", "N, count or atBlock", (s) => (s.N = -1)),
   never("n-fraction", "N 1.5", "N, count or atBlock", (s) => (s.N = 1.5)),
   never("count-negative", "count -1", "N, count or atBlock", (s) => (s.count = -1)),
-  never("at-block-negative", "atBlock -1", "N, count or atBlock", (s) => (s.atBlock = "-1")),
+  never("at-block-negative", "atBlock -1", 'atBlock is not a decimal string: "-1"', (s) => (s.atBlock = "-1")),
   never("book-length", "book of 19 bytes", "the seat book", (s) => (s.book = s.book.slice(0, -2))),
   never("no-version", "no version", "no version", (s) => (s.versions = [])),
   never("verdict-missing", "no verdict for a version below its count", "version 0's verdict", (s) => (s.versions[0].verdict = null)),
@@ -754,6 +796,48 @@ export const resumeRefusals: ResumeRefusal[] = [
     s.N = 2 ** 32;
     x.event.N = 2 ** 32;
   }),
+  // A state's batch numbers are batch numbers (6.2). 2^53 is the nearest value above the bound that this generator
+  // writes exactly (2^53 + 1 is no double); a reader without the clause refuses the input instead.
+  mirrored("count-too-wide", "count 2^53, the input as it was (its batches, from 3, are below that count)", "N, count or atBlock", 4n, (s) => {
+    s.count = 2 ** 53;
+  }),
+  mirrored("version-from-too-wide", "a third version from batch 2^53, the input the same", "version 2", 9n, (s, x) => {
+    x.event.versions.push({ ...copy(x.event.versions[1]), fromBatch: 2 ** 53 });
+    x.seats.versionBlocks.push(null);
+    s.versions.push({ pin: hex(versionPin(readInputV2FromJson(x).event.versions[2]!)), fromBatch: 2 ** 53, verdict: null, block: null });
+  }),
+  mirrored("key-from-too-wide", "a third key from batch 2^53, the input the same", "account key 2", 9n, (s, x) => {
+    s.keys.push({ key: hex(W.stranger.addr), fromBatch: 2 ** 53 });
+    x.event.keys.push({ key: hex(W.stranger.addr), fromBatch: 2 ** 53 });
+  }),
+  mirrored("cancelled-from-too-wide", "cancelledFromBatch 2^53, not cancelled, the input the same", "the cancel", 4n, (s, x) => {
+    s.cancelledFromBatch = 2 ** 53;
+    x.event.cancelledFromBatch = 2 ** 53;
+  }),
+  // A state's block numbers are block numbers (6.2); every other one is at or below its atBlock, so bounded with it.
+  mirrored("at-block-too-wide", "atBlock 2^64, the input's the same", "N, count or atBlock", 4n, (s, x) => {
+    s.atBlock = (1n << 64n).toString();
+    x.atBlock = s.atBlock;
+  }),
+  // A state's decimal strings have the one form too (no sign, no leading zero, at most 78 digits). The input carries
+  // the same chainId in that form, so a reader that read the state's would resume, or refuse the input (79 digits).
+  mirrored("chain-id-minus-zero", 'chainId "-0", the input\'s "0"', 'chainId is not a decimal string: "-0"', 4n, (s, x) => {
+    s.chainId = "-0";
+    x.event.chainId = "0";
+  }),
+  mirrored("chain-id-leading-zeros", 'chainId "007", the input\'s "7"', 'chainId is not a decimal string: "007"', 4n, (s, x) => {
+    s.chainId = "007";
+    x.event.chainId = "7";
+  }),
+  mirrored("chain-id-79-digits", "chainId 10^78 (79 digits), the input's the same", `chainId is not a decimal string: "1${"0".repeat(78)}"`, 4n, (s, x) => {
+    s.chainId = `1${"0".repeat(78)}`;
+    x.event.chainId = s.chainId;
+  }),
+  // A state's chainId is bounded as an input's (below 2^256): a reader without the clause refuses the input instead.
+  mirrored("chain-id-too-wide", "chainId 2^256, the input's the same", "chainId", 4n, (s, x) => {
+    s.chainId = (1n << 256n).toString();
+    x.event.chainId = s.chainId;
+  }),
   mirrored("void-owned", "a void ticket (v 0, flags 0, no misses) with an owner", "ticket 12's state", 9n, (s) => (ticket(s, SEAT.hidden4).state.owner = hex(A.addr))),
   // The second and the fourth ticket, so that neither is the first and the two are not next to each other; at the
   // life's end, with nothing after the state, so a reader without the clause reads it without judging an entry.
@@ -783,7 +867,7 @@ export const resumeRefusals: ResumeRefusal[] = [
 /** The outcome of resuming `state` with `input` on the TypeScript reader: accepted, or one of the three refusals. */
 export function outcomeOf(input: any, state: any): ResumeOutcome | "accepted" {
   try {
-    readEventV2(readInputV2FromJson(input), readerStateV2FromJson(state));
+    readEventV2FromJson(input, state);
     return "accepted";
   } catch (e) {
     return e instanceof CheckpointMismatch ? "contradiction" : e instanceof CheckpointNotResumable ? "not-resumable" : "refused";

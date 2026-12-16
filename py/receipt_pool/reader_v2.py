@@ -10,6 +10,7 @@ the batches and sales after it. Resume is part of the rule because a door may ru
 one that wrote its checkpoint: a resumed read gives what a full read of the whole input gives.
 """
 
+import re
 from dataclasses import dataclass, field, replace
 
 from .batch import PAYLOAD, PLACES, entry_at, tag_at
@@ -198,12 +199,26 @@ def _batch(x, what: str) -> int:
     return n
 
 
+# The one decimal-string form, in an input and in a state: no sign, no leading zero, at most 78 digits (2^256 - 1 has
+# 78). It is the only form a writer makes (Python's str, JavaScript's BigInt toString), and the TypeScript reader takes
+# no other. [0-9] and fullmatch, not isdigit or $: those also take other scripts' digits and a trailing newline. Past
+# 78 digits no field's value fits, and int() stops at 4,300 digits: refused here, before any conversion.
+_DECIMAL = re.compile(r"0|[1-9][0-9]{0,77}")
+
+
+def _digits(x):
+    """The whole number a decimal string in the one form writes, or None for anything else."""
+    return int(x) if isinstance(x, str) and _DECIMAL.fullmatch(x) else None
+
+
 def _uint(x, what: str) -> int:
-    """A whole number >= 0 that may be too wide for a JSON number, so written as a decimal string or a number."""
-    # ASCII only: str.isdigit also takes other scripts' digits (and int() reads some of them), which no writer emits.
-    if isinstance(x, str) and x.isascii() and x.isdigit():
-        return int(x)
-    return _whole(x, what)
+    """chainId, a time or a block number: a whole number >= 0 the JSON form writes as a decimal string, and read only
+    as one. A JSON number is refused, as the TypeScript reader's JSON form refuses it: above 2^53 the two languages
+    would read one number two ways."""
+    n = _digits(x)
+    if n is None:
+        raise InputError(f"{what} is not a decimal string")
+    return n
 
 
 def _u256(x, what: str) -> int:
@@ -215,9 +230,21 @@ def _u256(x, what: str) -> int:
     return n
 
 
-def _seat_uint(x, what: str) -> int:
+BLOCK_MAX = (1 << 64) - 1
+
+
+def _block(n: int, what: str) -> int:
+    """A block number, in an input or a state: a whole number from 0 to 2^64 - 1 (SPEC 6.2). The checkpoint holds a
+    block as a u64 (SPEC 7.8): a reader of any wider block would write a state no file holds. n comes from a decimal
+    string in the one form, so it is never below 0."""
+    if n > BLOCK_MAX:
+        raise InputError(f"{what} is not a block number")
+    return n
+
+
+def _seat_block(x, what: str) -> int:
     try:
-        return _uint(x, what)
+        return _block(_uint(x, what), what)
     except InputError as e:
         raise SeatInputError(str(e)) from None
 
@@ -265,10 +292,11 @@ def _u32(x, what: str) -> int:
 
 def _decimal(x, what: str) -> int:
     """A chain or block number in a state: a decimal string, the only way a reader writes one (never a JSON number,
-    which a state's reader does not write and another JSON reader may not read exactly)."""
-    if isinstance(x, str) and x.isascii() and x.isdigit():
-        return int(x)
-    _bad(f"{what} is not a decimal string")
+    which a state's reader does not write and another JSON reader may not read exactly), in the one form."""
+    n = _digits(x)
+    if n is None:
+        _bad(f"{what} is not a decimal string")
+    return n
 
 
 def _listed(x, what: str) -> list:
@@ -281,20 +309,24 @@ def _load_checkpoint(st) -> Checkpoint:
     if not isinstance(st, dict):
         _bad("not an object")
     chain_id = _decimal(st["chainId"], "chainId")
+    if chain_id >= 1 << 256:  # as an input's (SPEC 6.2): else a reader refuses the input at check 2 instead
+        _bad("chainId is not a whole number below 2^256")
     pool = _sized(st["pool"], 20, "pool")
     event_key = _sized(st["eventKey"], 32, "eventKey")
     root = _sized(st["root"], 32, "root")
     claim_key = _sized(st["claimKey"], 32, "claimKey")
     n_slots = _u32(st["N"], "N")
-    count = _whole(st["count"], "count")
-    at_block = _decimal(st["atBlock"], "atBlock")
+    # A state's batch numbers are bounded as an input's (SPEC 6.2), or the two readers would hold one state two ways
+    # above 2^53 - 1. Its other ones (an unsupported class's from, claimBatch, lastTouch) must be below count: bounded.
+    count = _batch(st["count"], "count")
+    at_block = _block(_decimal(st["atBlock"], "atBlock"), "atBlock")
     book = None if st["book"] is None else _sized(st["book"], 20, "book")
 
     versions = []
     top = None  # the block of the last version that has one
     for x in _listed(st["versions"], "versions"):
         pin = _sized(x["pin"], 32, "a version's pin")
-        f = _whole(x["fromBatch"], "a version's fromBatch")
+        f = _batch(x["fromBatch"], "a version's fromBatch")
         if versions and f < versions[-1].from_batch:
             _bad("a version's fromBatch is below the one before it")
         verdict, block = x["verdict"], x["block"]
@@ -305,7 +337,7 @@ def _load_checkpoint(st) -> Checkpoint:
             _bad("a verdict for a version from the count on")
         # Read wherever it is given, so a block where none belongs is the block number it says, not an unread value.
         if block is not None:
-            block = _decimal(block, "a version's block")
+            block = _block(_decimal(block, "a version's block"), "a version's block")
         if book is not None and f < count:
             if block is None:
                 _bad("no block for a version below the count")
@@ -325,7 +357,7 @@ def _load_checkpoint(st) -> Checkpoint:
     keys = []
     for x in _listed(st["keys"], "keys"):
         key = _sized(x["key"], 20, "a key")
-        f = _whole(x["fromBatch"], "a key's fromBatch")
+        f = _batch(x["fromBatch"], "a key's fromBatch")
         if keys and f < keys[-1][0]:
             _bad("a key's fromBatch is below the one before it")
         keys.append((f, key))
@@ -333,7 +365,7 @@ def _load_checkpoint(st) -> Checkpoint:
     cancelled = st["cancelled"]
     if not isinstance(cancelled, bool):
         _bad("cancelled is not true or false")
-    cancelled_from = _whole(st["cancelledFromBatch"], "cancelledFromBatch")
+    cancelled_from = _batch(st["cancelledFromBatch"], "cancelledFromBatch")
 
     unsupported = []
     for x in _listed(st["unsupportedClasses"], "unsupportedClasses"):
@@ -353,7 +385,7 @@ def _load_checkpoint(st) -> Checkpoint:
         slot = _u32(x["slot"], "a sale's slot")
         if slot in sold:
             _bad("two sales of one slot")
-        block = _decimal(x["block"], "a sale's block")
+        block = _block(_decimal(x["block"], "a sale's block"), "a sale's block")
         if sales and block < sales[-1][1]:
             _bad("a sale in an earlier block than the sale before it")
         if block > at_block:
@@ -456,7 +488,7 @@ class _Read:
         # checkpoint is a point on the chain whether or not the event sells through a seat book.
         if "atBlock" not in inp:
             raise SeatInputError("a read carries atBlock")
-        self.at_block = _seat_uint(inp["atBlock"], "atBlock")
+        self.at_block = _seat_block(inp["atBlock"], "atBlock")
         if not ev["versions"]:
             raise InputError("an event has at least one terms version")
 
@@ -484,7 +516,7 @@ class _Read:
             self.batches.append(Batch(_batch(b["index"], "batch index"), _sized(b["root"], 32, "batch root"),
                                       _sized(b["poster"], 20, "batch poster"), _u256(b["time"], "batch time"),
                                       None if payload is None else _b(payload),
-                                      _seat_uint(b["blockNumber"], "batch blockNumber")))
+                                      _seat_block(b["blockNumber"], "batch blockNumber")))
         indexes = [b.index for b in self.batches]
         if any(a >= b for a, b in zip(indexes, indexes[1:])):
             raise InputError("batches not strictly ascending by index")
@@ -583,7 +615,7 @@ class _Read:
                 continue
             if not belongs:
                 raise SeatInputError("a version with no batch before it has a versionBlock")
-            v = _seat_uint(x, "versionBlock")
+            v = _seat_block(x, "versionBlock")
             if top is not None and v < top:
                 raise SeatInputError("a versionBlock is below that of an earlier version")
             if v > at:
@@ -606,7 +638,7 @@ class _Read:
             slot = s["slot"]
             if isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= U32_MAX:
                 raise SeatInputError("a sale's slot is not a whole number 0 .. 2^32 - 1")
-            block = _seat_uint(s["block"], "sale block")
+            block = _seat_block(s["block"], "sale block")
             if block > at:
                 raise SeatInputError("a sale's block is above atBlock")
             try:

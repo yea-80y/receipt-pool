@@ -22,7 +22,7 @@ import { isDeepStrictEqual } from "node:util";
 import { BATCH_ENTRIES, CheckpointMismatch, CheckpointNotResumable, buildBatch, chunkAddress, entryAt, fromHex, readEventV2, toHex } from "../src/index.ts";
 import { cutAt, cutBlocks, restAfter, resumeDiffers } from "./lib/cut-v2.ts";
 import { fillerFor } from "./lib/fixtures.ts";
-import { readInputV2FromJson, readResultV2ToJson, readerStateV2FromJson } from "./lib/json-v2.ts";
+import { readEventV2FromJson, readInputV2FromJson, readResultV2ToJson } from "./lib/json-v2.ts";
 import { stringify, type J } from "./lib/json.ts";
 import { Rng } from "./lib/random-streams.ts";
 import { randomStreamV2 } from "./lib/random-streams-v2.ts";
@@ -56,7 +56,7 @@ function tsRead(j: J): J {
 /** A resumed read: its result, or the refusal with its outcome (the part both readers must agree on). */
 function tsResume(input: J, state: J): J {
   try {
-    return readResultV2ToJson(readEventV2(readInputV2FromJson(input), readerStateV2FromJson(state)));
+    return readResultV2ToJson(readEventV2FromJson(input, state));
   } catch (e) {
     const outcome = e instanceof CheckpointMismatch ? "contradiction" : e instanceof CheckpointNotResumable ? "not-resumable" : "refused";
     return { error: (e as Error).message, outcome };

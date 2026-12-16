@@ -592,7 +592,7 @@ any source (`soldBlocks` says which blocks hold them; it is only a pointer); ord
 must run without gap or overlap from the starting count, each in a block not earlier than the one before, and fold
 exactly to the head. Anything else proves nothing. A log the node marks removed is never a sale.
 
-**Rules the book relies on.** The contract cannot check these.
+**Rules the book relies on.** The contract does not check these.
 - **Pay witness.** Until `paidUntil` has passed, a payment is tied to its key id: the witness signs for another seat
   only under the same key id, and refunds only after `paidUntil`, or once the seat is sold to another key.
 - **Pass witness.** It keeps `passesUntil` to minutes: until then anyone can send a lost reservation again once its
@@ -602,8 +602,9 @@ exactly to the head. Anything else proves nothing. A log the node marks removed 
 - **Replacement.** Once a proposal is made, the old pay witness signs no `paidUntil` later than its `from`, and the new
   one re-signs under the same key id for anyone caught.
 - **Controller.** It cannot change, and should be the organiser's Safe, never a hot key. If it is lost while a pay key has
-  leaked, the book cannot stop that key: the fallback is a terms version that takes the class off pay mode 2 (its sales
-  from the stream's next batch on read `not-seated`, §6.7).
+  leaked, the book cannot stop that key: the fallback is a VALID terms version that puts the class on pay mode 1: its
+  sales from the block of the stream's next batch on read `not-seated` (§6.7). An INVALID version changes nothing for
+  sales, and any other pay mode makes the class unsupported for good.
 - **Deployment.** (a) `block.number` is the chain's own block number (true on OP Stack, not on Arbitrum). (b) 0x100 is
   checked with one valid and one invalid known P-256 answer (other code answering 1 would fail open). (c) `registry()`
   is read back.
@@ -644,15 +645,19 @@ At batch b: T(b)    = the last version, in list order, with fromBatch <= b
 ### 6.2 Refused input
 
 An input that is not what its type says is refused, never read some other way, so two readers cannot differ on it.
-A batch number (count, cancelledFromBatch, a version's or a key's fromBatch, a batch's index) is a whole number from 0
-to 2^53 - 1: the most a JSON number holds exactly in JavaScript, and the checkpoint's own limit (§7.8). The registry
-keeps a fromBatch as a uint48, so no real stream comes near it.
+A batch number (count, cancelledFromBatch, a version's or a key's fromBatch, a batch's index; the same fields of a
+state, §6.11) is a whole number from 0 to 2^53 - 1: the most a JSON number holds exactly in JavaScript, and the
+checkpoint's own limit (§7.8). The registry keeps a fromBatch as a uint48, so no real stream comes near it. A state's
+other batch numbers (an unsupported class's from, a ticket's claimBatch and lastTouch) must be below its count.
+A block number (atBlock, a batch's blockNumber, a versionBlock, a sale's block; the same fields of a state, §6.11) is a
+whole number from 0 to 2^64 - 1: the checkpoint holds a block as a u64 (§7.8). Every other block number must be at or
+below atBlock.
 Refused: pool not 20 bytes; eventKey, root or claimSecret not 32; count not a batch number; no version; a
 version's or a key's fromBatch not a batch number, or below the one before it; an account key not 20 bytes; a
-hint not a 32-byte tag; atBlock not a whole number >= 0; a batch's time, or a version's time, not a whole number from
+hint not a 32-byte tag; atBlock not a block number; a batch's time, or a version's time, not a whole number from
 0 to 2^256 - 1 (also when nothing in the read would encode it). A batch whose index is not a batch number, not above
 the index before it or not below count; whose root is not 32 bytes or poster not 20; with no blockNumber, or one that
-is not a whole number >= 0, is below the blockNumber of the batch before it (equal is allowed) or is above atBlock. A
+is not a block number, is below the blockNumber of the batch before it (equal is allowed) or is above atBlock. A
 covered key not 20 bytes. With covered none: the batches with index >= `from` (§6.10) not exactly `from` .. count - 1
 (batches below `from` may be given and are not judged). With `seats`, the refusals of §6.7. A resumed read adds the
 refusals of §6.11 check 2. The event's own fields: chainId not a whole number below 2^256; N not a whole number from
@@ -750,14 +755,14 @@ Input.      seats = none, or:
             The reader does not check the sales against the book's head: whoever fetched them does (§5.4). keyPart
             is taken as the 32 bytes recorded, also with its top bit set.
 Refused.    book not 20 bytes; versionBlocks not one per version; a value given where none belongs, or none where
-            one belongs; a value not a whole number >= 0, below the value of an earlier version, or above atBlock; a
-            value that does not fit a batch given (the batch with index fromBatch must have exactly that blockNumber,
-            a batch with a lower index must not have a higher one, a batch with a higher index must not have a lower
-            one). A sale whose slot is not a whole number 0 .. 2^32 - 1; whose block is not a whole number >= 0 or is
-            above atBlock; whose owner is not 20 bytes, or ref or keyPart not 32; whose index is not its place in the
-            list (the first has index k0, the next k0 + 1, and so on; k0 = 0, or §6.11's); in an earlier block than
-            the sale before it (the same block is allowed, and within a block the slots need not ascend); a slot in
-            two sales.
+            one belongs; a value not a block number (§6.2), below the value of an earlier version, or above atBlock;
+            a value that does not fit a batch given (the batch with index fromBatch must have exactly that
+            blockNumber, a batch with a lower index must not have a higher one, a batch with a higher index must not
+            have a lower one). A sale whose slot is not a whole number 0 .. 2^32 - 1; whose block is not a block
+            number or is above atBlock; whose owner is not 20 bytes, or ref or keyPart not 32; whose index is not its
+            place in the list (the first has index k0, the next k0 + 1, and so on; k0 = 0, or §6.11's); in an earlier
+            block than the sale before it (the same block is allowed, and within a block the slots need not ascend); a
+            slot in two sales.
 In force.   The first version, in list order, is in force for every sale. A later version j is in force for a sale
             of block B when versionBlocks(j) is given and <= B: its first batch is in the sale's block or an
             earlier one. A version whose first batch is not posted yet is in force for no sale, whenever it was
@@ -906,18 +911,19 @@ Input.      read(input, state). The input is as for a full read, at the same or 
             from index 0, as a full read takes them; check 4 then finds the book differs). With covered none, batches
             is every batch from the state's count to count. hints none.
 Checks, in this order. The first that fails decides the outcome.
- 1. A STATE NO READER WRITES -> contradiction. Any of: chainId not a whole number >= 0; pool not 20 bytes; eventKey,
-    root or claimKey not 32; N not a whole number 0 .. 2^32 - 1; count or atBlock not a whole number >= 0; book given
-    and not 20 bytes. No version. A version whose pin is not 32 bytes, whose fromBatch is not a whole number >= 0 or
-    is below the fromBatch of the version before it; whose verdict is not valid or invalid when fromBatch < count, or
-    not none when fromBatch >= count; whose block, when book is given and fromBatch < count, is not a whole number
-    >= 0, is below the block of an earlier such version, or is above atBlock; whose block is not none otherwise. The
-    first version's fromBatch above count. A key not 20 bytes, or whose fromBatch is not a whole number >= 0 or is
-    below the one before it. cancelled not true or false; cancelledFromBatch not a whole number >= 0. An
+ 1. A STATE NO READER WRITES -> contradiction. Any of: chainId not a whole number below 2^256 (as an input's, §6.2;
+    the checkpoint holds 32 bytes, §7.8); pool not 20 bytes; eventKey, root or claimKey not 32; N not a whole number
+    0 .. 2^32 - 1; count not a batch number (§6.2); atBlock not a block number (§6.2); book given and not 20 bytes.
+    No version. A version whose pin is not 32 bytes, whose fromBatch is not a batch number or is below the fromBatch
+    of the version before it; whose verdict is not valid or invalid when fromBatch < count, or not none when
+    fromBatch >= count; whose block, when book is given and fromBatch < count, is not a block number, is below the
+    block of an earlier such version, or is above atBlock; whose block is not none otherwise. The first version's
+    fromBatch above count. A key not 20 bytes, or whose fromBatch is not a batch number or is below the one before it.
+    cancelled not true or false; cancelledFromBatch not a batch number. An
     unsupportedClasses entry whose id is not a whole number 0 .. 2^32 - 1 or not above the id before it, or whose
     from is not a whole number >= 0 or is >= count. A sale when book is none. A sale whose slot is not a whole
-    number 0 .. 2^32 - 1 or is the slot of an earlier sale; whose block is not a whole number >= 0, is below the
-    block of the sale before it or is above atBlock; whose verdict is not-read or not a verdict. A ticket whose slot
+    number 0 .. 2^32 - 1 or is the slot of an earlier sale; whose block is not a block number, is below the block of
+    the sale before it or is above atBlock; whose verdict is not-read or not a verdict. A ticket whose slot
     is not a whole number below N or not above the slot of the ticket before it; whose classId is not a whole number
     0 .. 2^32 - 1; whose secret, claimTag or ref is not 32 bytes; whose ref is zero; whose secret is the secret of an
     earlier ticket (b hashes in its slot, §4.7, so two tickets never share one). A ticket with no saleBlock (a
@@ -929,6 +935,8 @@ Checks, in this order. The first that fails decides the outcome.
     flags & 0xFE = 0; returned = owner RETURN and flags & 0xFE = 0; void = owner zero, v = 0, flags = 0; any other
     status does not fit. A lastTouch that is given and not a whole number from 0 to count - 1. misses not a whole
     number 0 .. A, or above 0 for a ticket that is not owned. A sale with verdict ticket and no ticket of its slot.
+    Check 1 is about shape and fit, not truth: a held verdict other than `ticket` is taken as written; a state's
+    truth rests on its writer (the seal, §7.8).
  2. THE INPUT ITSELF -> refused, as a full read refuses it (§6.2, §6.7), and also: a batch with index below the
     state's count; with seats.book the state's book, a sale whose index is not k0 + its place in the list; with
     covered none, batches that are not every batch from the state's count to count; hints given, also an empty set

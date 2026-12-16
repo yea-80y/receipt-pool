@@ -1,8 +1,8 @@
 // JSON forms of the schema 2 reader's input and result, in the conventions of json.ts: bytes as 0x-hex, 64-bit and
 // larger integers as decimal strings. `hints` is written as a sorted list (a set has no order of its own).
 
-import { CheckpointMismatch, fromHex, toHex, type ReadInputV2, type ReadResultV2, type ReaderStateV2, type SlotState } from "../../src/index.ts";
-import { readInputFromJson, readInputToJson, stateToJson, type J } from "./json.ts";
+import { CheckpointMismatch, fromHex, readEventV2, toHex, type ReadInputV2, type ReadResultV2, type ReaderStateV2, type SlotState } from "../../src/index.ts";
+import { readInputToJson, stateToJson, type J } from "./json.ts";
 
 const h = toHex;
 
@@ -41,23 +41,42 @@ export function readInputV2ToJson(x: ReadInputV2): J {
   };
 }
 
-/** A big integer in the file's decimal-string form; anything else is an error, never a default. */
+/**
+ * A big integer in the file's one decimal-string form: no sign, no leading zero, at most 78 digits (2^256 - 1 has 78).
+ * It is the only form a writer makes (BigInt's toString, Python's str), and the Python reader takes no other, so "-0"
+ * or "007" is refused, never read as some number. Past 78 digits no field's value fits, and Python's int() stops at
+ * 4,300: refused here, before any conversion.
+ */
 function big(v: unknown, what: string): bigint {
-  if (typeof v !== "string" || !/^-?[0-9]+$/.test(v)) throw new Error(`${what} is not a decimal string: ${JSON.stringify(v)}`);
+  if (typeof v !== "string" || !/^(?:0|[1-9][0-9]{0,77})$/.test(v)) throw new Error(`${what} is not a decimal string: ${JSON.stringify(v)}`);
   return BigInt(v);
 }
 
+/**
+ * chainId, every time and every block only as decimal strings, the form the file writes: BigInt() would also take a
+ * JSON number, true, [], "" or "0x10", which a Python reader refuses (and a number above 2^53 it reads exactly).
+ */
 export function readInputV2FromJson(j: any): ReadInputV2 {
-  const base = readInputFromJson({ event: j.event, count: j.count, batches: [], slots: [] });
+  const e = j.event;
   return {
-    event: base.event,
+    event: {
+      chainId: big(e.chainId, "chainId"),
+      pool: fromHex(e.pool),
+      eventKey: fromHex(e.eventKey),
+      N: e.N,
+      root: fromHex(e.root),
+      cancelled: e.cancelled,
+      cancelledFromBatch: e.cancelledFromBatch,
+      versions: e.versions.map((v: any) => ({ terms: fromHex(v.terms), fromBatch: v.fromBatch, time: big(v.time, "a version's time") })),
+      keys: e.keys.map((k: any) => ({ key: fromHex(k.key), fromBatch: k.fromBatch })),
+    },
     count: j.count,
     atBlock: big(j.atBlock, "atBlock"),
     batches: j.batches.map((b: any) => ({
       index: b.index,
       root: fromHex(b.root),
       poster: fromHex(b.poster),
-      time: BigInt(b.time),
+      time: big(b.time, "a batch's time"),
       blockNumber: big(b.blockNumber, "a batch's blockNumber"),
       payload: b.payload === null ? null : fromHex(b.payload),
     })),
@@ -162,6 +181,16 @@ export function readerStateV2ToJson(s: ReaderStateV2): J {
       misses: t.misses,
     })),
   };
+}
+
+/**
+ * A read of an input and, to resume, a state in their JSON forms. The state is taken first: the rule checks it before
+ * the input (6.11, check 1 before check 2), so a state no reader writes is a contradiction even beside an input whose
+ * form is refused. Taking the input first would make that pair a refusal, which the Python reader does not give.
+ */
+export function readEventV2FromJson(input: any, state?: any): ReadResultV2 {
+  const from = state === undefined ? undefined : readerStateV2FromJson(state);
+  return readEventV2(readInputV2FromJson(input), from);
 }
 
 /**

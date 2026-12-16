@@ -582,6 +582,10 @@ test("input that is not a stream is refused", () => {
   assert.throws(() => read([{ ...b0, time: 5 as unknown as bigint }]), /^Error: batch 0's time is not a whole number/);
   assert.throws(() => read([b0], { event: { ...good, versions: [{ ...good.versions[0]!, time: 5 as unknown as bigint }] } }), /^Error: version 0's time is not a whole number/);
   assert.equal(read([{ ...b0, time: 5n }], { event: { ...good, versions: [{ ...good.versions[0]!, time: 5n }] } }).tickets.length, 0);
+  // A time below 0: the JSON form has no sign and refuses it first, so only here does the reader's own check meet one.
+  assert.throws(() => read([{ ...b0, time: -1n }]), /^Error: batch 0's time is not a whole number from 0 to 2\^256 - 1$/);
+  assert.throws(() => read([b0], { event: { ...good, versions: [{ ...good.versions[0]!, time: -1n }] } }), /^Error: version 0's time is not a whole number from 0 to 2\^256 - 1$/);
+  assert.equal(read([{ ...b0, time: 0n }], { event: { ...good, versions: [{ ...good.versions[0]!, time: 0n }] } }).tickets.length, 0);
   assert.throws(() => read([b0], { event: { ...good, cancelledFromBatch: -1 } }), /^Error: cancelledFromBatch/);
   assert.throws(() => read([b0], { event: { ...good, cancelledFromBatch: 0.5 } }), /^Error: cancelledFromBatch/);
   assert.throws(() => read([b0], { hints: new Set([toHex(b0.root).slice(0, -2)]) }), /hint/);

@@ -9,6 +9,8 @@ import {
   RETURN_ADDRESS,
   claimKeyOf,
   concat,
+  decodeReaderStateV2,
+  encodeReaderStateV2,
   equal,
   toHex,
   type Bytes,
@@ -985,6 +987,30 @@ export const seatCases: Case[] = [
       return { input: w.input({ seats: null }), check: (r) => expect(r.needSeatBook === null, "none asked") };
     },
   },
+  // ------------------------------------------------------------------ the top of the block range
+  {
+    name: "seat/blocks-at-the-top",
+    about:
+      "seat/ticket at the top of the block range: batch 0 in block 2^64 - 3, the sale in 2^64 - 2, the move's batch and atBlock in 2^64 - 1, the largest block number (one more is refused); the checkpoint holds them",
+    run: () => {
+      const top = (1n << 64n) - 1n;
+      const w = sw("seat/blocks-at-the-top");
+      w.post(P1, [], undefined, top - 2n);
+      const b = w.purchase([SEAT.seat], A.addr, top - 1n);
+      w.post(P1, [mv(w, b, 0, B.addr)], undefined, top);
+      return {
+        input: w.input(),
+        check: (r) => {
+          expectVerdicts(r, "ticket");
+          ownedBy(r, 0, B.addr, 0, 1);
+          expect(ticket(r, 0)!.saleBlock === top - 1n && r.settled, "the sale's ticket, settled");
+          const s = r.resume;
+          expect(s !== null && s.atBlock === top && s.versions[0]!.block === top - 2n && s.sales[0]!.block === top - 1n, "the checkpoint at the top");
+          expect(decodeReaderStateV2(encodeReaderStateV2(s!)) !== null, "the checkpoint's bytes hold it");
+        },
+      };
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------- refused inputs
@@ -1016,6 +1042,12 @@ export const seatThrowCases: ThrowCase[] = [
   seatRefusal("batch-block-descends", "a batch with a lower blockNumber than the one before it", (j) => { j.event.versions = [j.event.versions[0]]; j.seats.versionBlocks = ["1"]; j.batches[2].blockNumber = "1"; }),
   seatRefusal("book-length", "a book of 19 bytes", (j) => { j.seats.book = j.seats.book.slice(0, -2); }),
   seatRefusal("at-block-negative", "atBlock -1", (j) => { j.atBlock = "-1"; }),
+  {
+    name: "refuse/seat-at-block-too-wide",
+    about: "atBlock 2^64: a block number is a whole number from 0 to 2^64 - 1, as the checkpoint holds it (every other block is at or below atBlock)",
+    reason: /^atBlock is not a block number$/,
+    input: () => { const j = baseSeatJson("refuse/seat-at-block-too-wide"); j.atBlock = (1n << 64n).toString(); return j; },
+  },
   seatRefusal("batch-above-at-block", "a batch with a blockNumber above atBlock", (j) => { j.event.versions = [j.event.versions[0]]; j.atBlock = "2"; j.seats.sales = []; j.seats.versionBlocks = ["1"]; }),
   seatRefusal("version-blocks-short", "versionBlocks with fewer values than versions", (j) => { j.seats.versionBlocks = ["1"]; }),
   seatRefusal("version-blocks-long", "versionBlocks with more values than versions", (j) => { j.seats.versionBlocks = ["1", "3", "3"]; }),
