@@ -107,10 +107,9 @@ export interface PosterFinal {
   /** Its point after them: how many, and its fingerprint over them (the stream's accOf, 26 bytes). */
   count: number;
   fingerprint: Hex;
-  /** The stream index of the last, and its block. */
+  /** The stream index of the last. */
   last: number;
-  lastBlock: bigint;
-  /** Their block times, in order. */
+  /** Their block times, in order: a turn's snapshot reads those in its window. */
   times: bigint[];
 }
 
@@ -285,11 +284,10 @@ export class Store {
           const e = this.byId.get(id);
           if (e) this.forget(e);
         }
-        const f = this.finals.get(r.poster) ?? { count: 0, fingerprint: toHex(OWN_START.fingerprint) as Hex, last: -1, lastBlock: 0n, times: [] };
+        const f = this.finals.get(r.poster) ?? { count: 0, fingerprint: toHex(OWN_START.fingerprint) as Hex, last: -1, times: [] };
         f.count = r.count;
         f.fingerprint = r.fp;
         f.last = r.index;
-        f.lastBlock = BigInt(r.block);
         f.times.push(BigInt(r.time));
         this.finals.set(r.poster, f);
         const at = BigInt(r.at);

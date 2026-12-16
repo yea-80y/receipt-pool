@@ -1,5 +1,6 @@
-// The timetable (spec §9), as a pure function of the clock, the gas price and what was already posted. Nothing in
-// it reads the queue: when a batch goes out never depends on what is waiting.
+// The timetable (spec §9), as a pure function of a block time, the gas price and what was already posted. Nothing in
+// it reads the queue: when a batch goes out never depends on what is waiting. Which poster set may post at that time
+// is the turn's (turn.ts), never the timetable's.
 
 export interface ScheduleConfig {
   /** One base batch per window. */
@@ -42,7 +43,10 @@ export interface PostedSoFar {
   booked: ReadonlySet<string>;
   /** Per booking id, how many of its items are placed: a booking with all of them placed is not walked again. */
   bookedCount?: ReadonlyMap<string, number>;
-  /** Booked items due at or before this (unix seconds) were another poster's to post (§9 handover). */
+  /**
+   * Booked items due at or before this (unix seconds: the other poster set's last batch) were that set's to post: it
+   * held the turns while they fell due (§9, Turns).
+   */
   bookedFrom?: number;
 }
 

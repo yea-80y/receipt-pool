@@ -46,8 +46,11 @@ can be asked for the latest one instead).
   is sure of its share of each batch, so one till's flood holds no other back; posts a batch each timetable window and each booked slot, from keys in rotation, at
   times, fees and keys that never depend on what is queued. Every entry and every signed transaction is on disk
   (an fsynced journal) before it is acknowledged or sent; an entry leaves only when its batch is final, and goes
-  back only when nothing can bring its batch back. A standby mode takes over when the main poster's keys fall
-  silent (§9), with the same handover rule on both sides. A mirror mode stores every final batch, junk included,
+  back only when nothing can bring its batch back. A standby mode posts in turns decided from block times (§9): the
+  main poster every window's first half, and the second half once its own batch landed in the first; the standby
+  only the second half of a window with no main batch in it, so no window holds a batch of each. Each reads the
+  batches of the two poster sets' keys and no others: an entry a batch of either set carries is not placed again,
+  and a batch of any other key settles nothing. A mirror mode stores every final batch, junk included,
   on Swarm as the chunk it already is (`POST /chunks`, span and payload) and checks the address the Bee gives back
   against the stream's root; it never skips a batch whose payload it could not get. Record pages are not written yet.
 - `contracts/` - the stream, the registry and the key store (Solidity, Foundry; immutable, no admin). Terms and

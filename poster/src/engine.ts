@@ -3,16 +3,18 @@
 // final batches; at the agreed safe block, find our batches that died and take apart a dead one only once one of its
 // entries has landed in another batch of either poster set; at the agreed latest block, keep each key's post in
 // flight (sent again, raised, or cancelled at its margin); hold back every entry a batch of either set carries past
-// the final points, and post filler only while one of those batches' payloads is unknown; then sign again a dead
-// batch whose key is free, and post what the timetable says is due. Sending follows SPEC §9: a sent payload is
-// frozen, one unlanded post a poster key, nothing pending past its margin, one operator. When a batch goes out, from
-// which key and at what fee depends only on the clock, the chain and the timetable: never on the queue.
+// the final points, and post filler only while one of those batches' payloads is unknown; then, only in a turn (SPEC
+// §9, Turns: the right from the safe block, the time left from the latest), sign again a dead batch whose key is
+// free, and post what the timetable says is due. Sending follows SPEC §9: a sent payload is frozen, one unlanded post
+// a poster key, nothing pending past its margin, one operator. When a batch goes out, from which key and at what fee
+// depends only on the clock, the chain and the timetable: never on the queue.
 
 import { BATCH_ENTRIES, chunkAddress, encodeRecord, entryAt, fromHex, toHex, type Bytes } from "../../src/index.ts";
 import { SyncError, foldOwn, type BlockTag, type OwnPoint, type PostersSync, type StreamBatchRecord } from "../../src/chain/index.ts";
 import { assemble, checkShares, systemRandom, type Random, type Shares } from "./assemble.ts";
 import { due, slotId, TILL_PLACES, type ScheduleConfig, type Slot } from "./schedule.ts";
 import { entryId, type Attempt, type FinalBatch, type OurBatch, type SignedTx, type Store } from "./store.ts";
+import { TurnRule, mainHeldTurn, mainTurn, standbyTurn, windowOf, type Snapshot, type Turn } from "./turn.ts";
 
 type Hex = `0x${string}`;
 
@@ -76,13 +78,9 @@ export interface EngineConfig {
   /** Fixed, never estimated: an estimate would follow the content. */
   gasLimit: bigint;
   /**
-   * A post's deadline: the agreed latest block's time plus this, never the machine's clock (until turns decide it,
-   * SPEC §9). Above the margin.
-   */
-  deadlineSeconds: number;
-  /**
-   * Required, no default (SPEC §9, P: 30 s): a post is sent only while the agreed latest block's time plus this is at
-   * or before its deadline, and one still pending past that is replaced by a transaction that posts nothing.
+   * Required, no default (SPEC §9, P: 30 s), below half a window: a post is signed and sent only while the agreed
+   * latest block's time plus this is at or before its turn's deadline, and one still pending past that is replaced
+   * by a transaction that posts nothing.
    */
   marginSeconds: number;
   /** Nothing is sent unless the machine's clock is within this of the agreed latest block's time (SPEC §9, P: 10 s). */
@@ -94,17 +92,17 @@ export interface EngineConfig {
    * goes again every tick.
    */
   resendSeconds: number;
-  /** "main" posts on the timetable; "standby" only while the main's keys have been silent long enough (§9). */
+  /**
+   * Whose turns this poster set takes (SPEC §9, Turns, from block times): "main" every window's first half, and its
+   * second half once a batch of its own landed in the first; "standby" a window's second half only when no main
+   * batch is in that window as of a safe block timed past the main's first deadline.
+   */
   role: "main" | "standby";
   /**
    * The other poster set's published keys: the main's for a standby, the standby's for the main. Its batches and our
-   * own set's are the only ones read (D19).
+   * own set's are the only ones read (D19); a standby's turns are read from the main's.
    */
   otherKeys: readonly Hex[];
-  /** After a batch from the other side: filler only until this many blocks have passed with none (§9 handover). */
-  handoverQuietBlocks: bigint;
-  /** A standby takes over after this many whole windows with no batch from the main: under / above the ceiling. */
-  standbyWindows: { under: number; over: number };
   /** Places of every base batch each till is sure of (lowercase address -> places, at most 18 in all). */
   tills: Shares;
   /**
@@ -114,16 +112,10 @@ export interface EngineConfig {
   spareToTills?: boolean;
 }
 
-export const ROLE_DEFAULTS = {
-  role: "main",
-  otherKeys: [],
-  // 10 minutes of 0.2-second blocks: longer than a post takes to land or be cancelled.
-  handoverQuietBlocks: 3000n,
-  standbyWindows: { under: 7, over: 13 },
-} as const satisfies Pick<EngineConfig, "role" | "otherKeys" | "handoverQuietBlocks" | "standbyWindows">;
+export const ROLE_DEFAULTS = { role: "main", otherKeys: [] } as const satisfies Pick<EngineConfig, "role" | "otherKeys">;
 
 /** Sending defaults the decisions give (P); the margin has none and must be set. */
-export const SEND_DEFAULTS = { deadlineSeconds: 600, freshnessSeconds: 10, stuckSeconds: 6, resendSeconds: 30 } as const;
+export const SEND_DEFAULTS = { freshnessSeconds: 10, stuckSeconds: 6, resendSeconds: 30 } as const;
 
 /** Fee raises a post may have at one nonce; a third failure is a cancel at the margin (D11). */
 export const MAX_RAISES = 2;
@@ -156,12 +148,12 @@ export interface TickReport {
    */
   behind: BlockTag[];
   /**
-   * This tick's posts carried filler only: a batch of either set has a payload no source gave, or the safe read is
-   * missing (D19), or the other side posted recently.
+   * This tick's posts carry filler only: a batch of either set has a payload no source gave, or the safe read is
+   * missing (D19).
    */
   filler: boolean;
-  /** A standby's state this tick; null for the main. */
-  standby: "idle" | "active" | null;
+  /** The turn this tick could sign under (its window and deadline), or null: no new Post this tick. */
+  turn: Turn | null;
 }
 
 /** The ids of a payload's 25 places, read through the library so the batch layout lives in one place. */
@@ -195,6 +187,7 @@ export class Engine {
   private readonly keys: readonly Hex[];
   private readonly own: ReadonlySet<Hex>;
   private readonly other: ReadonlySet<Hex>;
+  protected readonly rule: TurnRule;
 
   constructor(
     private readonly store: Store,
@@ -204,16 +197,19 @@ export class Engine {
     private readonly rnd: Random = systemRandom,
   ) {
     checkShares(cfg.tills);
+    for (const k of cfg.otherKeys) if (!/^0x[0-9a-fA-F]{40}$/.test(k)) throw new Error(`otherKeys: ${k} is not an address`);
     this.own = new Set(chain.addresses.map(lower));
     this.other = new Set(cfg.otherKeys.map(lower));
-    this.keys = [...this.own, ...this.other];
-    for (const k of cfg.otherKeys) if (!/^0x[0-9a-fA-F]{40}$/.test(k)) throw new Error(`otherKeys: ${k} is not an address`);
-    if (this.own.size !== chain.addresses.length || this.keys.length !== chain.addresses.length + cfg.otherKeys.length) {
+    // Our own keys first: a read's posters[k] is our key k.
+    this.keys = [...new Set([...chain.addresses, ...cfg.otherKeys].map(lower))];
+    if (this.keys.length !== chain.addresses.length + cfg.otherKeys.length) {
       throw new Error("otherKeys: a key listed twice, or one of our own: the two poster sets share no key");
     }
     const whole = (v: unknown, min: number) => Number.isSafeInteger(v) && (v as number) >= min;
     if (!whole(cfg.marginSeconds, 1)) throw new Error("marginSeconds: required, a whole number of seconds above 0 (SPEC §9)");
-    if (!whole(cfg.deadlineSeconds, cfg.marginSeconds + 1)) throw new Error("deadlineSeconds: a whole number of seconds above marginSeconds");
+    this.rule = new TurnRule(cfg.schedule.windowSeconds, cfg.marginSeconds);
+    if (cfg.role !== "main" && cfg.role !== "standby") throw new Error(`role ${String(cfg.role)}: "main" or "standby"`);
+    if (cfg.role === "standby" && cfg.otherKeys.length === 0) throw new Error("a standby takes its turns from the main's batches: give the main's keys (otherKeys)");
     if (!whole(cfg.freshnessSeconds, 0)) throw new Error("freshnessSeconds: a whole number of seconds");
     if (!whole(cfg.stuckSeconds, 1) || !whole(cfg.resendSeconds, 1)) throw new Error("stuckSeconds, resendSeconds: whole numbers of seconds above 0");
   }
@@ -233,10 +229,6 @@ export class Engine {
     }
   }
 
-  private nowSeconds(): number {
-    return Math.floor(this.clock() / 1000);
-  }
-
   async tick(): Promise<TickReport> {
     const report: TickReport = {
       finalised: 0,
@@ -253,9 +245,8 @@ export class Engine {
       unsimulated: 0,
       behind: [],
       filler: false,
-      standby: null,
+      turn: null,
     };
-    const now = this.nowSeconds();
 
     // (1) Newly final batches of both sets, each key's in its own order, a key stopping at its first batch whose
     // payload no source gave (its places are unknown); taken in by stream index.
@@ -312,51 +303,47 @@ export class Engine {
     const free = () => this.store.queued().filter((x) => !held.has(x.id));
     report.held = this.store.queued().length - free().length;
 
-    // (4) Each key's posts in flight, whatever the role: what is pending is sent again, raised or cancelled.
+    // (4) Each key's posts in flight, whatever the turn: what is pending is sent again, raised or cancelled.
     const lanes: LaneState[] = [];
     for (let k = 0; k < this.chain.keyCount; k++) lanes.push(await this.upkeep(k, lat, latestRoots, fresh, baseFee, report));
 
-    // (5) The other side (§9), from the same agreed reads: its last batch and ours, final or latest. Seeing its batch
-    // since our own last means filler only; real entries again once it has been quiet for handoverQuietBlocks. The
-    // same entry in two posters' batches would mark it as real, so neither may post one the other might also post.
-    const elapsed = this.lastTick === null ? 1 : Math.max(1, now - this.lastTick);
-    this.lastTick = now;
-    const gas = baseFee + this.cfg.priorityFeeWei;
-    const lastOwn = this.lastOf(this.own, lat);
-    const lastOther = this.lastOf(this.other, lat);
-    const filler = unknown || (lastOther !== null && ((lastOwn === null || lastOther.index > lastOwn.index) || lat.block.number - lastOther.block < this.cfg.handoverQuietBlocks));
+    // (5) The turn (SPEC §9, Turns): the right to post for a window from the safe read (its block time and the main
+    // set's batches as of that same block), the time left from the latest. No turn: no new Post this tick, so a
+    // window never holds a batch of each set. A main takes the window's second half once its own batch landed in the
+    // first; a standby only a second half the main left empty.
+    const T = lat.block.time;
+    const elapsed = this.lastTick === null ? 1 : Math.max(1, Number(T) - this.lastTick);
+    this.lastTick = Number(T);
+    const filler = unknown;
     report.filler = filler;
-    if (this.cfg.role === "standby") {
-      // Silent whole windows of the main, by chain time; a main batch ends it at once. A main never seen: no trigger.
-      const W = this.cfg.schedule.windowSeconds;
-      const silent = lastOther === null ? -1 : Math.floor(Number(lat.block.time) / W) - Math.floor(Number(lastOther.time) / W) - 1;
-      const need = gas <= this.cfg.schedule.feeCeilingWei ? this.cfg.standbyWindows.under : this.cfg.standbyWindows.over;
-      report.standby = silent >= need ? "active" : "idle";
-      if (report.standby === "idle") return report;
-    }
+    const turn = safe ? this.turnFor(safe, lat) : null;
+    report.turn = turn;
+    if (turn === null) return report;
 
-    // (6) A dead batch goes out again as the same bytes, on its own key once that key is free (SPEC §9: "this key's
-    // next turn" until turns are built), before any new batch takes the key. One still open holds real entries (one
-    // without was retired in (2)), so while filler only it waits (the other side may carry them) and its key still
-    // posts filler: only our own batches landing after the other side's end filler-only, so an idle key could hold
-    // it forever.
-    if (fresh) {
+    // (6) A dead batch goes out again as the same bytes at its key's next turn, before any new batch takes the key.
+    // One still open holds real entries (one without was retired in (2)), so while filler only it waits: a batch of
+    // either set whose payload is unknown may carry them.
+    if (fresh && !filler) {
       for (const [k, lane] of lanes.entries()) {
-        if (!lane.free || !lane.resign || filler) continue;
-        await this.sign(lane.resign, lat, baseFee, report);
+        if (!lane.free || !lane.resign) continue;
+        await this.sign(lane.resign, lat, turn, baseFee, report);
         report.resigned.push(lane.resign.root);
         lanes[k] = { free: false, resign: null };
       }
     }
 
-    // (7) What the timetable says is due. Booked items due before the other side's last batch were its to post.
+    // (7) What the timetable says is due, by the latest block's time: inside the turn's window, since a turn is only
+    // given while that time plus the margin is at or before a deadline in it. Booked items due before the other set's
+    // last batch were its to post.
+    const gas = baseFee + this.cfg.priorityFeeWei;
+    const lastOther = this.lastTimeOf(this.other, lat);
     const posted = {
       lastBaseWindow: this.store.lastBaseWindow,
       booked: this.store.placedSlots,
       bookedCount: this.store.bookedCount,
-      ...(lastOther ? { bookedFrom: Number(lastOther.time) } : {}),
+      ...(lastOther !== null ? { bookedFrom: Number(lastOther) } : {}),
     };
-    const slots = due(now, gas, this.cfg.schedule, posted, this.store.bookings, elapsed);
+    const slots = due(Number(T), gas, this.cfg.schedule, posted, this.store.bookings, elapsed);
     for (const s of slots) {
       const id = slotId(s);
       // While filler only, booked slots wait (never dropped): their capacity is for real entries. Nothing is sent
@@ -375,7 +362,7 @@ export class Engine {
       const root = toHex(chunkAddress(payload)) as Hex;
       // Frozen before any operator sees it: a simulation shows it as much as a broadcast does.
       this.store.freeze({ root, slot: id, payload: toHex(payload) as Hex, entries: placed.map((e) => toHex(e) as Hex), key, at: this.clock() });
-      await this.sign(this.store.batches.get(root)!, lat, baseFee, report);
+      await this.sign(this.store.batches.get(root)!, lat, turn, baseFee, report);
       lanes[key] = { free: false, resign: null };
       report.posted.push(id);
     }
@@ -545,16 +532,16 @@ export class Engine {
   }
 
   /**
-   * A new Post for a frozen batch on its key, with the key's seq and a deadline from the latest block's time, its
-   * transaction at the key's next nonce: journaled, simulated, then sent. A refused simulation is cancelled at once
-   * (its nonce must be spent); one with no answer stays journaled and the next tick's upkeep sends it.
+   * A new Post for a frozen batch on its key, with the key's seq and the turn's deadline, its transaction at the key's
+   * next nonce: journaled, simulated, then sent. A refused simulation is cancelled at once (its nonce must be spent);
+   * one with no answer stays journaled and the next tick's upkeep sends it.
    */
-  private async sign(x: OurBatch, lat: PostersSync, baseFee: bigint, report: TickReport): Promise<void> {
+  private async sign(x: OurBatch, lat: PostersSync, turn: Turn, baseFee: bigint, report: TickReport): Promise<void> {
     const k = x.key;
     const payload = fromHex(x.payload);
     // The key's own count at the latest block, from both operators.
     const seq = lat.posters[k]!.count;
-    const deadline = lat.block.time + BigInt(this.cfg.deadlineSeconds);
+    const deadline = turn.deadline;
     const sig = await this.chain.signPost(k, chunkAddress(payload), deadline, seq);
     const nonce = this.store.nextNonce(k);
     const tx = await this.chain.signPostFor(k, nonce, { payload, seq, deadline, sig }, this.fees(baseFee));
@@ -571,16 +558,41 @@ export class Engine {
     }
   }
 
-  /** The last batch, final or latest, from any of `keys`. */
-  private lastOf(keys: ReadonlySet<Hex>, lat: PostersSync): LastBatch | null {
-    let best: LastBatch | null = null;
+  /**
+   * Rule M or S from the safe read alone; the latest block only says whether the margin is left. The property test
+   * overrides it to show that the rules fail without the safe read or without rule M's gate.
+   */
+  protected turnFor(safe: PostersSync, lat: PostersSync): Turn | null {
+    const T = lat.block.time;
+    if (this.cfg.role === "main") return mainHeldTurn(this.rule, this.snapshot(safe, this.own), T) ?? mainTurn(this.rule, safe.block.time, T);
+    return standbyTurn(this.rule, this.snapshot(safe, this.other), T);
+  }
+
+  /**
+   * The turn's snapshot: the safe block's time and the main set's batch times as of that same block. The batches
+   * taken in as final are at or below it (the read refuses a block below theirs), the read gives every later one;
+   * those before the block's window are left out.
+   */
+  private snapshot(safe: PostersSync, main: ReadonlySet<Hex>): Snapshot {
+    const from = windowOf(this.rule, safe.block.time);
+    const times: bigint[] = [];
     for (const [p, f] of this.store.finals) {
-      if (keys.has(p) && (!best || f.last > best.index)) best = { index: f.last, block: f.lastBlock, time: f.times[f.times.length - 1]! };
+      if (!main.has(p)) continue;
+      for (let i = f.times.length - 1; i >= 0 && f.times[i]! >= from; i--) times.push(f.times[i]!);
     }
-    for (const b of batchesOf(lat)) {
-      if (keys.has(lower(toHex(b.poster))) && (!best || b.index > best.index)) best = { index: b.index, block: b.blockNumber, time: b.time };
+    for (const b of batchesOf(safe)) if (main.has(lower(toHex(b.poster)))) times.push(b.time);
+    return { blockTime: safe.block.time, mainBatchTimes: times };
+  }
+
+  /** The time of the last batch, final or latest, from any of `keys` (block times never go down along the stream). */
+  private lastTimeOf(keys: ReadonlySet<Hex>, lat: PostersSync): bigint | null {
+    let last: bigint | null = null;
+    for (const [p, f] of this.store.finals) {
+      const t = f.times[f.times.length - 1];
+      if (keys.has(p) && t !== undefined && (last === null || t > last)) last = t;
     }
-    return best;
+    for (const b of batchesOf(lat)) if (keys.has(lower(toHex(b.poster))) && (last === null || b.time > last)) last = b.time;
+    return last;
   }
 
   /** The slot's own key in rotation; a key that is not free is passed over. */
@@ -620,12 +632,6 @@ export class Engine {
     const b = this.store.bookings.find((x) => x.id === s.booking);
     return b ? new Map([[b.till, TILL_PLACES]]) : new Map();
   }
-}
-
-interface LastBatch {
-  index: number;
-  block: bigint;
-  time: bigint;
 }
 
 const lower = (h: string) => h.toLowerCase() as Hex;

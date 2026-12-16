@@ -14,17 +14,19 @@ type Hex = `0x${string}`;
 
 interface FileConfig {
   /**
-   * "poster" = the main poster; "standby" = posts only while the main's keys are silent; "mirror" = stores every
-   * final batch and every final record page on Swarm (needs `bee`, no keys, no inbox).
+   * "poster" = the main poster, every window's first half and the second half of a window it holds; "standby" = only
+   * the second half of a window with no main batch in it; both from block times (SPEC §9, Turns). "mirror" = stores
+   * every final batch and every final record page on Swarm (needs `bee`, no keys, no inbox).
    */
   mode: "poster" | "standby" | "mirror";
   /** The mirror's Bee and its own postage batch. */
   bee?: { url: string; batchId: string };
   mirror?: { maxPerTick?: number };
-  /** The other side's published poster addresses (the main's, for a standby; the standby's, for the main). */
+  /**
+   * The other poster set's published addresses (the main's, for a standby; the standby's, for the main): with our
+   * own, the only batches read; an entry a batch of either set carries is not placed again.
+   */
   otherKeys?: Hex[];
-  handoverQuietBlocks?: string;
-  standbyWindows?: { under: number; over: number };
   chainId: string;
   stream: Hex;
   operators: ChainConfig["operators"];
@@ -45,9 +47,10 @@ interface FileConfig {
   schedule?: Partial<Omit<ScheduleConfig, "feeCeilingWei">> & { feeCeilingWei?: string };
   priorityFeeWei?: string;
   gasLimit?: string;
-  /** A post's deadline, in seconds after the agreed latest block's time (default 600). */
-  deadlineSeconds?: number;
-  /** Required, no default (SPEC §9 starts it at 30): no post sent or left pending within this of its deadline. */
+  /**
+   * Required, no default (SPEC §9 starts it at 30), below half a window: no post signed, sent or left pending within
+   * this of its deadline. Deadlines are the turn's: the end of the window's first half, or of the window.
+   */
   marginSeconds: number;
   /** Nothing sent unless the machine's clock is within this of the latest block's time (default 10). */
   freshnessSeconds?: number;
@@ -65,6 +68,9 @@ async function main() {
   if (c.mode === "mirror") return runMirror(c);
   if (c.mode !== "poster" && c.mode !== "standby") throw new Error(`mode ${String(c.mode)}: "poster", "standby" or "mirror"`);
   if (c.mode === "standby" && !c.otherKeys?.length) throw new Error("a standby needs the main poster's published keys (otherKeys)");
+  for (const gone of ["deadlineSeconds", "handoverQuietBlocks", "standbyWindows"]) {
+    if (gone in c) throw new Error(`${gone} is gone: turns from block times decide when each set posts and each post's deadline (SPEC §9)`);
+  }
   const keys = readPosterSet(c.posterKeysFile, c.gasKeysFile);
   const tills = new Map((c.tills ?? []).map((s) => [s.address.toLowerCase(), s.share] as const));
   if (tills.size !== (c.tills ?? []).length) throw new Error("a till is listed twice");
@@ -77,15 +83,12 @@ async function main() {
     schedule,
     priorityFeeWei: BigInt(c.priorityFeeWei ?? "1000000"),
     gasLimit: BigInt(c.gasLimit ?? "250000"),
-    deadlineSeconds: c.deadlineSeconds ?? SEND_DEFAULTS.deadlineSeconds,
     marginSeconds: c.marginSeconds,
     freshnessSeconds: c.freshnessSeconds ?? SEND_DEFAULTS.freshnessSeconds,
     stuckSeconds: c.stuckSeconds ?? SEND_DEFAULTS.stuckSeconds,
     resendSeconds: c.resendSeconds ?? SEND_DEFAULTS.resendSeconds,
     role: c.mode === "standby" ? "standby" : "main",
-    otherKeys: c.otherKeys ?? [],
-    handoverQuietBlocks: c.handoverQuietBlocks ? BigInt(c.handoverQuietBlocks) : ROLE_DEFAULTS.handoverQuietBlocks,
-    standbyWindows: c.standbyWindows ?? ROLE_DEFAULTS.standbyWindows,
+    otherKeys: c.otherKeys ?? ROLE_DEFAULTS.otherKeys,
     tills,
     spareToTills: c.spareToTills ?? true,
   };
@@ -112,7 +115,8 @@ async function main() {
     const t = Date.now();
     try {
       const r = await engine.tick();
-      const state = `${r.standby ?? "main"}${r.filler ? ", filler only" : ""}`;
+      const turn = r.turn ? `turn to ${r.turn.deadline}` : "no turn";
+      const state = `${turn}${r.filler ? ", filler only" : ""}${r.behind.length ? `, behind at ${r.behind.join(" ")}` : ""}`;
       if (state !== lastState) console.log(`${new Date().toISOString()} ${state}`);
       lastState = state;
       const moved = r.posted.length + r.resigned.length + r.raised.length + r.cancelled.length + r.dead.length + r.requeued.length + r.retired.length;

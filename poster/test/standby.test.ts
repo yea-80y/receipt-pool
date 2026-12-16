@@ -1,6 +1,7 @@
-// A main poster and a standby on one chain (spec §9): tills hand every entry to both; the standby takes over only
-// after the main's keys have been silent long enough; whoever sees the other's batch posts filler until the other has
-// been quiet; no entry ever lands twice.
+// A main poster set and a standby set on one chain, in turns from block times (SPEC §9, Turns): the main every
+// window's first half, and the second half of a window it holds (its own batch landed in the first); the standby only
+// the second half of a window with no main batch in it, as of a safe block timed past the main's first deadline.
+// Tills hand every entry to both. No window holds a batch of each set; no entry lands twice in their batches.
 
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
@@ -9,25 +10,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { entryAt, equal, toHex, type Bytes } from "../../src/index.ts";
-import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, type EngineConfig, type TickReport } from "../src/engine.ts";
+import { Engine, SEND_DEFAULTS, type EngineConfig, type TickReport } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
-import { FakeChain, TILL, TILLS } from "./fake-chain.ts";
+import { FakeChain, TILL, TILLS, type Landed } from "./fake-chain.ts";
 
 const W = 600;
-const T0 = 1000 * W * 1000 + 1000;
-const BLOCKS_PER_WINDOW = 3000; // 0.2-second blocks
+const T0 = 1000 * W * 1000 + 1000; // 1 s into window 1000
 const BASE: Omit<EngineConfig, "role" | "otherKeys"> = {
   schedule: DEFAULT_SCHEDULE,
   priorityFeeWei: 1_000_000n,
   gasLimit: 250_000n,
   ...SEND_DEFAULTS,
   marginSeconds: 30,
-  handoverQuietBlocks: ROLE_DEFAULTS.handoverQuietBlocks,
-  standbyWindows: ROLE_DEFAULTS.standbyWindows,
   tills: TILLS,
 };
 const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, TILL);
+const MAIN_KEYS = [0, 1, 2, 3];
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -37,6 +36,7 @@ afterEach(() => {
 async function pair() {
   const clock = { t: T0 };
   const chain = new FakeChain(7, () => clock.t);
+  chain.autoSafe = true;
   const mainPort = chain.view(0, 4);
   const standbyPort = chain.view(4, 3);
   const open = () => {
@@ -54,32 +54,43 @@ async function pair() {
     ms.add(e, TILL, clock.t);
     ss.add(e, TILL, clock.t);
   };
+  const mainAddrs = new Set<string>(mainPort.addresses);
   const standbyAddrs = new Set<string>(standbyPort.addresses);
+  const byMain = () => chain.landed.filter((b) => mainAddrs.has(toHex(b.poster)));
   const byStandby = () => chain.landed.filter((b) => standbyAddrs.has(toHex(b.poster)));
-  // One minute of chain: the given posters tick, the chain mines, 300 empty blocks follow.
+  /** Windows that hold a batch of each set: never any. */
+  const shared = () => {
+    const m = new Set(byMain().map(windowOf));
+    return [...new Set(byStandby().map(windowOf))].filter((w) => m.has(w));
+  };
+  // One minute of chain: the given posters tick, the chain mines, a few empty blocks follow.
   const minute = async (who: Engine[]) => {
     const reports: TickReport[] = [];
     for (const e of who) reports.push(await e.tick());
     chain.mine();
-    chain.mineEmpty(BLOCKS_PER_WINDOW / 10 - 1);
+    chain.mineEmpty(4);
     clock.t += 60_000;
     return reports;
   };
-  return { chain, clock, ms, ss, main, standby, both, byStandby, minute };
+  return { chain, clock, ms, ss, main, standby, both, byMain, byStandby, shared, minute };
 }
 
+const windowOf = (b: Landed) => Number(b.time / BigInt(W));
+const offsetOf = (b: Landed) => Number(b.time % BigInt(W));
 const entry = () => new Uint8Array(randomBytes(160));
 const occurrences = (chain: FakeChain, e: Bytes) =>
   chain.landed.reduce((n, b) => n + Array.from({ length: 25 }, (_, k) => k).filter((k) => equal(entryAt(b.payload, k), e)).length, 0);
-const isFiller = (chain: FakeChain, k: number, known: Bytes[]) => known.every((e) => Array.from({ length: 25 }, (_, j) => j).every((j) => !equal(entryAt(chain.landed[k]!.payload, j), e)));
 
-test("a healthy main: the standby never posts, and its copy of the queue drains as the main's batches go final", async () => {
+test("a healthy main: the standby never posts, its copy of the queue drains as the main's batches go final", async () => {
   const p = await pair();
   const es = Array.from({ length: 40 }, entry);
   for (const e of es) p.both(e);
   for (let m = 0; m < 20 * 10; m++) {
-    const [, s] = await p.minute([p.main, p.standby]);
-    assert.equal(s!.standby, "idle");
+    const [mr, sr] = await p.minute([p.main, p.standby]);
+    assert.deepEqual([sr!.turn, sr!.posted], [null, []], "every window has a main batch in its first half");
+    // From the tick after its batch landed, the whole window is the main's, second half included.
+    const w = BigInt(1000 + Math.floor(m / 10)) * BigInt(W);
+    assert.deepEqual(mr!.turn, m % 10 === 0 ? { window: w, deadline: w + BigInt(W / 2 - 1) } : { window: w, deadline: w + BigInt(W - 1) });
     if (m % 10 === 5) p.chain.finalise();
   }
   assert.equal(p.byStandby().length, 0);
@@ -88,86 +99,89 @@ test("a healthy main: the standby never posts, and its copy of the queue drains 
   assert.equal(p.ss.entries.size, 0, "the standby dropped every entry the main landed");
 });
 
-test("the main stops: after 7 silent windows the standby takes over, filler first, then each entry once", async () => {
+/** Window 1000 with the main's posts stuck: the standby takes its second half. */
+async function stuckMain() {
   const p = await pair();
-  const before = Array.from({ length: 10 }, entry);
-  for (const e of before) p.both(e);
-  await p.minute([p.main, p.standby]); // window 1000: the main posts, then dies
-  p.chain.finalise();
-  const after = Array.from({ length: 10 }, entry);
-  for (const e of after) p.both(e);
-  let firstWindow: number | null = null;
-  for (let m = 1; m < 12 * 10; m++) {
-    const [s] = await p.minute([p.standby]);
-    if (s!.posted.length && firstWindow === null) {
-      firstWindow = Math.floor((p.clock.t - 60_000) / 1000 / W);
-      assert.equal(s!.filler, true, "its first batch is filler only");
-    }
-    if (m % 10 === 5) p.chain.finalise();
-  }
-  assert.equal(firstWindow, 1008, "main last in 1000; 1001-1007 silent");
-  const sIdx = p.chain.landed.map((b, k) => [b, k] as const).filter(([b]) => p.byStandby().includes(b)).map(([, k]) => k);
-  assert.ok(isFiller(p.chain, sIdx[0]!, [...before, ...after]));
-  for (const e of [...before, ...after]) assert.equal(occurrences(p.chain, e), 1);
-  assert.equal(p.ss.entries.size, 0);
-});
-
-test("above the fee ceiling the standby waits 13 windows, not 7", async () => {
-  const p = await pair();
-  p.chain.baseFeeWei = 80_000_000n;
-  await p.minute([p.main, p.standby]); // window 1000: the first batch goes out whatever the price
-  const states: [number, string][] = [];
-  for (let m = 1; m < 16 * 10; m++) {
-    const [s] = await p.minute([p.standby]);
-    states.push([Math.floor((p.clock.t - 60_000) / 1000 / W), s!.standby!]);
-  }
-  assert.ok(states.filter(([w]) => w <= 1013).every(([, st]) => st === "idle"));
-  assert.ok(states.filter(([w]) => w >= 1014).every(([, st]) => st === "active"));
-});
-
-test("a standby that has never seen a batch from the main does not take over", async () => {
-  const p = await pair();
-  for (let m = 0; m < 10 * 10; m++) {
-    const [s] = await p.minute([p.standby]);
-    assert.equal(s!.standby, "idle");
-  }
-  assert.equal(p.chain.sent.length, 0);
-});
-
-test("the main comes back: filler only, the standby stops at its batch, real entries only after the quiet blocks", async () => {
-  const p = await pair();
-  await p.minute([p.main, p.standby]);
-  p.chain.finalise();
-  for (let m = 1; m < 10 * 10; m++) {
-    await p.minute([p.standby]);
-    if (m % 10 === 5) p.chain.finalise();
-  }
-  const standbyBefore = p.byStandby().length;
-  assert.ok(standbyBefore >= 2, "the standby has taken over");
-  const during = Array.from({ length: 30 }, entry);
-  for (const e of during) p.both(e);
-  // The main is back. Its first batch must be filler, and the standby goes idle at once.
+  const es = Array.from({ length: 10 }, entry);
+  for (const e of es) p.both(e);
+  for (const k of MAIN_KEYS) p.chain.censorKeys.add(k);
   const reports: TickReport[][] = [];
-  for (let m = 0; m < 6 * 10; m++) {
+  for (let m = 0; m < 10; m++) reports.push(await p.minute([p.main, p.standby]));
+  return { ...p, es, reports };
+}
+
+test("a stuck main post is dead past W + L/2 - 1, and the standby posts once, in that window's second half", async () => {
+  const p = await stuckMain();
+  const [x] = [...p.ms.batches.values()];
+  assert.equal(x!.attempts[0]!.deadline, BigInt(1000 * W + W / 2 - 1));
+  const mainDead = p.reports.findIndex(([mr]) => mr!.dead.length > 0);
+  assert.equal(mainDead, 5, "found dead at the first safe block of the second half");
+  assert.deepEqual(p.reports.map(([, sr]) => sr!.posted.length), [0, 0, 0, 0, 0, 1, 0, 0, 0, 0], "once: its base batch for the window");
+  assert.ok(p.reports.slice(0, 5).every(([, sr]) => sr!.turn === null), "never in the first half");
+  assert.equal(p.reports[5]![1]!.turn!.deadline, BigInt(1000 * W + W - 1));
+  const [s] = p.byStandby();
+  assert.deepEqual([windowOf(s!), offsetOf(s!) >= W / 2], [1000, true]);
+  assert.deepEqual([p.byMain().length, p.shared()], [0, []]);
+  for (const e of p.es) assert.equal(occurrences(p.chain, e), 1, "carried by the standby's batch");
+  // The main's signed post can no longer land: a third party sending it now is refused Expired.
+  p.chain.frontRun(x!.attempts[0]!.txs[0]!.raw);
+  assert.deepEqual(p.chain.refused.map((r) => r.reason), ["Expired"]);
+  assert.equal(p.byMain().length, 0);
+});
+
+test("the main back the next window drops the standby's entries: each lands once, and the standby stands down", async () => {
+  const p = await stuckMain();
+  p.chain.censorKeys.clear();
+  const reports: TickReport[][] = [];
+  for (let m = 0; m < 30; m++) {
     reports.push(await p.minute([p.main, p.standby]));
     if (m % 10 === 5) p.chain.finalise();
   }
-  const firstMain = reports.find(([mr]) => mr!.posted.length)![0]!;
-  assert.equal(firstMain.filler, true);
-  const afterMainFirst = reports.slice(reports.findIndex(([mr]) => mr!.posted.length) + 1);
-  assert.ok(afterMainFirst.every(([, sr]) => sr!.standby === "idle" && sr!.posted.length === 0), "the standby stopped");
-  // Real entries from the main only once handoverQuietBlocks have passed since the standby's last batch.
-  const quietFrom = reports.findIndex(([mr]) => mr!.posted.length && !mr!.filler);
-  assert.ok(quietFrom > 0);
-  const firstFiller = reports.findIndex(([mr]) => mr!.posted.length);
-  assert.ok(quietFrom - firstFiller >= 10, "at least the quiet blocks (one window) between");
-  for (let m = 0; m < 20; m++) {
-    await p.minute([p.main, p.standby]);
-    if (m % 10 === 5) p.chain.finalise();
-  }
-  for (const e of during) assert.equal(occurrences(p.chain, e), 1);
+  assert.ok(reports.every(([, sr]) => sr!.posted.length === 0), "the main holds every window from 1001");
+  assert.ok(reports[0]![0]!.posted.length > 0, "the main posts at its next turn");
+  const main1001 = p.byMain().filter((b) => windowOf(b) === 1001);
+  assert.ok(main1001.length > 0);
+  for (const e of p.es) assert.equal(occurrences(p.chain, e), 1, "once in the batches of the two sets");
+  assert.deepEqual(p.shared(), []);
   assert.equal(p.ms.entries.size, 0);
   assert.equal(p.ss.entries.size, 0);
+  assert.deepEqual(p.chain.refused.filter((r) => r.reason !== "Expired"), []);
+});
+
+test("a main whose first-half batch landed takes the second half too, with deadline W + L - 1; one whose did not, does not", async () => {
+  for (const landed of [true, false]) {
+    const p = await pair();
+    // Booked items through window 1001: one at 2 s, one at 278 s (too late for the first half's margin), one at 554 s.
+    const start = 1001 * W + 2;
+    const b = book(start - 3600, start, 13 * 18) as Booking;
+    p.ms.addBooking(b, T0);
+    for (let m = 0; m < 10; m++) await p.minute([p.main, p.standby]); // window 1000, the main's
+    if (!landed) for (const k of MAIN_KEYS) p.chain.censorKeys.add(k);
+    const reports: TickReport[][] = [];
+    for (let m = 0; m < 10; m++) reports.push(await p.minute([p.main, p.standby]));
+    const secondHalf = reports.slice(5);
+    const item1 = [...p.ms.batches.values()].find((x) => x.slot === `b:${b.id}:1`);
+    if (landed) {
+      assert.ok(secondHalf.every(([mr]) => mr!.turn?.deadline === BigInt(1001 * W + W - 1)));
+      assert.equal(item1!.attempts[0]!.deadline, BigInt(1001 * W + W - 1));
+      const lands = p.chain.landed.find((l) => toHex(l.root) === item1!.root)!;
+      assert.deepEqual([windowOf(lands), offsetOf(lands) >= W / 2], [1001, true], "landed in the second half");
+      assert.ok(secondHalf.every(([, sr]) => sr!.posted.length === 0));
+    } else {
+      assert.ok(secondHalf.every(([mr]) => mr!.turn === null && mr!.posted.length === 0), "no second deadline without a batch of its own in the first half");
+      assert.equal(item1, undefined);
+      assert.equal(p.byStandby().filter((x) => windowOf(x) === 1001).length, 1, "the standby took the second half");
+    }
+    assert.deepEqual(p.shared(), []);
+  }
+});
+
+test("a main that never posts: the standby posts in each window's second half, never in a first half", async () => {
+  const p = await pair();
+  for (let m = 0; m < 30; m++) await p.minute([p.standby]);
+  const s = p.byStandby();
+  assert.deepEqual(s.map(windowOf), [1000, 1001, 1002]);
+  assert.ok(s.every((b) => offsetOf(b) >= W / 2));
 });
 
 test("a standby's posts, keys and fees never depend on its queue", async () => {
@@ -191,35 +205,6 @@ test("a standby's posts, keys and fees never depend on its queue", async () => {
   assert.deepEqual(runs[1]!.sent, runs[0]!.sent);
 });
 
-test("the main back during a booking: its booked batches wait until the standby has been quiet for the set blocks", async () => {
-  const p = await pair();
-  await p.minute([p.main, p.standby]);
-  p.chain.finalise();
-  // The standby posts at the start of windows 1008 and 1009; the main comes back 3 minutes into 1009, so 900 blocks
-  // after the standby's last batch: well inside the 3,000 quiet blocks.
-  for (let m = 1; m < 9 * 10 + 3; m++) {
-    await p.minute([p.standby]);
-    if (m % 10 === 5) p.chain.finalise();
-  }
-  // A booking whose hour starts as the main comes back: items every 100 s.
-  const now = Math.floor(p.clock.t / 1000);
-  const b = book(now - 3600, now, 36 * 18) as Booking;
-  p.ms.bookings.push(b); // made an hour ago (the journal path is tested elsewhere)
-  p.ss.bookings.push(b);
-  // The main's first batch lands in a block of its own, after the standby's last: from then on only the quiet
-  // blocks hold the main's booked batches back (the "other since our last" rule no longer does).
-  await p.minute([p.main]);
-  for (let m = 0; m < 4 * 10; m++) {
-    await p.minute([p.main, p.standby]);
-    if (m % 10 === 5) p.chain.finalise();
-  }
-  const blockOf = (root: string) => p.chain.landed.find((x) => toHex(x.root) === root)?.blockNumber;
-  const lastStandby = p.byStandby().at(-1)!.blockNumber;
-  const mainBooked = [...p.ms.batches.values()].filter((x) => x.slot.startsWith("b:")).map((x) => blockOf(x.root)).filter((x) => x !== undefined);
-  assert.ok(mainBooked.length > 0, "the main posted booked batches once quiet");
-  assert.ok(mainBooked.every((n) => n! - lastStandby >= ROLE_DEFAULTS.handoverQuietBlocks), "none within the quiet blocks");
-});
-
 test("a takeover mid-booking: the standby posts the booked items due after the main's last batch, none before", async () => {
   const p = await pair();
   const now = Math.floor(T0 / 1000);
@@ -233,18 +218,13 @@ test("a takeover mid-booking: the standby posts the booked items due after the m
   }
   const mainBooked = [...p.ms.placedSlots].filter((s) => s.startsWith("b:")).length;
   assert.ok(mainBooked > 0 && mainBooked < 18);
-  let fillerTicks = 0;
   for (let m = 0; m < 15 * 10; m++) {
-    const [r] = await p.minute([p.standby]);
-    if (r!.filler && r!.posted.length) {
-      fillerTicks++;
-      assert.ok(r!.posted.every((s) => s.startsWith("w:")), "a filler tick posts its base batch only; booked slots wait");
-    }
+    await p.minute([p.standby]);
     if (m % 10 === 5) p.chain.finalise();
   }
-  assert.ok(fillerTicks >= 1);
   const standbyBooked = [...p.ss.placedSlots].filter((s) => s.startsWith("b:"));
   assert.equal(mainBooked + standbyBooked.length, 18, "every item once between them");
   const mainSet = new Set([...p.ms.placedSlots].filter((s) => s.startsWith("b:")));
   assert.ok(standbyBooked.every((s) => !mainSet.has(s)));
+  assert.deepEqual(p.shared(), []);
 });

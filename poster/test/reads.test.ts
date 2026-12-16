@@ -27,7 +27,6 @@ const CFG: EngineConfig = {
   marginSeconds: 30,
   ...ROLE_DEFAULTS,
   otherKeys: [toHex(OTHER) as Hex],
-  handoverQuietBlocks: 0n,
   tills: TILLS,
 };
 
@@ -164,6 +163,7 @@ test("a read below the block the points were read at is a lag: nothing judged, t
   delete p.chain.lag.finalized;
   p.chain.lag.latest = 1_000;
   p.advance(W);
+  p.chain.makeSafe();
   const sent = p.chain.sent.length;
   const blind = await p.engine.tick();
   assert.deepEqual([blind.behind, blind.posted, p.chain.sent.length], [["latest"], [], sent]);

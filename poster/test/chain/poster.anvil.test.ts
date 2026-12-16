@@ -1,6 +1,7 @@
 // The poster against a local anvil, through the real RpcChain: signed transactions, the library's two-operator
-// reader, the stream contract at the fixtures' address. Windows of 2 s; the fee ceiling is lifted (anvil's base
-// fee is far above Base's). Needs anvil and a forge build: npm run test:chain.
+// reader, the stream contract at the fixtures' address. Windows of 60 s, block times set with
+// anvil_setNextBlockTimestamp (one slot an epoch: the safe block is the one before the latest); the fee ceiling is
+// lifted (anvil's base fee is far above Base's). Needs anvil and a forge build: npm run test:chain.
 
 import { afterEach, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
@@ -39,24 +40,65 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+const L = 60n;
 const CFG: EngineConfig = {
-  schedule: { ...DEFAULT_SCHEDULE, windowSeconds: 2, feeCeilingWei: 10n ** 18n },
+  schedule: { ...DEFAULT_SCHEDULE, windowSeconds: Number(L), feeCeilingWei: 10n ** 18n },
   priorityFeeWei: 1_000_000n,
   gasLimit: 250_000n,
-  deadlineSeconds: 600,
-  marginSeconds: 30,
-  // Anvil makes a block only for a transaction or when asked: these tests keep their own clock, not the chain's.
-  freshnessSeconds: 3600,
+  marginSeconds: 10,
+  freshnessSeconds: 10,
   stuckSeconds: 1000,
   resendSeconds: 1,
   ...ROLE_DEFAULTS,
   tills: TILLS,
 };
 
-async function poster(keys = 2, cfg: EngineConfig = CFG, sub = "", clock = { t: Math.floor(Date.now() / 2000) * 2000 + 100 }) {
-  // (The clock starts at a window's start, so the half-second steps below never cross into another one.)
+/** The poster's clock, following the chain's latest block. */
+const clock = { t: 0 };
+/**
+ * Anvil answers eth_sendRawTransaction before its miner seals the block: waits until the pool is empty, so a block
+ * whose time a test sets next never carries a transaction sent before it.
+ */
+async function settled(): Promise<void> {
+  for (let k = 0; k < 200; k++) {
+    const s = await a.rpc("txpool_status", []);
+    if (BigInt(s.pending) + BigInt(s.queued) === 0n) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error("anvil's pool did not drain");
+}
+/** Blocks at these chain times; the poster's clock then reads the last. */
+async function blocksAt(...times: bigint[]): Promise<void> {
+  await settled();
+  for (const t of times) {
+    await a.rpc("anvil_setNextBlockTimestamp", [Number(t)]);
+    await a.rpc("evm_mine", []);
+  }
+  clock.t = Number(await a.time()) * 1000 + 100;
+}
+/** The next block (a transaction's, under automine) at chain time t. */
+async function nextAt(t: bigint): Promise<void> {
+  await a.rpc("anvil_setNextBlockTimestamp", [Number(t)]);
+}
+/** Three blocks, a second apart: what was latest is final. */
+async function finalise(): Promise<void> {
+  await settled();
+  await a.finalise();
+  clock.t = Number(await a.time()) * 1000 + 100;
+}
+/** The start of a window at least a minute ahead of the chain. */
+async function aWindow(): Promise<bigint> {
+  return ((await a.time()) / L + 2n) * L;
+}
+
+/** A poster set of `keys` key pairs, and its poster keys' addresses (what the other set is told). */
+function keySet(keys: number) {
   const fresh = () => Array.from({ length: keys }, () => toHex(new Uint8Array(randomBytes(32))) as Hex);
   const set = { poster: fresh(), gas: fresh() };
+  return { set, addresses: set.poster.map((k) => privateKeyToAccount(k).address.toLowerCase() as Hex) };
+}
+
+async function poster(keys = 2, cfg: EngineConfig = CFG, sub = "", set = keySet(keys).set) {
   // Only the gas keys are funded: a poster key holds nothing and never sends.
   for (const k of set.gas) await a.fund(Buffer.from(privateKeyToAccount(k).address.slice(2), "hex"));
   const chain = new RpcChain(
@@ -66,28 +108,46 @@ async function poster(keys = 2, cfg: EngineConfig = CFG, sub = "", clock = { t: 
   const store = Store.open(join(dir, sub));
   const engine = new Engine(store, chain, cfg, () => clock.t);
   await engine.init();
-  return { chain, store, engine, clock };
+  return { chain, store, engine };
 }
 
 const entry = () => new Uint8Array(randomBytes(160));
 async function streamEntries(): Promise<Bytes[][]> {
+  await settled();
   const t = httpTransport(a.url);
   const s = await syncStream([{ name: "a", transport: t }, { name: "b", transport: t }], { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { blockTag: "latest" });
   return s.batches.map((b) => Array.from({ length: 25 }, (_, k) => entryAt(b.payload!, k)));
 }
 const count = (all: Bytes[][], e: Bytes) => all.flat().filter((x) => equal(x, e)).length;
 
-test("real transactions: batches land from rotating keys, entries go out once and leave when final", async () => {
-  const { store, engine, clock } = await poster();
+/** Every transaction mined so far that reverted. */
+async function reverted(): Promise<string[]> {
+  await settled();
+  const head = Number(BigInt(await a.rpc("eth_blockNumber", [])));
+  const out: string[] = [];
+  for (let n = 0; n <= head; n++) {
+    for (const tx of (await a.rpc("eth_getBlockByNumber", [`0x${n.toString(16)}`, true])).transactions) {
+      if ((await a.rpc("eth_getTransactionReceipt", [tx.hash])).status !== "0x1") out.push(tx.hash);
+    }
+  }
+  return out;
+}
+
+test("real transactions: batches land from rotating keys in their turns, entries go out once and leave when final", async () => {
+  const W0 = await aWindow();
+  await blocksAt(W0 + 1n, W0 + 2n);
+  const { store, engine } = await poster();
   const es = Array.from({ length: 30 }, entry);
   for (const e of es) store.add(e, TILL, clock.t);
-  assert.equal((await engine.tick()).posted.length, 1);
-  clock.t += 2000;
-  assert.equal((await engine.tick()).posted.length, 1);
-  await a.finalise();
-  clock.t += 500;
-  const r = await engine.tick();
-  assert.equal(r.finalised, 2);
+  await nextAt(W0 + 3n);
+  const r0 = await engine.tick();
+  assert.deepEqual([r0.posted.length, r0.turn], [1, { window: W0, deadline: W0 + L / 2n - 1n }]);
+  await blocksAt(W0 + L + 1n, W0 + L + 2n);
+  await nextAt(W0 + L + 3n);
+  const r1 = await engine.tick();
+  assert.deepEqual([r1.posted.length, r1.finalised], [1, 1], "the first is final a window on");
+  await finalise();
+  assert.equal((await engine.tick()).finalised, 1);
   assert.equal(store.entries.size, 0);
   const all = await streamEntries();
   assert.equal(all.length, 2);
@@ -96,43 +156,70 @@ test("real transactions: batches land from rotating keys, entries go out once an
   assert.notEqual(posters[0], posters[1], "two windows, two keys");
 });
 
-test("a standby on a real node: idle while the main posts, takes over on chain time, filler first, each entry once", async () => {
-  // Windows of 2 s; the standby takes over after 2 silent windows; 2 quiet blocks.
-  const roles = { handoverQuietBlocks: 2n, standbyWindows: { under: 2, over: 2 } };
-  const clock = { t: Math.floor(Date.now() / 2000) * 2000 + 100 };
-  const main = await poster(2, { ...CFG, ...roles, role: "main", otherKeys: [] }, "main", clock);
-  const sb = await poster(1, { ...CFG, ...roles, role: "standby", otherKeys: main.chain.addresses }, "standby", clock);
-  const es = Array.from({ length: 6 }, entry);
-  for (const e of es) {
+test("main and standby on a real node, in turns from block times: the standby takes the window the main missed; each entry once, nothing reverted", async () => {
+  const W0 = await aWindow();
+  const [W1, W2, HALF] = [W0 + L, W0 + 2n * L, L / 2n];
+  const m = keySet(2);
+  const s = keySet(1);
+  await blocksAt(W0 + 1n, W0 + 2n);
+  const main = await poster(2, { ...CFG, role: "main", otherKeys: s.addresses }, "main", m.set);
+  const sb = await poster(1, { ...CFG, role: "standby", otherKeys: m.addresses }, "standby", s.set);
+  const both = (e: Bytes) => {
     main.store.add(e, TILL, clock.t);
     sb.store.add(e, TILL, clock.t);
-  }
-  assert.equal((await main.engine.tick()).posted.length, 1);
-  assert.equal((await sb.engine.tick()).standby, "idle");
-  await a.finalise();
-  // The main is gone. Chain time moves 3 windows on; the standby sees 2 silent windows and takes over.
-  const late = Array.from({ length: 3 }, entry);
-  for (const e of late) sb.store.add(e, TILL, clock.t);
-  await a.rpc("evm_increaseTime", [7]);
-  await a.rpc("evm_mine", []);
-  clock.t += 7000;
-  const first = await sb.engine.tick();
-  assert.equal(first.standby, "active");
-  assert.equal(first.filler, true);
-  assert.equal(first.posted.length, 1);
-  clock.t += 2000;
-  await a.rpc("evm_increaseTime", [2]);
-  await a.rpc("anvil_mine", ["0x3"]);
-  const second = await sb.engine.tick();
-  assert.equal(second.filler, false);
-  assert.equal(second.posted.length, 1);
-  await a.finalise();
-  clock.t += 500;
+  };
+  const es = Array.from({ length: 6 }, entry);
+  es.forEach(both);
+  const turn = (w: bigint, last: bigint) => ({ window: w, deadline: w + last });
+
+  // W0, first half: the main's turn; the standby has none.
+  await nextAt(W0 + 3n);
+  const m0 = await main.engine.tick();
+  assert.deepEqual([m0.posted.length, m0.turn], [1, turn(W0, HALF - 1n)]);
+  assert.deepEqual((await sb.engine.tick()).turn, null);
+  // W0, second half: the main holds it (its batch is in the first half, as of the safe block); the standby stays out.
+  await blocksAt(W0 + HALF + 1n, W0 + HALF + 2n);
+  assert.deepEqual((await main.engine.tick()).turn, turn(W0, L - 1n));
+  assert.deepEqual((await sb.engine.tick()).turn, null);
+  await finalise();
+  await main.engine.tick();
   await sb.engine.tick();
-  const all = await streamEntries();
-  assert.equal(all.length, 3);
+  assert.equal(sb.store.entries.size, 0, "the standby dropped what the main's final batch carries");
+
+  // W1: the main is gone. First half: nobody posts. Second half: the standby's turn, its batch carrying the rest.
+  const late = Array.from({ length: 3 }, entry);
+  late.forEach(both);
+  await blocksAt(W1 + 1n, W1 + 2n);
+  assert.deepEqual((await sb.engine.tick()).turn, null);
+  await blocksAt(W1 + HALF + 1n, W1 + HALF + 2n);
+  await nextAt(W1 + HALF + 3n);
+  const s1 = await sb.engine.tick();
+  assert.deepEqual([s1.posted.length, s1.filler, s1.turn], [1, false, turn(W1, L - 1n)]);
+  // The main back too late for W1: no batch of its own in the first half, so no turn.
+  const late1 = await main.engine.tick();
+  assert.deepEqual([late1.turn, late1.posted], [null, []]);
+  await finalise();
+
+  // W2: the main again; the standby's batch is final, so its entries leave the main's queue.
+  await blocksAt(W2 + 1n, W2 + 2n);
+  await nextAt(W2 + 3n);
+  const m2 = await main.engine.tick();
+  assert.deepEqual([m2.posted.length, m2.turn], [1, turn(W2, HALF - 1n)]);
+  assert.equal(main.store.entries.size, 0);
+  assert.deepEqual((await sb.engine.tick()).turn, null);
+  await finalise();
+  await main.engine.tick();
+  await sb.engine.tick();
+
+  const t = httpTransport(a.url);
+  const batches = (await syncStream([{ name: "a", transport: t }, { name: "b", transport: t }], { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { blockTag: "finalized" })).batches;
+  const of = (addrs: Hex[]) => batches.filter((b) => addrs.includes(toHex(b.poster) as Hex)).map((b) => [b.time / L, b.time % L < HALF]);
+  assert.deepEqual(of(m.addresses), [[W0 / L, true], [W2 / L, true]]);
+  assert.deepEqual(of(s.addresses), [[W1 / L, false]]);
+  const all = batches.map((b) => Array.from({ length: 25 }, (_, k) => entryAt(b.payload!, k)));
   for (const e of [...es, ...late]) assert.equal(count(all, e), 1);
-  assert.equal(sb.store.entries.size, 0);
+  assert.equal(main.store.entries.size + sb.store.entries.size, 0);
+  assert.deepEqual(await reverted(), []);
 });
 
 test("the mirror on a real node: page 0 is the stream's records(0, 64) byte for byte, once batch 63 is final", async () => {

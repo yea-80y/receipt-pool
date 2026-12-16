@@ -30,6 +30,8 @@ beforeEach(async () => {
   a = await startAnvil();
   await installContracts(a);
   await a.finalise();
+  // Chain time at the start of a window, its first second safe: the main's turn (SPEC §9, Turns).
+  await blocksAt(null, ((await a.time()) / 600n + 1n) * 600n + 1n);
   dir = mkdtempSync(join(tmpdir(), "rp-send-anvil-"));
 });
 afterEach(() => {
@@ -68,20 +70,45 @@ async function poster(sub = "p", set = { poster: [fresh()], gas: [fresh()] }) {
 async function follow(clock: { t: number }): Promise<void> {
   clock.t = Number(await a.time()) * 1000 + 100;
 }
-/** Chain time moves on by `s` seconds in one block. */
-async function step(clock: { t: number }, s: number): Promise<void> {
-  await a.rpc("evm_increaseTime", [s]);
-  await a.rpc("evm_mine", []);
-  await follow(clock);
+/**
+ * Under automine, anvil answers eth_sendRawTransaction before its miner seals the block: waits until the pool is
+ * empty, so a block whose time a test sets next never carries a transaction sent before it.
+ */
+async function settled(): Promise<void> {
+  if (!(await a.rpc("anvil_getAutomine", []))) return;
+  for (let k = 0; k < 200; k++) {
+    const s = await a.rpc("txpool_status", []);
+    if (BigInt(s.pending) + BigInt(s.queued) === 0n) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error("anvil's pool did not drain under automine");
+}
+/**
+ * Blocks at chain times t and t + 1 (anvil_setNextBlockTimestamp): with one slot an epoch the first is then the safe
+ * block, the second the latest.
+ */
+async function blocksAt(clock: { t: number } | null, t: bigint): Promise<void> {
+  await settled();
+  for (const s of [t, t + 1n]) {
+    await a.rpc("anvil_setNextBlockTimestamp", [Number(s)]);
+    await a.rpc("evm_mine", []);
+  }
+  if (clock) await follow(clock);
+}
+/** Chain time moves on by `s` seconds: its safe block there, the latest a second later. */
+async function step(clock: { t: number }, s: number | bigint): Promise<void> {
+  await blocksAt(clock, (await a.time()) + BigInt(s));
 }
 
 async function stream(tag: "latest" | "finalized" = "latest") {
+  await settled();
   const t = httpTransport(a.url);
   return (await syncStream([{ name: "a", transport: t }, { name: "b", transport: t }], { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { blockTag: tag })).batches;
 }
 
 /** Every transaction mined so far, with its receipt: none may have reverted. */
 async function receipts(): Promise<{ from: string; to: string | null; status: string; nonce: number }[]> {
+  await settled();
   const head = Number(BigInt(await a.rpc("eth_blockNumber", [])));
   const out = [];
   for (let n = 0; n <= head; n++) {
@@ -104,6 +131,7 @@ async function lose(): Promise<void> {
 
 /** Our gas key's transactions in blocks, at each nonce. */
 async function mined(gas: Hex): Promise<{ nonce: number; hash: string }[]> {
+  await settled();
   const head = Number(BigInt(await a.rpc("eth_blockNumber", [])));
   const out = [];
   for (let n = 0; n <= head; n++) {
@@ -128,7 +156,8 @@ test("postFor lands under the poster key, sent and paid by its gas key; the post
   assert.equal(await a.rpc("eth_getBalance", [addr(p.set.poster[0]!), "latest"]), "0x0", "the poster key holds nothing");
   // A second batch takes seq 1 from the stream.
   await step(p.clock, 600);
-  await p.engine.tick();
+  const second = await p.engine.tick();
+  assert.equal(second.posted.length, 1, JSON.stringify({ ...second, latest: await a.time() }, (_, v) => (typeof v === "bigint" ? String(v) : v)));
   assert.equal((await stream()).filter((x) => toHex(x.poster) === addr(p.set.poster[0]!)).length, 2);
   assert.ok((await receipts()).every((r) => r.status === "0x1"));
 });
@@ -160,7 +189,8 @@ test("a stuck post is raised at its nonce as the same call and lands once; one p
   await p.engine.tick();
   const y = p.store.openBatches().find((b) => b.root !== x!.root)!;
   await lose();
-  await step(p.clock, 600 - 29);
+  // The latest block 29 s before its turn's deadline: the margin (30 s) is gone.
+  await blocksAt(p.clock, y.attempts[0]!.deadline - 30n);
   const r = await p.engine.tick();
   assert.deepEqual(r.cancelled, [y.root]);
   await a.rpc("evm_mine", []);
@@ -169,7 +199,10 @@ test("a stuck post is raised at its nonce as the same call and lands once; one p
   await a.finalise();
   await follow(p.clock);
   const dead = await p.engine.tick();
-  assert.deepEqual([dead.dead, dead.resigned], [[y.root], [y.root]]);
+  assert.deepEqual([dead.dead, dead.resigned, dead.turn], [[y.root], [], null], "dead in the window's second half: no turn");
+  // The key's next turn: the next window's first half.
+  await blocksAt(p.clock, (y.attempts[0]!.deadline / 600n + 1n) * 600n + 1n);
+  assert.deepEqual((await p.engine.tick()).resigned, [y.root]);
   assert.equal((await stream()).filter((b) => toHex(b.root) === y.root).length, 1, "dead, then the same bytes again under a new Post");
   const all = await receipts();
   assert.equal(all.filter((t) => t.status !== "0x1").length, 0, "no transaction reverted: nothing refused on chain");
@@ -208,7 +241,7 @@ test("a cancelled post a third party lands after the cancel is final, before its
   const [x] = p.store.openBatches();
   const call = parseTransaction(x!.attempts[0]!.txs.at(-1)!.raw).data!;
   await lose();
-  await step(p.clock, 600 - 29);
+  await blocksAt(p.clock, x!.attempts[0]!.deadline - 30n);
   assert.equal((await p.engine.tick()).cancelled.length, 1);
   await a.rpc("evm_setAutomine", [true]);
   await a.finalise(); // the cancel is final
