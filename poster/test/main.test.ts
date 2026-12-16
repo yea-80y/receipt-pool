@@ -13,8 +13,10 @@ import { randomBytes } from "node:crypto";
 
 let server: Server;
 let url = "";
-/** How the server answers txpool_status: with a pool, with null (nothing to show), or as an unknown method. */
+/** How the server answers the txpool methods: with a pool, with null (nothing to show), or as an unknown method. */
 let pool: "shows" | "null" | "unknown" = "unknown";
+/** The one txpool method `pool` holds for (the others unknown), or all of them. */
+let poolOnly: string | null = null;
 const asked: string[] = [];
 const dirs: string[] = [];
 
@@ -27,7 +29,9 @@ before(async () => {
       const list = Array.isArray(msgs) ? msgs : [msgs];
       const out = list.map((m) => {
         asked.push(m.method);
-        if (m.method === "txpool_status" && pool !== "unknown") return { jsonrpc: "2.0", id: m.id, result: pool === "shows" ? { pending: "0x0", queued: "0x0" } : null };
+        if (m.method.startsWith("txpool_") && pool !== "unknown" && (poolOnly === null || m.method === poolOnly)) {
+          return { jsonrpc: "2.0", id: m.id, result: pool === "shows" ? { pending: {}, queued: {} } : null };
+        }
         return { jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } };
       });
       res.setHeader("content-type", "application/json");
@@ -93,13 +97,38 @@ test("a send operator that shows its pool is refused before the journal is opene
   const own = await run({ marginSeconds: 30, sendPrivate: true });
   assert.equal(own.code, 1);
   assert.ok(asked.includes("eth_getTransactionCount"), "past the check: the engine's start reads the gas key's nonce");
-  // A null answer shows nothing.
+  // A null answer shows nothing; every method is asked before the start goes on.
   pool = "null";
   asked.length = 0;
   const nothing = await run({ marginSeconds: 30 });
   assert.doesNotMatch(nothing.err, /shows its pool/);
+  assert.deepEqual(asked.slice(0, 3), ["txpool_status", "txpool_content", "txpool_inspect"]);
   assert.ok(asked.includes("eth_getTransactionCount"));
+  // txpool_content or txpool_inspect alone shows the pool too.
+  pool = "shows";
+  for (const [only, upTo] of [["txpool_content", 2], ["txpool_inspect", 3]] as const) {
+    poolOnly = only;
+    asked.length = 0;
+    const one = await run({ marginSeconds: 30 });
+    assert.equal(one.code, 1);
+    assert.match(one.err, new RegExp(`answers ${only}, so it shows its pool`));
+    assert.equal(existsSync(one.dataDir), false);
+    assert.deepEqual(asked, ["txpool_status", "txpool_content", "txpool_inspect"].slice(0, upTo));
+  }
+  poolOnly = null;
   pool = "unknown";
+});
+
+test("a config naming a setting turns replaced is refused, with the reason", async () => {
+  for (const gone of [{ deadlineSeconds: 600 }, { handoverQuietBlocks: "3000" }, { standbyWindows: { under: 7, over: 13 } }]) {
+    const r = await run({ marginSeconds: 30, ...gone });
+    assert.equal(r.code, 1);
+    assert.match(r.err, new RegExp(`${Object.keys(gone)[0]} is gone: turns from block times`));
+    assert.equal(existsSync(r.dataDir), false);
+  }
+  const standby = await run({ marginSeconds: 30, mode: "standby" });
+  assert.equal(standby.code, 1);
+  assert.match(standby.err, /needs the main poster's published keys/);
 });
 
 test("the margin has no default; every other sending setting does", async () => {

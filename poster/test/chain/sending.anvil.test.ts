@@ -268,23 +268,36 @@ test("a cancelled post a third party lands after the cancel is final, before its
   assert.equal((await receipts()).filter((t) => t.status !== "0x1").length, 0);
 });
 
-test("the send operator: one that answers txpool_status is refused unless it is the poster's own; simulation reads the stream's refusals", async () => {
+test("the send operator: one that answers txpool_status, txpool_content or txpool_inspect is refused unless it is the poster's own; simulation reads the stream's refusals", async () => {
   const set = { poster: [fresh()], gas: [fresh()] };
   const base = { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }] as ChainConfig["operators"] };
-  await assert.rejects(new RpcChain({ ...base, sendUrl: a.url }, set).checkSendOperator(), /shows its pool/);
+  await assert.rejects(new RpcChain({ ...base, sendUrl: a.url }, set).checkSendOperator(), /answers txpool_status, so it shows its pool/);
   await new RpcChain({ ...base, sendUrl: a.url, sendPrivate: true }, set).checkSendOperator();
-  const quiet = createServer((req, res) => {
-    req.resume();
-    req.on("end", () => {
+  // Anvil in front of a gate that passes one txpool method (or none) and answers the others as unknown.
+  let only: string | null = null;
+  const gate = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", async () => {
+      const method = (JSON.parse(body) as { method: string }[])[0]!.method;
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify([{ jsonrpc: "2.0", id: 0, error: { code: -32601, message: "the method txpool_status does not exist/is not available" } }]));
+      if (method.startsWith("txpool_") && method !== only) {
+        res.end(JSON.stringify([{ jsonrpc: "2.0", id: 0, error: { code: -32601, message: `the method ${method} does not exist/is not available` } }]));
+        return;
+      }
+      res.end(await (await fetch(a.url, { method: "POST", headers: { "content-type": "application/json" }, body })).text());
     });
   });
-  await new Promise<void>((r) => quiet.listen(0, "127.0.0.1", r));
+  await new Promise<void>((r) => gate.listen(0, "127.0.0.1", r));
   try {
-    await new RpcChain({ ...base, sendUrl: `http://127.0.0.1:${(quiet.address() as AddressInfo).port}` }, set).checkSendOperator();
+    const gated = new RpcChain({ ...base, sendUrl: `http://127.0.0.1:${(gate.address() as AddressInfo).port}` }, set);
+    await gated.checkSendOperator();
+    for (const m of ["txpool_status", "txpool_content", "txpool_inspect"]) {
+      only = m;
+      await assert.rejects(gated.checkSendOperator(), new RegExp(`answers ${m}, so it shows its pool`));
+    }
   } finally {
-    quiet.close();
+    gate.close();
   }
   const chain = new RpcChain({ ...base, sendUrl: a.url, sendPrivate: true }, set);
   await a.fund(fromHex(chain.gasAddress(0), 20));

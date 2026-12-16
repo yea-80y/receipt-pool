@@ -21,12 +21,15 @@ export interface ChainConfig {
   sendUrl: string;
   /**
    * The send operator is the poster's own (a node nobody else can ask): it may answer txpool_* to us. Without this,
-   * an operator that answers txpool_status is refused at start.
+   * an operator that answers txpool_status, txpool_content or txpool_inspect is refused at start.
    */
   sendPrivate?: boolean;
 }
 
 /** The stream's refusals by selector, so a simulation says which. */
+/** What a send operator must not answer (SPEC §9): each one shows its pending transactions to whoever asks. */
+export const POOL_METHODS = ["txpool_status", "txpool_content", "txpool_inspect"] as const;
+
 const REFUSALS = new Map<string, string>(["Expired", "BadSeq", "BadSignature", "BadPayload", "NotPlainKey"].map((n) => [toHex(keccakString(`${n}()`).slice(0, 4)), n]));
 
 export class RpcChain implements ChainPort {
@@ -132,13 +135,16 @@ export class RpcChain implements ChainPort {
 
   /**
    * Refuses a send operator that shows its pool (SPEC §9), unless the configuration says it is the poster's own.
-   * Asks txpool_status: any result means the pool is served to whoever asks, as it was to us.
+   * Asks each txpool method on its own (a node may serve one and not another, or refuse a batch): any result means
+   * the pool is served to whoever asks, as it was to us.
    */
   async checkSendOperator(): Promise<void> {
-    const answer = await this.send.send([{ jsonrpc: "2.0", id: 0, method: "txpool_status", params: [] }]);
-    const r = (Array.isArray(answer) ? answer[0] : answer) as { result?: unknown } | undefined;
-    if (r && typeof r === "object" && r.result !== undefined && r.result !== null && !this.cfg.sendPrivate) {
-      throw new Error("the send operator answers txpool_status, so it shows its pool: send through one that does not, or set sendPrivate for a node that is yours alone");
+    for (const method of POOL_METHODS) {
+      const answer = await this.send.send([{ jsonrpc: "2.0", id: 0, method, params: [] }]);
+      const r = (Array.isArray(answer) ? answer[0] : answer) as { result?: unknown } | undefined;
+      if (r && typeof r === "object" && r.result !== undefined && r.result !== null && !this.cfg.sendPrivate) {
+        throw new Error(`the send operator answers ${method}, so it shows its pool: send through one that does not, or set sendPrivate for a node that is yours alone`);
+      }
     }
   }
 
