@@ -4,16 +4,22 @@
 
 import { afterEach, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { privateKeyToAccount } from "viem/accounts";
-import { entryAt, equal, toHex, type Bytes } from "../../../src/index.ts";
-import { syncStream, httpTransport } from "../../../src/chain/index.ts";
+import { chunkAddress, concat, entryAt, equal, fromHex, spanLE, toHex, type Bytes } from "../../../src/index.ts";
+import { STREAM_START, syncStream, httpTransport } from "../../../src/chain/index.ts";
+import { CALLS, DECODE } from "../../../src/chain/abi.ts";
 import { TEST_CHAIN_ID, TEST_POOL } from "../../../scripts/lib/fixtures.ts";
-import { installContracts, startAnvil, type Anvil } from "../../../scripts/lib/anvil.ts";
-import { RpcChain } from "../../src/chain.ts";
+import { installContracts, post, startAnvil, type Anvil } from "../../../scripts/lib/anvil.ts";
+import { RpcChain, finalStream } from "../../src/chain.ts";
+import { Mirror } from "../../src/mirror.ts";
 import { Engine, ROLE_DEFAULTS, type EngineConfig } from "../../src/engine.ts";
 import { DEFAULT_SCHEDULE } from "../../src/schedule.ts";
 import { Store } from "../../src/store.ts";
@@ -149,4 +155,83 @@ test("a lost post is replaced at its nonce on a real node; its entries then go o
   const all = await streamEntries();
   for (const e of es) assert.equal(count(all, e), 1);
   assert.equal(store.entries.size, 0);
+});
+
+test("the mirror on a real node: page 0 is the stream's records(0, 64) byte for byte, once batch 63 is final", async () => {
+  const from = new Uint8Array(20).fill(0x42);
+  for (let i = 0; i < 63; i++) await post(a, from, new Uint8Array(randomBytes(4000)));
+  await a.finalise();
+  const chunks: Bytes[] = [];
+  const swarm = {
+    async put(c: Bytes) {
+      chunks.push(c);
+      return chunkAddress(c.slice(8));
+    },
+  };
+  const reader = finalStream({ chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }] });
+  const mirror = Mirror.open(dir, reader, swarm, { maxPerTick: 100 });
+  const run = async () => {
+    const r = await mirror.tick();
+    return [r.stored, r.paged];
+  };
+  assert.deepEqual(await run(), [63, 0]);
+  await post(a, from, new Uint8Array(randomBytes(4000)));
+  assert.deepEqual([await run(), await run()], [[0, 0], [0, 0]], "batch 63 has landed, not yet final");
+  await a.finalise();
+  assert.deepEqual([await run(), await run(), await run()], [[1, 0], [0, 1], [0, 0]]);
+  const view = await a.rpc("eth_call", [{ to: toHex(TEST_POOL), data: toHex(CALLS.records(0, 64)) }, "finalized"]);
+  const page = DECODE.records(fromHex(view), 64);
+  assert.deepEqual(chunks.filter((c) => c.length === 8 + 4096).map(toHex), [toHex(concat(spanLE(4096), page))]);
+  // The mirror's reader leaves the payloads out when asked to, and only then.
+  assert.ok((await reader.stream("finalized", STREAM_START, { recordsOnly: true })).batches.every((b) => b.payload === null));
+  assert.ok((await reader.stream("finalized", STREAM_START)).batches.every((b) => b.payload !== null));
+});
+
+test("mirror mode, the program: 64 batches, then page 0, through a Bee over HTTP, each tick logged", async () => {
+  const from = new Uint8Array(20).fill(0x43);
+  for (let i = 0; i < 64; i++) await post(a, from, new Uint8Array(randomBytes(4000)));
+  await a.finalise();
+  const bodies: Buffer[] = [];
+  const bee = createServer((req, res) => {
+    const parts: Buffer[] = [];
+    req.on("data", (d: Buffer) => parts.push(d));
+    req.on("end", () => {
+      const body = Buffer.concat(parts);
+      bodies.push(body);
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ reference: toHex(chunkAddress(new Uint8Array(body.subarray(8)))).slice(2) }));
+    });
+  });
+  await new Promise<void>((r) => bee.listen(0, "127.0.0.1", r));
+  const config = join(dir, "mirror.json");
+  writeFileSync(
+    config,
+    JSON.stringify({
+      mode: "mirror",
+      bee: { url: `http://127.0.0.1:${(bee.address() as AddressInfo).port}`, batchId: "ab".repeat(32) },
+      mirror: { maxPerTick: 100 },
+      chainId: String(TEST_CHAIN_ID),
+      stream: toHex(TEST_POOL),
+      operators: [
+        { name: "a", url: a.url },
+        { name: "b", url: a.url },
+      ],
+      dataDir: join(dir, "mirror"),
+      tickSeconds: 1,
+    }),
+  );
+  const program = spawn(process.execPath, ["--import", "tsx", "src/main.ts", config], { cwd: fileURLToPath(new URL("../..", import.meta.url)) });
+  let out = "";
+  program.stdout.on("data", (d: Buffer) => (out += d.toString()));
+  program.stderr.on("data", (d: Buffer) => (out += d.toString()));
+  try {
+    for (let k = 0; k < 300 && !out.includes("pages 1, next 1"); k++) await new Promise((r) => setTimeout(r, 100));
+    assert.match(out, /stored 64, mirrored 64 of 64; pages 0, next 0\n.*stored 0, mirrored 64 of 64; pages 1, next 1\n/);
+    assert.equal(bodies.length, 65);
+    const view = await a.rpc("eth_call", [{ to: toHex(TEST_POOL), data: toHex(CALLS.records(0, 64)) }, "finalized"]);
+    assert.equal(toHex(new Uint8Array(bodies[64]!)), toHex(concat(spanLE(4096), DECODE.records(fromHex(view), 64))));
+  } finally {
+    program.kill();
+    bee.close();
+  }
 });
