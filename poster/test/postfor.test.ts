@@ -54,9 +54,12 @@ test("a batch is postFor of the poster key's Post signature, sent and paid by it
 
 test("the send operator's answers: txpool_status shows a pool unless null or unknown; a simulation is a pass, a named refusal, a revert, or no answer", async () => {
   let answer: unknown = null;
+  let asked: { method: string; params: unknown[] } | null = null;
   const server = createServer((req, res) => {
-    req.resume();
+    let body = "";
+    req.on("data", (c) => (body += c));
     req.on("end", () => {
+      asked = (JSON.parse(body) as { method: string; params: unknown[] }[])[0]!;
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify([{ jsonrpc: "2.0", id: 0, ...(answer as object) }]));
     });
@@ -79,6 +82,8 @@ test("the send operator's answers: txpool_status shows a pool unless null or unk
     const sim = () => chain.simulate(0, call, at, 250_000n);
     answer = { result: "0x" };
     assert.equal(await sim(), null);
+    assert.equal(asked!.method, "eth_call");
+    assert.deepEqual(asked!.params[1], { blockHash: toHex(at.hash), requireCanonical: true }, "at the agreed block, and only while it is canonical");
     const badSeq = toHex(keccakString("BadSeq()").slice(0, 4));
     answer = { error: { code: 3, message: "execution reverted", data: badSeq } };
     assert.equal(await sim(), "BadSeq");
