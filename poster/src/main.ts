@@ -53,6 +53,7 @@ interface FileConfig {
   freshnessSeconds?: number;
   /** A pending post is raised 25% after this long, twice at most (default 6). */
   stuckSeconds?: number;
+  /** A pending post is simulated and sent again this often (default 30); a cancel goes again every tick. */
   resendSeconds?: number;
   tickSeconds?: number;
 }

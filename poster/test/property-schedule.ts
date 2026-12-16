@@ -120,13 +120,13 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         if (store.add(e, TILL, clock.t) === "stored") added.push(e);
       }
       if (r.chance(0.04)) log(`  stuck ${(chain.censorPosts = !chain.censorPosts)}`);
-      // A send outage: every broadcast lost, for up to 6 s. The margin is the poster's whole budget for a cancel to
-      // reach the operator (a tick gap, an outage, a resend), so an outage longer than that can end in a refusal
-      // with any poster: outside normal running, and reported as such.
+      // A send outage: every broadcast lost, for up to 4 s. The margin (30 s) is the poster's whole budget for a
+      // cancel to reach a block: two tick gaps (14 s), an outage, a block's latency (3 s). More than that can end in
+      // a refusal with any poster: outside normal running, and reported as such.
       if (chain.dropBroadcasts && clock.t >= outageUntil) log(`  outage over ${(chain.dropBroadcasts = false)}`);
       if (!chain.dropBroadcasts && r.chance(0.04)) {
         chain.dropBroadcasts = true;
-        outageUntil = clock.t + (1 + r.int(6)) * 1000;
+        outageUntil = clock.t + (1 + r.int(4)) * 1000;
         log(`  send outage until ${outageUntil / 1000}`);
       }
       if (r.chance(0.02)) log(`  simulate fails ${(chain.simulateFails = !chain.simulateFails)}`);
@@ -168,6 +168,8 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         await tick();
         skipped = false;
       } else skipped = true;
+      // Time passes between a send and the block that may carry it.
+      if (r.chance(0.3)) clock.t += r.int(4) * 1000;
       if (r.chance(0.6)) {
         const before = chain.landed.length;
         chain.mine();

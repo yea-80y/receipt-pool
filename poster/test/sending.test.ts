@@ -260,7 +260,7 @@ test("dead only once a safe block is timed past every deadline the batch was sig
   assert.deepEqual((await p.engine.tick()).dead, [], "its first deadline is past, its second is not");
 });
 
-test("the margin's edge: a post is kept while the latest block's time plus the margin is at its deadline, cancelled a second later", async () => {
+test("the margin's edge: a post is kept while the latest block's time plus the margin is at its deadline, cancelled a second later, its cancel sent every tick", async () => {
   const p = await setup(1);
   p.store.add(entry(), TILL, T0);
   p.chain.censorPosts = true;
@@ -268,9 +268,14 @@ test("the margin's edge: a post is kept while the latest block's time plus the m
   p.advance(570);
   assert.deepEqual((await p.engine.tick()).cancelled, []);
   assert.equal(p.chain.pooled(0, 0)!.kind, "post");
+  p.chain.dropBroadcasts = true; // the cancel is lost on the way
   p.advance(1);
   assert.equal((await p.engine.tick()).cancelled.length, 1);
-  assert.equal(p.chain.pooled(0, 0)!.kind, "cancel");
+  assert.equal(p.chain.pooled(0, 0)!.kind, "post");
+  p.chain.dropBroadcasts = false;
+  p.advance(1);
+  await p.engine.tick();
+  assert.equal(p.chain.pooled(0, 0)!.kind, "cancel", "a cancel goes again every tick, not every resend period");
 });
 
 test("every send is simulated first: a refused simulation is never broadcast and its nonce is cancelled; no answer sends nothing", async () => {

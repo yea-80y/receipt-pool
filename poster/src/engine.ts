@@ -83,7 +83,10 @@ export interface EngineConfig {
   freshnessSeconds: number;
   /** A post pending this long (block time) since its current price was sent is raised 25% on both fees; twice at most. */
   stuckSeconds: number;
-  /** A post or cancel not seen yet is sent again this often (block time): a lost broadcast, a node restart. */
+  /**
+   * A pending post is simulated and sent again this often (block time): a lost broadcast, a node restart. A cancel
+   * goes again every tick.
+   */
   resendSeconds: number;
   /** "main" posts on the timetable; "standby" only while the main's keys have been silent long enough (§9). */
   role: "main" | "standby";
@@ -171,7 +174,6 @@ export class Engine {
   private lastTick: number | null = null;
   /** Per attempt, the block time its post was last sent at, and the price it was then. */
   private readonly sentAt = new Map<Attempt, { at: bigint; version: number; since: bigint }>();
-  private readonly cancelSentAt = new Map<Attempt, bigint>();
 
   constructor(
     private readonly store: Store,
@@ -434,6 +436,8 @@ export class Engine {
       } else send = null;
     } else send = null;
 
+    // A cancel goes out every tick until its nonce is spent: it carries no payload, sending it again is free, and a
+    // lost one must not wait a resend period out of the margin.
     const withCancel = pending.filter((a) => a.cancel || cancels.includes(a)).sort((a, b) => b.nonce - a.nonce);
     for (const a of withCancel) {
       if (!a.cancel) {
@@ -442,12 +446,8 @@ export class Engine {
       } else if (a.cancel.maxFeePerGas < baseFee) {
         // The market passed it: it can never be mined at that price. A re-price posts nothing either.
         this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.cancel, baseFee)));
-      } else {
-        const at = this.cancelSentAt.get(a);
-        if (at !== undefined && T - at < BigInt(this.cfg.resendSeconds)) continue;
       }
       await this.chain.broadcast(a.cancel!.raw);
-      this.cancelSentAt.set(a, T);
     }
 
     if (send !== null) {
@@ -504,7 +504,6 @@ export class Engine {
       this.store.cancel(a, await this.chain.signCancel(k, nonce, this.cancelFees(tx, baseFee)));
       report.cancelled.push(x.root);
       await this.chain.broadcast(a.cancel!.raw);
-      this.cancelSentAt.set(a, lat.block.time);
     } else if (verdict === "ok") {
       await this.chain.broadcast(tx.raw);
       this.sentAt.set(a, { at: lat.block.time, version: 0, since: lat.block.time });
