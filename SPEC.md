@@ -402,7 +402,10 @@ for readers and relayers that follow from the contract:
   transaction. A poster therefore never lets a post be refused: one unlanded post a key, a cancel at the margin, and
   a batch that did not land goes out again as the same bytes (§9). One case it cannot close: a third party that
   holds a signed post lands it first while the poster's own copy is on its way; that copy is refused BadSeq with
-  the same payload as the batch that landed, which shows nothing more.
+  the same payload as the batch that landed, which shows nothing more. Two more, outside normal running, are
+  refused Expired with their payload public: a post still pending when its poster stops, which nobody then replaces
+  at its margin; and a post that landed in time and that a reorg of the unsafe head puts back in the pool past its
+  margin while the latest block both operators show still lags (the poster sees time left and does not replace it).
 - A relayer simulates every send and re-send just before it, on the operator it sends to, at the latest block both
   operators show (pinned by its hash): a refused simulation's nonce goes to a transaction that posts nothing, and
   one with no answer sends nothing. It never sends two copies, sends only while the latest block time plus the
@@ -1228,7 +1231,7 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
   key of the set is that poster's batch. Each key has its own gas key, used for nothing else, and its own count.
 - **Window.** The window length L is an even number of seconds (P: 600). Windows start at multiples of L in unix
   time. The first half of the window starting at W is W .. W + L/2 - 1, the second W + L/2 .. W + L - 1. One batch a
-  window at the base rate.
+  window at the base rate. When a batch falls due is read from the latest block's time, never the machine's clock.
 - **Sending.** A refused post is a transaction in a block with its whole payload in its input (§5.1); a post that
   dies unlanded was seen by the operator it was sent to and by the sequencer. Either can be set beside the batch its
   entries go out in later: the 160-byte strings in both are the real entries, the rest filler. So:
@@ -1239,8 +1242,9 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
     ceiling, and a post still pending after them waits for its margin. A batch is taken apart into its entries again
     only once it is dead and one of its entries has landed in another batch of either poster set; what that shows,
     it shows only to whoever saw the dead batch. A batch is dead when a safe block (Turns) is timed past every
-    deadline it was signed with and its root is not in the stream as of that block. Signing the same batch again
-    with the same seq needs no such wait: of two posts with one seq only one can land.
+    deadline it was signed with and its root is in no batch of either poster set as of that block (a batch of any
+    other key keeps none alive). Signing the same batch again with the same seq needs no such wait: of two posts
+    with one seq only one can land.
   - **One unlanded post a poster key.** No `Post` is signed for a key while an earlier one of that key has neither
     landed (its root in the stream at the latest block both operators show) nor died, or while a transaction of
     its gas key is unmined. A seq then never goes stale in normal running. More throughput is more poster keys,
@@ -1250,7 +1254,9 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
     public refusal. So, at once, is a post behind a replaced one that did not land (it would be refused BadSeq) and
     the poster's own copy of a post a third party landed first. Replacements go out highest nonce first, so no
     later post is mined behind the one that dooms it, and again until mined.
-  - **Sent to one operator, never one that shows its pool** (serves `txpool_*` to the public).
+  - **Sent to one operator, never one that shows its pool** (serves `txpool_*` to the public). The poster asks it
+    `txpool_status`, `txpool_content` and `txpool_inspect`, each on its own, and does not start on any answer
+    unless the operator is the poster's own.
 - **Turns.** A main and a standby poster set take turns, decided from block timestamps only, never a machine clock.
   A poster's right to post comes from a block it will not see replaced: the safe block both operators show (the
   lower of the two, the other showing the same hash and time), never the latest one. On an OP-stack chain a safe
@@ -1276,12 +1282,6 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
   - A key of a poster set is never driven by anything that does not keep these rules (an old build, a hand-made
     `post`), and poster keys hold no funds: one main batch that lands after the standby's snapshot puts both in one
     window, and no rule on the standby can prevent it.
-  - *(Built: these rules as pure functions of block times (`poster/src/turn.ts`), and the library's reads at the
-    agreed safe block (`blockTag: "safe"`). Not yet built: the poster does not use them. It posts with `post` and a
-    deadline from its own clock; its standby takes over after a number of whole windows with no batch from the
-    main's keys, and after a batch from the other side each posts filler only until a number of blocks have passed
-    with none. Nor are the sending rules above built: a cancelled batch's entries go out in new batches with new
-    filler.)*
 - **Places.** Place 0 is the stamp place (a stamp list or filler, never a ticket); places 1-24 shuffled. This is
   posting practice, not a reader rule: a reader reads place 0 like any other.
 - **Never the same bytes twice in the batches of one poster set.** A poster drops an entry whose own bytes are
@@ -1296,8 +1296,7 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
   hands it in shows which of the posters' places matched: only the holder can cause it, and a device that posts for
   itself does not also hand the entry in. After an outage of both posters in which the organiser posted waiting
   claims from its issuer key, the posters, back, still post those claims, and anyone can count how many places of
-  the organiser's batch were real; that batch already named the organiser and the time. *(Not yet built: the poster
-  drops an entry final in any key's batch, and does not hold entries back while a payload is missing.)*
+  the organiser's batch were real; that batch already named the organiser and the time.
 - **Passes** *(not yet built)*. One pass = one place in one period (P: a day): a blind signature (RFC 9474) by the
   issuer's key for that period over a random value the client chose. An order of q tickets gets `pad(q)` passes for
   its entries and one more for each ticket (its first move); any pass may be exchanged once at the issuer for a pass
