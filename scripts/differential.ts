@@ -6,7 +6,7 @@
 // On any difference it saves each differing stream with both outputs to DIR and exits 1.
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,7 +25,8 @@ function opt(name: string, fallback: string): string {
 const streams = Number(opt("streams", "200"));
 const seed = Number(opt("seed", "1"));
 const python = opt("python", "python3");
-const out = opt("out", "") || mkdtempSync(join(tmpdir(), "receipt-pool-diff-"));
+const given = opt("out", "");
+const out = given || mkdtempSync(join(tmpdir(), "receipt-pool-diff-"));
 
 const names: string[] = [];
 const inputs: J[] = [];
@@ -71,4 +72,7 @@ for (let k = 0; k < streams; k++) {
   console.log(`DIFF ${names[k]} -> ${file}`);
 }
 console.log(diffs ? `${diffs} stream(s) differ` : "the two readers agree on every stream");
+// A folder of our own making goes once it holds nothing to look at: every run makes one, and they filled the disk.
+if (diffs) console.log(`what the readers were given and answered is kept in ${out}`);
+else if (!given) rmSync(out, { recursive: true, force: true });
 process.exit(diffs ? 1 : 0);

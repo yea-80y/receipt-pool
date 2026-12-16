@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,6 +21,56 @@ test("both schema 2 readers agree on random streams", { skip: !python && "python
     encoding: "utf8",
   });
   assert.equal(r.status, 0, r.stdout + r.stderr);
+});
+
+test("a run leaves no folder of its own behind unless it found a difference: then it keeps it and says where", { skip: !python && "python3 not found" }, () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rp-diff-tmp-"));
+  try {
+    // A Python that answers through the real reader, then changes the first answer: every run with it differs.
+    const planted = join(tmp, "planted-python");
+    writeFileSync(
+      planted,
+      [
+        `#!${spawnSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).stdout.trim()}`,
+        "import json, subprocess, sys",
+        "args = sys.argv[1:]",
+        "r = subprocess.run([sys.executable, *args])",
+        "if r.returncode: sys.exit(r.returncode)",
+        "out = [a for a in args if a.endswith('.json')][1]",
+        "got = json.load(open(out))",
+        "got[0] = {'planted': True}",
+        "json.dump(got, open(out, 'w'))",
+      ].join("\n"),
+    );
+    chmodSync(planted, 0o755);
+    const ours = () => readdirSync(tmp).filter((n) => n.startsWith("receipt-pool-diff-"));
+    for (const [script, args] of [
+      ["scripts/differential.ts", ["--streams", "2", "--seed", "3"]],
+      ["scripts/differential-v2.ts", ["--streams", "4", "--seed", "3", "--resume-python", "off"]],
+    ] as const) {
+      const run = (extra: string[]) =>
+        spawnSync(process.execPath, ["--import", "tsx", script, ...args, ...extra], { cwd: ROOT, encoding: "utf8", env: { ...process.env, TMPDIR: tmp } });
+      const clean = run([]);
+      assert.equal(clean.status, 0, clean.stdout + clean.stderr);
+      assert.deepEqual(ours(), [], `${script}: a run with no difference removes its folder`);
+      const differs = run(["--python", planted]);
+      assert.equal(differs.status, 1, differs.stdout + differs.stderr);
+      const kept = ours();
+      assert.equal(kept.length, 1, `${script}: kept`);
+      const path = join(tmp, kept[0]!);
+      assert.ok(differs.stdout.includes(`kept in ${path}`), differs.stdout);
+      assert.ok(readdirSync(path).some((n) => n.startsWith("diff-")), "with the difference saved in it");
+      rmSync(path, { recursive: true, force: true });
+      // A folder the caller named is the caller's: left in place.
+      const named = join(tmp, "named");
+      mkdirSync(named);
+      assert.equal(run(["--out", named]).status, 0);
+      assert.equal(existsSync(named), true);
+      rmSync(named, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("both readers agree on random streams", { skip: !python && "python3 not found" }, () => {
