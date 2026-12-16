@@ -38,6 +38,8 @@ export interface Landed {
   payload: Bytes;
   /** The Post's deadline it landed under; null for a batch laid down by a test. */
   deadline: bigint | null;
+  /** Landed by a third party, from its own key, with a Post it saw. */
+  third?: boolean;
 }
 
 export interface Sent {
@@ -62,6 +64,8 @@ export interface Refused {
   block: bigint;
   time: bigint;
   deadline: bigint;
+  /** The seal count once its block was sealed (an order a reorg never rewinds; the record stays when it is replaced). */
+  seal: number;
 }
 
 interface Block {
@@ -142,6 +146,14 @@ export class FakeChain implements ChainPort {
   onFirstShown: ((root: Hex, payload: Bytes, key: number) => void) | null = null;
   /** Per Post (root and deadline), the batches as of the safe head when the operator first saw it. */
   readonly safeCountAtPost = new Map<string, number>();
+  /** Blocks sealed so far, replaced ones included: an order of events a reorg never rewinds. */
+  seals = 0;
+  /** Per root of a postFor of ours, the seal count once the first block holding it (landed or refused) was sealed. */
+  readonly inBlockAt = new Map<Hex, number>();
+  /** Every batch a third party landed, kept when its block is replaced, with the seal count once that block was sealed. */
+  readonly thirdLanded: { root: Hex; seal: number }[] = [];
+  /** Per Post (root and deadline), the seal count when the operator first saw it. */
+  readonly shownAt = new Map<string, number>();
   finalBlock = 0n;
   safeBlock = 0n;
   /** Batches as of the finalised and safe heads (counts, so a test can lay down records of its own). */
@@ -153,6 +165,8 @@ export class FakeChain implements ChainPort {
   private readonly history: number[][];
   private readonly mempool = new Map<string, FakeTx>();
   private readonly byRaw = new Map<Hex, FakeTx>();
+  /** Every signed Post the operator was shown, by root, deadline and seq. */
+  private readonly seen = new Map<string, { key: number; call: PostCall }>();
   /** The hashes of our transactions mined in the chain as it stands. */
   private readonly minedTx = new Set<Hex>();
   /** Of those, the posts that landed their batch (a receipt with status 1). */
@@ -217,6 +231,7 @@ export class FakeChain implements ChainPort {
   }
 
   private seal(time: bigint, txs: FakeTx[]): void {
+    this.seals++;
     const number = this.head.number + 1n;
     this.blocks.push({ number, time, hash: this.newHash(), txs });
     this.history[Number(number)] = [...this.nonces];
@@ -255,9 +270,11 @@ export class FakeChain implements ChainPort {
   }
 
   /** Runs a postFor as the stream does: a refusal is recorded (and mined), a success appends the batch. */
-  private execute(key: number, nonce: number | null, call: PostCall | null, number: bigint, time: bigint): boolean {
+  private execute(key: number, nonce: number | null, call: PostCall | null, number: bigint, time: bigint, third = false): boolean {
     if (!call) return false;
     const root = chunkAddress(call.payload);
+    // In this block, landed or refused: public from the moment it is sealed, whatever replaces the block later.
+    if (!this.inBlockAt.has(toHex(root) as Hex)) this.inBlockAt.set(toHex(root) as Hex, this.seals + 1);
     const reason: Refusal | null =
       time > call.deadline
         ? "Expired"
@@ -267,10 +284,11 @@ export class FakeChain implements ChainPort {
             ? "BadSeq"
             : null;
     if (reason) {
-      this.refused.push({ key, nonce, reason, root: toHex(root) as Hex, block: number, time, deadline: call.deadline });
+      this.refused.push({ key, nonce, reason, root: toHex(root) as Hex, block: number, time, deadline: call.deadline, seal: this.seals + 1 });
       return false;
     }
-    this.landed.push({ root, poster: posterAddress(key), time, blockNumber: number, payload: call.payload, deadline: call.deadline });
+    if (third) this.thirdLanded.push({ root: toHex(root) as Hex, seal: this.seals + 1 });
+    this.landed.push({ root, poster: posterAddress(key), time, blockNumber: number, payload: call.payload, deadline: call.deadline, ...(third ? { third } : {}) });
     return true;
   }
 
@@ -426,6 +444,43 @@ export class FakeChain implements ChainPort {
     s.deadlines.push(call.deadline);
     const post = `${root}:${call.deadline}`;
     if (!this.safeCountAtPost.has(post)) this.safeCountAtPost.set(post, this.safeCount);
+    if (!this.shownAt.has(post)) this.shownAt.set(post, this.seals);
+    this.seen.set(`${post}:${call.seq}`, { key, call });
+  }
+
+  /** Every signed Post the operator was shown whose deadline the next block would not be past: what it could land. */
+  signedPosts(): { key: number; call: PostCall }[] {
+    const next = this.now() > this.head.time ? this.now() : this.head.time;
+    return [...this.seen.values()].filter((p) => p.call.deadline >= next);
+  }
+
+  /** Of those, the ones whose own transaction left the pool unmined (replaced by a cancel, or lost) and never landed. */
+  strandedPosts(): { key: number; call: PostCall }[] {
+    const pooled = new Set([...this.mempool.values()].filter((t) => t.call).map((t) => `${toHex(chunkAddress(t.call!.payload))}:${t.call!.deadline}:${t.call!.seq}`));
+    const landed = new Set(this.landed.map((b) => toHex(b.root)));
+    return this.signedPosts().filter((p) => {
+      const root = toHex(chunkAddress(p.call.payload));
+      return !pooled.has(`${root}:${p.call.deadline}:${p.call.seq}`) && !landed.has(root);
+    });
+  }
+
+  /** Of those, the ones sharing a key and a seq with a post pending in the pool: landing one first refuses that post. */
+  rivalPosts(): { key: number; call: PostCall }[] {
+    const pending = new Set([...this.mempool.values()].filter((t) => t.call).map((t) => `${t.key}:${t.call!.seq}`));
+    return this.strandedPosts().filter((p) => pending.has(`${p.key}:${p.call.seq}`));
+  }
+
+  /** A third party lands a Post it saw, from its own key, in a block of its own. */
+  thirdLands(key: number, call: PostCall): void {
+    if (this.stalled) throw new Error("no block while stalled");
+    const time = this.blockTime();
+    this.execute(key, null, call, this.head.number + 1n, time, true);
+    this.seal(time, []);
+  }
+
+  /** Whether a signed transaction is a cancel. */
+  isCancel(raw: Hex): boolean {
+    return this.byRaw.get(raw)?.kind === "cancel";
   }
 
   /** eth_call of a postFor at a block: null when it would land there, else the stream's refusal. */
@@ -548,7 +603,7 @@ export class FakeChain implements ChainPort {
     const tx = this.byRaw.get(raw);
     if (!tx?.call) throw new Error("not a post");
     const time = this.blockTime();
-    this.execute(tx.key, null, tx.call, this.head.number + 1n, time);
+    this.execute(tx.key, null, tx.call, this.head.number + 1n, time, true);
     this.seal(time, []);
   }
 
