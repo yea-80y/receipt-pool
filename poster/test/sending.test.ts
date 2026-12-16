@@ -448,19 +448,23 @@ test("a third party lands our pending post first: ours is replaced by a cancel, 
 test("a post behind a cancel that a reorg unlanded is cancelled too: it would follow it into BadSeq", async () => {
   const p = await setup(1);
   p.store.add(entry(), TILL, T0);
-  const [item] = book(p.store, T0S + 2n, 1);
-  p.chain.censorPosts = true;
+  const [first, second] = book(p.store, T0S + 2n, 13);
   await p.engine.tick();
-  const [x1] = p.store.openBatches();
-  p.chain.frontRun(x1!.attempts[0]!.txs[0]!.raw); // a third party lands it
-  p.at(0, 2);
-  assert.deepEqual((await p.engine.tick()).cancelled, [x1!.root]);
-  p.chain.mine(); // our cancel, at nonce 0
+  p.chain.mine(); // the base batch lands in the first half: the main holds the window
+  p.store.add(entry(), TILL, T0);
   p.at(0, 3);
-  assert.deepEqual((await p.engine.tick()).posted, [item], "landed, every nonce spent: the key is free");
-  const x2 = p.store.openBatches().find((b) => b.root !== x1!.root)!;
-  assert.equal(x2.attempts[0]!.seq, 1);
-  // Every block since the safe one is replaced: the third party's batch is gone, our cancel back in the pool.
+  assert.deepEqual((await p.engine.tick()).posted, [first]);
+  p.chain.makeSafe();
+  p.chain.mine(); // our own post lands it, at an unsafe block
+  const x1 = [...p.store.batches.values()][1]!;
+  p.at(0, 270);
+  assert.ok((await p.engine.tick()).cancelled.includes(x1.root), "at its margin, from the journal alone: answered nonce too low");
+  p.at(0, 280);
+  p.chain.censorPosts = true;
+  assert.deepEqual((await p.engine.tick()).posted, [second], "landed by our own post: the key is free at the latest block");
+  const x2 = [...p.store.batches.values()][2]!;
+  assert.equal(x2.attempts[0]!.seq, 2);
+  // Every block since the safe one is replaced: the first post is back in the pool, its cancel due to go again.
   p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.safeBlock), true);
   p.chain.simulateFails = true; // cancelled by the rule, not by a simulation's BadSeq
   const r = await p.engine.tick();
@@ -469,7 +473,7 @@ test("a post behind a cancel that a reorg unlanded is cancelled too: it would fo
   p.chain.censorPosts = false;
   p.chain.mine();
   assert.deepEqual(p.chain.refused, []);
-  assert.equal(p.chain.landed.length, 0);
+  assert.equal(p.chain.landed.length, 1, "only the base batch");
 });
 
 test("rule 3: after its post is cancelled, a key takes no new batch until that batch is dead (its Post is good till then)", async () => {
@@ -496,6 +500,102 @@ test("rule 3: after its post is cancelled, a key takes no new batch until that b
   p.chain.makeSafe();
   const d = await p.engine.tick();
   assert.deepEqual([d.dead, d.resigned, d.posted], [[x!.root], [x!.root], []], "dead: the same bytes first, in the second half the main holds");
+});
+
+/** A main that holds window 1000, its first booked post `x` cancelled at its margin, that cancel mined and safe. */
+async function cancelledAtMargin() {
+  const p = await setup(1);
+  p.store.add(entry(), TILL, T0);
+  // 13 booked items an hour: the first 2 s after the window's base slot, the second 276 s after that.
+  const [first, second] = book(p.store, T0S + 2n, 13);
+  await p.engine.tick();
+  p.chain.mine();
+  p.store.add(entry(), TILL, T0);
+  p.at(0, 3);
+  p.chain.censorPosts = true;
+  assert.deepEqual((await p.engine.tick()).posted, [first]);
+  const x = [...p.store.batches.values()][1]!;
+  p.at(0, 270);
+  assert.ok((await p.engine.tick()).cancelled.includes(x.root));
+  p.chain.mine();
+  p.chain.makeSafe();
+  p.chain.censorPosts = false;
+  return { p, x, second: second! };
+}
+
+test("a key whose batch a third party landed posts again only once that landing is safe: a reorg that drops it refuses nothing", async () => {
+  for (const reorg of [true, false]) {
+    const { p, x, second } = await cancelledAtMargin();
+    p.chain.frontRun(x.attempts[0]!.txs[0]!.raw); // after our cancel, before its deadline
+    p.at(0, 280);
+    const r = await p.engine.tick();
+    assert.deepEqual([r.posted, r.skipped], [[], [second]], "landed at the latest block, by a transaction not ours: nothing ties it to our nonces");
+    if (reorg) {
+      p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.safeBlock), false); // the third party's block is gone
+      p.at(0, 281);
+      await p.engine.tick();
+      p.chain.mine();
+      assert.deepEqual(p.chain.refused, []);
+      assert.equal(p.chain.landed.length, 1, "only the base batch");
+    } else {
+      p.chain.makeSafe();
+      p.at(0, 281);
+      const s = await p.engine.tick();
+      assert.deepEqual(s.posted, [second], "the landing is safe: the key is free");
+      p.chain.mine();
+      assert.deepEqual(p.chain.refused, []);
+      assert.equal(p.chain.landed.length, 3);
+    }
+  }
+});
+
+test("a third party lands our pending post first: the key posts again only once that landing is safe, our own landing at once", async () => {
+  const p = await setup(1);
+  p.store.add(entry(), TILL, T0);
+  const [, second] = book(p.store, T0S + 2n, 13);
+  await p.engine.tick();
+  p.chain.mine();
+  p.chain.makeSafe();
+  p.store.add(entry(), TILL, T0);
+  p.at(0, 3);
+  p.chain.censorPosts = true;
+  await p.engine.tick();
+  const x = [...p.store.batches.values()][1]!;
+  p.chain.frontRun(x.attempts[0]!.txs[0]!.raw);
+  p.at(0, 4);
+  assert.deepEqual((await p.engine.tick()).cancelled, [x.root]);
+  p.chain.censorPosts = false;
+  p.chain.mine(); // our cancel
+  p.at(0, 280);
+  const r = await p.engine.tick();
+  assert.deepEqual([r.posted, r.skipped], [[], [second]], "its own copy never landed it");
+  p.chain.makeSafe();
+  p.at(0, 281);
+  assert.deepEqual((await p.engine.tick()).posted, [second]);
+  p.chain.mine();
+  assert.deepEqual(p.chain.refused, []);
+  // Our own landing frees the key at the latest block, the safe block still behind it.
+  p.store.add(entry(), TILL, T0);
+  p.at(1, 1);
+  p.chain.makeSafe();
+  assert.equal((await p.engine.tick()).posted.length, 1);
+  p.chain.mine();
+  assert.ok(p.chain.landed.at(-1)!.blockNumber > p.chain.safeBlock);
+  p.at(1, 3);
+  const own = await p.engine.tick();
+  assert.equal(own.posted.length, 1, "landed by our own post: free at once");
+  p.chain.mine();
+  assert.deepEqual(p.chain.refused, []);
+});
+
+test("a receipt read that fails frees no key whose batch landed unsafe: it waits, and says so", async () => {
+  const { p, x, second } = await cancelledAtMargin();
+  p.chain.frontRun(x.attempts[0]!.txs[0]!.raw);
+  p.chain.receiptsFail = true;
+  p.at(0, 280);
+  const r = await p.engine.tick();
+  assert.deepEqual([r.posted, r.skipped], [[], [second]]);
+  assert.ok(r.failed.some((f) => f.startsWith(`receipts of ${x.root}:`)), JSON.stringify(r.failed));
 });
 
 test("dead only once a safe block is timed past every deadline the batch was signed with: one at the deadline is not enough", async () => {

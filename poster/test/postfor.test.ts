@@ -206,6 +206,42 @@ test("a receipt for any of a batch's transactions from either reading operator m
   }
 });
 
+test("our own post landed its batch only on a receipt with status 1 from either reading operator; a refused one is not", async () => {
+  const a = await operator(new Map());
+  const b = await operator(new Map());
+  const send = await operator(new Map());
+  try {
+    const chain = new RpcChain({ ...CFG, operators: [{ name: "a", url: a.url }, { name: "b", url: b.url }], sendUrl: send.url }, { poster: POSTER, gas: GAS });
+    const hashes = [`0x${"01".repeat(32)}`, `0x${"02".repeat(32)}`] as Hex[];
+    const landed = { result: { status: "0x1", blockNumber: "0x7" } };
+    const refused = { result: { status: "0x0", blockNumber: "0x7" } };
+    const none = { result: null };
+    const silent = { error: { code: -32000, message: "unavailable" } };
+    const cases: [object, object, boolean | "throws"][] = [
+      [none, none, false],
+      [refused, refused, false],
+      [landed, none, true],
+      [none, landed, true],
+      [refused, landed, true],
+      [landed, silent, true],
+      [silent, landed, true],
+      [refused, silent, "throws"],
+      [silent, none, "throws"],
+      [silent, silent, "throws"],
+    ];
+    for (const [x, y, want] of cases) {
+      a.answers.set("eth_getTransactionReceipt", x);
+      b.answers.set("eth_getTransactionReceipt", y);
+      if (want === "throws") await assert.rejects(chain.landedOwn(hashes), JSON.stringify([x, y]));
+      else assert.equal(await chain.landedOwn(hashes), want, JSON.stringify([x, y]));
+    }
+    for (const op of [a, b]) assert.deepEqual(op.calls.slice(-2), hashes.map((h) => ({ method: "eth_getTransactionReceipt", params: [h] })), "every hash, of both");
+    assert.equal(send.calls.length, 0);
+  } finally {
+    for (const op of [a, b, send]) op.close();
+  }
+});
+
 test("a poster set's keys pair one to one, and no key is listed twice in either role", () => {
   assert.throws(() => new RpcChain(CFG, { poster: POSTER, gas: [GAS[0]!] }), /one gas key per poster key/);
   assert.throws(() => new RpcChain(CFG, { poster: [], gas: [] }), /at least one poster key/);

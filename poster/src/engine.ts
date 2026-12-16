@@ -76,6 +76,11 @@ export interface ChainPort {
    * Throws when one gives no answer and the other shows none.
    */
   mined(hashes: readonly Hex[]): Promise<boolean>;
+  /**
+   * Whether either reading operator holds a successful receipt for any of these posts: our own transaction landed the
+   * batch. Throws when one gives no answer and the other shows none.
+   */
+  landedOwn(hashes: readonly Hex[]): Promise<boolean>;
 }
 
 export interface EngineConfig {
@@ -206,7 +211,7 @@ export function raise(x: bigint): bigint {
 }
 
 /** What one key's lane allows after this tick's upkeep. */
-interface LaneState {
+export interface LaneState {
   /** No transaction of ours at this key unmined, and every post of the key landed or dead (rule 3). */
   free: boolean;
   /** A dead batch bound to this key, waiting to be signed again. */
@@ -301,8 +306,8 @@ export class Engine {
     // in another batch of either poster set; before that its entries could still show beside it, so it goes out
     // again whole. A read below the points' block judges nothing this tick.
     const safe = await this.read("safe", report);
+    const safeRoots = new Set(safe ? batchesOf(safe).map((b) => toHex(b.root) as Hex) : []);
     if (safe) {
-      const safeRoots = new Set(batchesOf(safe).map((b) => toHex(b.root) as Hex));
       for (const b of batchesOf(safe)) if (b.payload) this.noteElsewhere(toHex(b.root) as Hex, payloadIds(b.payload));
       for (const x of this.store.openBatches()) {
         if (safeRoots.has(x.root)) continue;
@@ -348,7 +353,7 @@ export class Engine {
 
     // (4) Each key's posts in flight, whatever the turn: what is pending is sent again, raised or cancelled.
     const lanes: LaneState[] = [];
-    for (let k = 0; k < this.chain.keyCount; k++) lanes.push(await this.upkeep(k, lat, latestRoots, fresh, baseFee, report));
+    for (let k = 0; k < this.chain.keyCount; k++) lanes.push(await this.upkeep(k, lat, latestRoots, safeRoots, fresh, baseFee, report));
 
     // (5) The turn (SPEC §9, Turns): the right to post for a window from the safe read (its block time and the main
     // set's batches as of that same block), the time left from the latest. No turn: no new Post this tick, so a
@@ -544,7 +549,7 @@ export class Engine {
    * out highest nonce first, so no later post is ever mined behind the cancel that dooms it. The lowest live post is
    * sent again when due, raised when stuck, each time simulated first; a refused simulation is a cancel.
    */
-  private async upkeep(k: number, lat: PostersSync, landedNow: Map<Hex, number>, fresh: boolean, baseFee: bigint, report: TickReport): Promise<LaneState> {
+  private async upkeep(k: number, lat: PostersSync, landedNow: Map<Hex, number>, safeRoots: ReadonlySet<Hex>, fresh: boolean, baseFee: bigint, report: TickReport): Promise<LaneState> {
     const spent = await this.chain.nonce(k, lat.block);
     const next = this.store.nextNonce(k);
     if (spent > next) throw new Error(`gas key ${k} has sent ${spent} transactions, the journal holds ${next}`);
@@ -627,13 +632,39 @@ export class Engine {
       this.sentAt.set(send, { at: T, version, since: s && s.version === version ? s.since : T });
     }
 
-    // Rule 3: a new Post for this key only when none of its posts is neither landed nor dead, and no transaction of
-    // ours at this key is still unmined (a nonce left open would hold every later one back).
+    // A landing at the latest block frees the key only when our own post made it: the next post's nonce then follows
+    // it, so a reorg that drops the one holds the other back. Another sender's transaction is tied to none of our
+    // nonces, and the next post could be mined where that landing no longer is, refused BadSeq: the key waits until
+    // the landing is at the safe block. So does one whose receipts give no answer.
+    const settled = new Set<Hex>();
+    if (spent === next) {
+      for (const x of this.store.openBatches()) {
+        if (x.key !== k || x.dead >= x.attempts.length || !landedNow.has(x.root)) continue;
+        if (safeRoots.has(x.root)) settled.add(x.root);
+        else {
+          try {
+            if (await this.chain.landedOwn(x.attempts.flatMap((a) => a.txs.map((t) => t.hash)))) settled.add(x.root);
+          } catch (e) {
+            report.failed.push(`receipts of ${x.root}: ${(e as Error).message}`);
+          }
+        }
+      }
+    }
+    return this.lane(k, spent === next, settled);
+  }
+
+  /**
+   * Rule 3: a new Post for this key only when each of its posts is dead or landed for good (`settled`: at the safe
+   * block, or by our own transaction at the latest; a cancelled Post can still land until its deadline), and no
+   * transaction of ours at this key is still unmined (`spentAll`: a nonce left open would hold every later one
+   * back). The property test overrides it to show the oracle catches the rule without its first half.
+   */
+  protected lane(k: number, spentAll: boolean, settled: ReadonlySet<Hex>): LaneState {
     let resign: OurBatch | null = null;
-    let free = spent === next;
+    let free = spentAll;
     for (const x of this.store.openBatches()) {
       if (x.key !== k) continue;
-      if (x.dead < x.attempts.length) free &&= landedNow.has(x.root);
+      if (x.dead < x.attempts.length) free &&= settled.has(x.root);
       // One due to be taken apart (an entry of it landed elsewhere, its bytes not public) waits for that instead.
       else if (x.elsewhere === null || x.public) resign ??= x;
     }

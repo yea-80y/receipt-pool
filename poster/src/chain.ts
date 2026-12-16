@@ -176,8 +176,17 @@ export class RpcChain implements ChainPort {
    * "mined": one operator's receipt is enough, and no answer from one while the other shows none is no verdict.
    */
   async mined(hashes: readonly Hex[]): Promise<boolean> {
+    return this.receipt(hashes, (r) => r !== null);
+  }
+
+  /** A receipt with status 1 from either reader for any of the posts: it landed its batch. The same answers as `mined`. */
+  async landedOwn(hashes: readonly Hex[]): Promise<boolean> {
+    return this.receipt(hashes, (r) => (r as { status?: unknown } | null)?.status === "0x1");
+  }
+
+  private async receipt(hashes: readonly Hex[], fits: (r: unknown) => boolean): Promise<boolean> {
     const asked = await Promise.allSettled(
-      this.ops.map(async (op) => (await batch(op.transport, hashes.map((h) => ({ method: "eth_getTransactionReceipt", params: [h] })))).some((r) => r !== null)),
+      this.ops.map(async (op) => (await batch(op.transport, hashes.map((h) => ({ method: "eth_getTransactionReceipt", params: [h] })))).some(fits)),
     );
     if (asked.some((a) => a.status === "fulfilled" && a.value)) return true;
     for (const a of asked) if (a.status === "rejected") throw a.reason;

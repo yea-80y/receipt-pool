@@ -155,6 +155,8 @@ export class FakeChain implements ChainPort {
   private readonly byRaw = new Map<Hex, FakeTx>();
   /** The hashes of our transactions mined in the chain as it stands. */
   private readonly minedTx = new Set<Hex>();
+  /** Of those, the posts that landed their batch (a receipt with status 1). */
+  private readonly succeededTx = new Set<Hex>();
   /** The time of the next block, when a reorg rebuilds from an earlier one. */
   private nextTime: bigint | null = null;
   private uid = 0;
@@ -203,6 +205,7 @@ export class FakeChain implements ChainPort {
       simulate: (k, call, at, gas) => c.simulate(offset + k, call, at, gas),
       broadcast: (raw) => c.broadcast(raw),
       mined: (hashes) => c.mined(hashes),
+      landedOwn: (hashes) => c.landedOwn(hashes),
     };
   }
 
@@ -243,7 +246,7 @@ export class FakeChain implements ChainPort {
         this.mempool.delete(slotOf(tx.key, tx.nonce));
         this.minedTx.add(tx.hash);
         this.nonces[tx.key]!++;
-        this.execute(tx.key, tx.nonce, tx.call, number, time);
+        if (this.execute(tx.key, tx.nonce, tx.call, number, time)) this.succeededTx.add(tx.hash);
         txs.push(tx);
         progress = true;
       }
@@ -252,8 +255,8 @@ export class FakeChain implements ChainPort {
   }
 
   /** Runs a postFor as the stream does: a refusal is recorded (and mined), a success appends the batch. */
-  private execute(key: number, nonce: number | null, call: PostCall | null, number: bigint, time: bigint): void {
-    if (!call) return;
+  private execute(key: number, nonce: number | null, call: PostCall | null, number: bigint, time: bigint): boolean {
+    if (!call) return false;
     const root = chunkAddress(call.payload);
     const reason: Refusal | null =
       time > call.deadline
@@ -265,9 +268,10 @@ export class FakeChain implements ChainPort {
             : null;
     if (reason) {
       this.refused.push({ key, nonce, reason, root: toHex(root) as Hex, block: number, time, deadline: call.deadline });
-      return;
+      return false;
     }
     this.landed.push({ root, poster: posterAddress(key), time, blockNumber: number, payload: call.payload, deadline: call.deadline });
+    return true;
   }
 
   /** Poster key k's batches in the stream as of block `at`. */
@@ -473,6 +477,12 @@ export class FakeChain implements ChainPort {
     return hashes.some((h) => this.minedTx.has(h));
   }
 
+  /** Receipts: any of these posts landed its batch in the chain as it stands. */
+  async landedOwn(hashes: readonly Hex[]): Promise<boolean> {
+    if (this.receiptsFail) throw new Error("eth_getTransactionReceipt: no answer");
+    return hashes.some((h) => this.succeededTx.has(h));
+  }
+
   /** The transaction the pool holds at a gas key's nonce, if any. */
   pooled(key: number, nonce: number): { kind: Kind; hash: Hex; fees: Fees } | null {
     const t = this.mempool.get(slotOf(key, nonce));
@@ -554,6 +564,7 @@ export class FakeChain implements ChainPort {
     for (const b of dropped) {
       for (const tx of b.txs) {
         this.minedTx.delete(tx.hash);
+        this.succeededTx.delete(tx.hash);
         if (!reinject) continue;
         this.mempool.set(slotOf(tx.key, tx.nonce), tx);
         if (tx.call) this.putBack.push({ key: tx.key, nonce: tx.nonce, root: toHex(chunkAddress(tx.call.payload)) as Hex, deadline: tx.call.deadline, at: this.clock() });
