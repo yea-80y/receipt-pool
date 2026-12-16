@@ -186,7 +186,7 @@ test("the main back the next window drops the standby's entries: each lands once
   assert.deepEqual(p.shared(), []);
   assert.equal(p.ms.entries.size, 0);
   assert.equal(p.ss.entries.size, 0);
-  assert.deepEqual(p.chain.refused.filter((r) => r.reason !== "Expired"), []);
+  assert.deepEqual(p.chain.refused, [], "nothing of either set refused: not even an Expired post of the main's");
 });
 
 test("a main whose first-half batch landed takes the second half too, with deadline W + L - 1; one whose did not, does not", async () => {
