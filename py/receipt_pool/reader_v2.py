@@ -215,9 +215,20 @@ def _u256(x, what: str) -> int:
     return n
 
 
-def _seat_uint(x, what: str) -> int:
+BLOCK_MAX = (1 << 64) - 1
+
+
+def _block(n: int, what: str) -> int:
+    """A block number, in an input or a state: a whole number from 0 to 2^64 - 1 (SPEC 6.2). The checkpoint holds a
+    block as a u64 (SPEC 7.8): a reader of any wider block would write a state no file holds."""
+    if not 0 <= n <= BLOCK_MAX:
+        raise InputError(f"{what} is not a block number")
+    return n
+
+
+def _seat_block(x, what: str) -> int:
     try:
-        return _uint(x, what)
+        return _block(_uint(x, what), what)
     except InputError as e:
         raise SeatInputError(str(e)) from None
 
@@ -289,7 +300,7 @@ def _load_checkpoint(st) -> Checkpoint:
     # A state's batch numbers are bounded as an input's (SPEC 6.2), or the two readers would hold one state two ways
     # above 2^53 - 1. Its other ones (an unsupported class's from, claimBatch, lastTouch) must be below count: bounded.
     count = _batch(st["count"], "count")
-    at_block = _decimal(st["atBlock"], "atBlock")
+    at_block = _block(_decimal(st["atBlock"], "atBlock"), "atBlock")
     book = None if st["book"] is None else _sized(st["book"], 20, "book")
 
     versions = []
@@ -307,7 +318,7 @@ def _load_checkpoint(st) -> Checkpoint:
             _bad("a verdict for a version from the count on")
         # Read wherever it is given, so a block where none belongs is the block number it says, not an unread value.
         if block is not None:
-            block = _decimal(block, "a version's block")
+            block = _block(_decimal(block, "a version's block"), "a version's block")
         if book is not None and f < count:
             if block is None:
                 _bad("no block for a version below the count")
@@ -355,7 +366,7 @@ def _load_checkpoint(st) -> Checkpoint:
         slot = _u32(x["slot"], "a sale's slot")
         if slot in sold:
             _bad("two sales of one slot")
-        block = _decimal(x["block"], "a sale's block")
+        block = _block(_decimal(x["block"], "a sale's block"), "a sale's block")
         if sales and block < sales[-1][1]:
             _bad("a sale in an earlier block than the sale before it")
         if block > at_block:
@@ -458,7 +469,7 @@ class _Read:
         # checkpoint is a point on the chain whether or not the event sells through a seat book.
         if "atBlock" not in inp:
             raise SeatInputError("a read carries atBlock")
-        self.at_block = _seat_uint(inp["atBlock"], "atBlock")
+        self.at_block = _seat_block(inp["atBlock"], "atBlock")
         if not ev["versions"]:
             raise InputError("an event has at least one terms version")
 
@@ -486,7 +497,7 @@ class _Read:
             self.batches.append(Batch(_batch(b["index"], "batch index"), _sized(b["root"], 32, "batch root"),
                                       _sized(b["poster"], 20, "batch poster"), _u256(b["time"], "batch time"),
                                       None if payload is None else _b(payload),
-                                      _seat_uint(b["blockNumber"], "batch blockNumber")))
+                                      _seat_block(b["blockNumber"], "batch blockNumber")))
         indexes = [b.index for b in self.batches]
         if any(a >= b for a, b in zip(indexes, indexes[1:])):
             raise InputError("batches not strictly ascending by index")
@@ -585,7 +596,7 @@ class _Read:
                 continue
             if not belongs:
                 raise SeatInputError("a version with no batch before it has a versionBlock")
-            v = _seat_uint(x, "versionBlock")
+            v = _seat_block(x, "versionBlock")
             if top is not None and v < top:
                 raise SeatInputError("a versionBlock is below that of an earlier version")
             if v > at:
@@ -608,7 +619,7 @@ class _Read:
             slot = s["slot"]
             if isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= U32_MAX:
                 raise SeatInputError("a sale's slot is not a whole number 0 .. 2^32 - 1")
-            block = _seat_uint(s["block"], "sale block")
+            block = _seat_block(s["block"], "sale block")
             if block > at:
                 raise SeatInputError("a sale's block is above atBlock")
             try:

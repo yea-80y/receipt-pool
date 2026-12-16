@@ -368,6 +368,23 @@ export const resumeCases: ResumeCase[] = [
         ? null
         : `held ${state.versions[1]?.verdict}, sales ${JSON.stringify(r.sales)}`,
   },
+  {
+    name: "resume/blocks-at-the-top",
+    about:
+      "a checkpoint at block 2^64 - 1, the largest block number (a version's block 2^64 - 3, a sale's 2^64 - 2), resumed at that block with nothing new: read, and given back",
+    build: () => {
+      const top = (1n << 64n) - 1n;
+      const w = new WorldV2("resume/blocks-at-the-top", { classes: SEAT_CLASSES, seatBook: W.book.addr });
+      w.setKey(W.issuer);
+      w.terms(w.termsV2());
+      w.post(P1, [], undefined, top - 2n);
+      const b = w.purchase([SEAT.seat], A.addr, top - 1n);
+      w.post(P1, [w.move(b.ticket(SEAT.seat), { n: 0, v: 0 }, B.addr, A)], undefined, top);
+      return at(readInputV2ToJson(w.input()), top);
+    },
+    expect: (r, state) =>
+      state.atBlock === ((1n << 64n) - 1n).toString() && JSON.stringify(r.resume) === JSON.stringify(state) ? null : `state atBlock ${state.atBlock}, given back ${JSON.stringify(r.resume) === JSON.stringify(state)}`,
+  },
 ];
 
 // ------------------------------------------------------------------ refused
@@ -771,6 +788,11 @@ export const resumeRefusals: ResumeRefusal[] = [
   mirrored("cancelled-from-too-wide", "cancelledFromBatch 2^53, not cancelled, the input the same", "the cancel", 4n, (s, x) => {
     s.cancelledFromBatch = 2 ** 53;
     x.event.cancelledFromBatch = 2 ** 53;
+  }),
+  // A state's block numbers are block numbers (6.2); every other one is at or below its atBlock, so bounded with it.
+  mirrored("at-block-too-wide", "atBlock 2^64, the input's the same", "N, count or atBlock", 4n, (s, x) => {
+    s.atBlock = (1n << 64n).toString();
+    x.atBlock = s.atBlock;
   }),
   mirrored("void-owned", "a void ticket (v 0, flags 0, no misses) with an owner", "ticket 12's state", 9n, (s) => (ticket(s, SEAT.hidden4).state.owner = hex(A.addr))),
   // The second and the fourth ticket, so that neither is the first and the two are not next to each other; at the

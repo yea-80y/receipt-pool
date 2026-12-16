@@ -285,6 +285,13 @@ interface Ticket extends TicketV2 {
 }
 
 const UINT32_MAX = 0xffffffff;
+/**
+ * A block number, in an input or a state: a whole number from 0 to 2^64 - 1 (6.2). The checkpoint holds a block as a
+ * u64 (7.8), so a reader of any wider block would write a state no file holds, and a reader with 64-bit block numbers
+ * would refuse what this one reads.
+ */
+const BLOCK_MAX = (1n << 64n) - 1n;
+const isBlockNumber = (n: unknown): n is bigint => typeof n === "bigint" && n >= 0n && n <= BLOCK_MAX;
 
 function versionAt(versions: RegistryVersion[], b: number): number {
   let k = -1;
@@ -432,7 +439,7 @@ function validateInput(input: ReadInputV2, from: ReaderStateV2 | null): void {
     if (from !== null) throw new Error("a resumed read takes no hints");
   }
   const blockNumber = (n: bigint, what: string) => {
-    if (typeof n !== "bigint" || n < 0n) throw new Error(`${what} is not a block number`);
+    if (!isBlockNumber(n)) throw new Error(`${what} is not a block number`);
   };
   blockNumber(input.atBlock, "atBlock");
   let last = -1;
@@ -534,7 +541,7 @@ function checkStateShape(s: ReaderStateV2): void {
   // readers would judge one state two ways. The state's other batch numbers must be below count, so bounded with it.
   const batchNo = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
   const u32 = (n: unknown): n is number => batchNo(n) && n <= UINT32_MAX;
-  const blockNo = (n: unknown): n is bigint => typeof n === "bigint" && n >= 0n;
+  const blockNo = isBlockNumber;
 
   if (typeof s.chainId !== "bigint" || s.chainId < 0n) bad("chainId");
   if (!bytes(s.pool, 20) || !bytes(s.eventKey, 32) || !bytes(s.root, 32) || !bytes(s.claimKey, 32)) bad("a binding field of the wrong size");
