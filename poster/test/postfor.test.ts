@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { decodeFunctionData, parseAbi, parseTransaction, recoverTransactionAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { chunkAddress, fromHex, keccakString, recoverPost, toHex } from "../../src/index.ts";
@@ -49,6 +50,51 @@ test("a batch is postFor of the poster key's Post signature, sent and paid by it
   assert.equal(cancel.to?.toLowerCase(), privateKeyToAccount(GAS[1]!).address.toLowerCase());
   assert.equal(cancel.nonce, 9);
   assert.equal(cancel.data, undefined);
+});
+
+test("the send operator's answers: txpool_status shows a pool unless null or unknown; a simulation is a pass, a named refusal, a revert, or no answer", async () => {
+  let answer: unknown = null;
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify([{ jsonrpc: "2.0", id: 0, ...(answer as object) }]));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const a = server.address();
+    const url = `http://127.0.0.1:${typeof a === "object" && a ? a.port : 0}`;
+    const chain = new RpcChain({ ...CFG, sendUrl: url }, { poster: POSTER, gas: GAS });
+    const open = new RpcChain({ ...CFG, sendUrl: url, sendPrivate: true }, { poster: POSTER, gas: GAS });
+    answer = { result: { pending: "0x0", queued: "0x0" } };
+    await assert.rejects(chain.checkSendOperator(), /shows its pool/);
+    await open.checkSendOperator();
+    for (const quiet of [{ result: null }, { error: { code: -32601, message: "the method txpool_status does not exist" } }]) {
+      answer = quiet;
+      await chain.checkSendOperator();
+    }
+    const call = { payload: new Uint8Array(4000), seq: 0, deadline: 1n, sig: new Uint8Array(64) };
+    const at = { number: 1n, hash: new Uint8Array(32) };
+    const sim = () => chain.simulate(0, call, at, 250_000n);
+    answer = { result: "0x" };
+    assert.equal(await sim(), null);
+    const badSeq = toHex(keccakString("BadSeq()").slice(0, 4));
+    answer = { error: { code: 3, message: "execution reverted", data: badSeq } };
+    assert.equal(await sim(), "BadSeq");
+    answer = { error: { code: 3, message: "execution reverted", data: "0x12345678" } };
+    assert.equal(await sim(), "reverted 0x12345678");
+    answer = { error: { code: 3, message: "execution failed" } };
+    assert.equal(await sim(), "reverted", "code 3 is a revert whatever the words");
+    answer = { error: { code: -32000, message: "execution reverted" } };
+    assert.equal(await sim(), "reverted", "and so are those words");
+    for (const none of [{ error: { code: -32000, message: "intrinsic gas too high" } }, { result: null }, {}]) {
+      answer = none;
+      await assert.rejects(sim(), /eth_call/, "no answer is never a pass");
+    }
+  } finally {
+    server.close();
+  }
 });
 
 test("a poster set's keys pair one to one, and no key is listed twice in either role", () => {

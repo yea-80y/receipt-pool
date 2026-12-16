@@ -443,8 +443,9 @@ export class Engine {
       if (!a.cancel) {
         this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.txs[a.txs.length - 1]!, baseFee)));
         report.cancelled.push(a.root);
-      } else if (a.cancel.maxFeePerGas < baseFee) {
-        // The market passed it: it can never be mined at that price. A re-price posts nothing either.
+      } else if (a.cancel.maxFeePerGas < baseFee + this.cfg.priorityFeeWei) {
+        // The market passed it: at that price it pays less than the tip, or cannot be mined at all. A re-price posts
+        // nothing either.
         this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.cancel, baseFee)));
       }
       await this.chain.broadcast(a.cancel!.raw);

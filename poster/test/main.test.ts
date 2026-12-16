@@ -13,7 +13,8 @@ import { randomBytes } from "node:crypto";
 
 let server: Server;
 let url = "";
-let showsPool = false;
+/** How the server answers txpool_status: with a pool, with null (nothing to show), or as an unknown method. */
+let pool: "shows" | "null" | "unknown" = "unknown";
 const asked: string[] = [];
 const dirs: string[] = [];
 
@@ -26,7 +27,7 @@ before(async () => {
       const list = Array.isArray(msgs) ? msgs : [msgs];
       const out = list.map((m) => {
         asked.push(m.method);
-        if (m.method === "txpool_status" && showsPool) return { jsonrpc: "2.0", id: m.id, result: { pending: "0x0", queued: "0x0" } };
+        if (m.method === "txpool_status" && pool !== "unknown") return { jsonrpc: "2.0", id: m.id, result: pool === "shows" ? { pending: "0x0", queued: "0x0" } : null };
         return { jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } };
       });
       res.setHeader("content-type", "application/json");
@@ -81,7 +82,7 @@ async function run(cfg: Record<string, unknown>, mode = 0o600): Promise<{ code: 
 }
 
 test("a send operator that shows its pool is refused before the journal is opened, unless the config says it is the poster's own", async () => {
-  showsPool = true;
+  pool = "shows";
   asked.length = 0;
   const shown = await run({ marginSeconds: 30 });
   assert.equal(shown.code, 1);
@@ -92,7 +93,13 @@ test("a send operator that shows its pool is refused before the journal is opene
   const own = await run({ marginSeconds: 30, sendPrivate: true });
   assert.equal(own.code, 1);
   assert.ok(asked.includes("eth_getTransactionCount"), "past the check: the engine's start reads the gas key's nonce");
-  showsPool = false;
+  // A null answer shows nothing.
+  pool = "null";
+  asked.length = 0;
+  const nothing = await run({ marginSeconds: 30 });
+  assert.doesNotMatch(nothing.err, /shows its pool/);
+  assert.ok(asked.includes("eth_getTransactionCount"));
+  pool = "unknown";
 });
 
 test("the margin has no default; every other sending setting does", async () => {
