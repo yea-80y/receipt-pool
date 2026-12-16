@@ -1,18 +1,33 @@
 // The mirror: every final batch of the stream, from every poster and junk included, stored on Swarm as the chunk it
 // already is (POST /chunks, span || payload), so history stays readable if chain nodes stop serving old blocks (§9).
 // It follows the finalised stream only, in index order, and stops at the first batch whose payload no source gave.
-// Its one piece of state is how far it got (count and acc), written atomically after each stored batch: a crash
-// between storing and writing stores that one chunk again, never skips one.
+// It also writes the record pages (§4.13), in order: page k only once batch 64k + 63 is stored, so never before that
+// batch is final. Its state is two stream points, how far it stored batches and where the next page starts, written
+// together atomically after each stored batch and each written page: a crash between an upload and that write
+// uploads the same chunk again, never skips one.
 
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { chunkAddress, concat, equal, fromHex, spanLE, toHex, type Bytes } from "../../src/index.ts";
+import {
+  RECORDS_PER_PAGE,
+  chunkAddress,
+  concat,
+  encodeRecordPage,
+  equal,
+  fromHex,
+  recordPageAddress,
+  spanLE,
+  toHex,
+  verifyRecordsFrom,
+  type Bytes,
+} from "../../src/index.ts";
 import { accNext } from "../../src/stream.ts";
 import { STREAM_START, type StreamPoint, type StreamSync } from "../../src/chain/index.ts";
 
 /** Where the mirror reads the finalised stream from (the poster's chain port, or a read-only one). */
 export interface MirrorChain {
-  stream(tag: "finalized", from: StreamPoint): Promise<StreamSync>;
+  /** `recordsOnly`: no payloads, which a record page does not need. */
+  stream(tag: "finalized", from: StreamPoint, opts?: { recordsOnly: boolean }): Promise<StreamSync>;
 }
 
 /** A Bee: stores one chunk (span || payload) under the mirror's postage batch and returns the address it computed. */
@@ -21,7 +36,7 @@ export interface SwarmPort {
 }
 
 export interface MirrorConfig {
-  /** Batches stored per tick at most (a long catch-up runs over several ticks). */
+  /** Batches stored per tick at most, and record pages written per tick at most (a long catch-up runs over several ticks). */
   maxPerTick: number;
 }
 
@@ -34,6 +49,10 @@ export interface MirrorReport {
   head: number;
   /** The index whose payload no source gave: the mirror waits for it. */
   waitingFor: number | null;
+  /** Record pages written this tick. */
+  paged: number;
+  /** The next record page to write: page k holds the records of batches 64k .. 64k + 63. */
+  page: number;
 }
 
 export class MirrorError extends Error {
@@ -49,6 +68,8 @@ export class Mirror {
   private constructor(
     private readonly dir: string,
     private point: StreamPoint,
+    /** The stream point before the next page's first batch: its count is 64 times that page's number. */
+    private pagePoint: StreamPoint,
     private readonly chain: MirrorChain,
     private readonly swarm: SwarmPort,
     private readonly cfg: MirrorConfig,
@@ -59,12 +80,19 @@ export class Mirror {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const path = join(dir, POINT_FILE);
     let point: StreamPoint = STREAM_START;
+    let pagePoint: StreamPoint = STREAM_START;
     if (existsSync(path)) {
-      const p = JSON.parse(readFileSync(path, "utf8")) as { count?: unknown; acc?: unknown };
-      if (!Number.isInteger(p.count) || (p.count as number) < 0 || typeof p.acc !== "string") throw new Error(`${path}: not a mirror point`);
-      point = { count: p.count as number, acc: fromHex(p.acc, 32) };
+      const p = JSON.parse(readFileSync(path, "utf8")) as { count?: unknown; acc?: unknown; page?: unknown; pageAcc?: unknown };
+      const count = p.count as number;
+      const page = p.page as number;
+      // A page is written only from batches already stored, so its start never passes the batch point (nor is count
+      // ever below zero).
+      const ok = Number.isInteger(count) && Number.isInteger(page) && page >= 0 && page * RECORDS_PER_PAGE <= count;
+      if (!ok || typeof p.acc !== "string" || typeof p.pageAcc !== "string") throw new Error(`${path}: not a mirror point`);
+      point = { count, acc: fromHex(p.acc, 32) };
+      pagePoint = { count: page * RECORDS_PER_PAGE, acc: fromHex(p.pageAcc, 32) };
     }
-    return new Mirror(dir, point, chain, swarm, cfg);
+    return new Mirror(dir, point, pagePoint, chain, swarm, cfg);
   }
 
   get mirrored(): StreamPoint {
@@ -72,6 +100,8 @@ export class Mirror {
   }
 
   async tick(): Promise<MirrorReport> {
+    // Pages first, from batches already stored: a page that is due never waits behind a batch not storable yet.
+    const paged = await this.writePages();
     const s = await this.chain.stream("finalized", this.point);
     let stored = 0;
     let waitingFor: number | null = null;
@@ -85,19 +115,48 @@ export class Mirror {
       if (!equal(chunkAddress(b.payload), b.root)) throw new MirrorError(`batch ${b.index}: payload does not fit its root`);
       const address = await this.swarm.put(concat(spanLE(b.payload.length), b.payload));
       if (!equal(address, b.root)) throw new MirrorError(`batch ${b.index}: Swarm stored it at another address`);
-      this.save({ count: b.index + 1, acc: accNext(this.point.acc, b) });
+      this.save({ count: b.index + 1, acc: accNext(this.point.acc, b) }, this.pagePoint);
       stored++;
     }
-    return { stored, count: this.point.count, head: s.head.count, waitingFor };
+    return { stored, count: this.point.count, head: s.head.count, waitingFor, paged, page: this.pagePoint.count / RECORDS_PER_PAGE };
+  }
+
+  /**
+   * The pages whose batches are all stored, in order. Their records are read again from the finalised stream and
+   * must fold from the page point to the batch point: two points the mirror reached itself, from final batches
+   * only. So a page holds exactly the records the mirror already followed, and is the same bytes every time.
+   */
+  private async writePages(): Promise<number> {
+    if (this.point.count < this.pagePoint.count + RECORDS_PER_PAGE) return 0;
+    const s = await this.chain.stream("finalized", this.pagePoint, { recordsOnly: true });
+    const held = this.point.count - this.pagePoint.count;
+    // Operators that agree on a finalised block below one the mirror already read are behind, not wrong.
+    if (s.batches.length < held) return 0;
+    const records = s.batches.slice(0, held);
+    if (!verifyRecordsFrom(this.pagePoint, records, this.point)) {
+      throw new MirrorError(`records from batch ${this.pagePoint.count} do not reach the mirrored point ${this.point.count}`);
+    }
+    let paged = 0;
+    for (let at = 0; at + RECORDS_PER_PAGE <= held && paged < this.cfg.maxPerTick; at += RECORDS_PER_PAGE) {
+      const ofPage = records.slice(at, at + RECORDS_PER_PAGE);
+      const page = encodeRecordPage(ofPage);
+      const address = await this.swarm.put(concat(spanLE(page.length), page));
+      if (!equal(address, recordPageAddress(page))) {
+        throw new MirrorError(`record page ${this.pagePoint.count / RECORDS_PER_PAGE}: Swarm stored it at another address`);
+      }
+      this.save(this.point, { count: this.pagePoint.count + RECORDS_PER_PAGE, acc: ofPage.reduce(accNext, this.pagePoint.acc) });
+      paged++;
+    }
+    return paged;
   }
 
   /** Write, fsync, rename over the old point, fsync the directory: the file is always one whole point. */
-  private save(p: StreamPoint): void {
+  private save(p: StreamPoint, page: StreamPoint): void {
     const path = join(this.dir, POINT_FILE);
     const tmp = `${path}.tmp`;
     const fd = openSync(tmp, "w", 0o600);
     try {
-      writeSync(fd, JSON.stringify({ count: p.count, acc: toHex(p.acc) }));
+      writeSync(fd, JSON.stringify({ count: p.count, acc: toHex(p.acc), page: page.count / RECORDS_PER_PAGE, pageAcc: toHex(page.acc) }));
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -110,6 +169,7 @@ export class Mirror {
       closeSync(d);
     }
     this.point = p;
+    this.pagePoint = page;
   }
 }
 

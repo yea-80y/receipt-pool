@@ -14,7 +14,7 @@ type Hex = `0x${string}`;
 interface FileConfig {
   /**
    * "poster" = the main poster; "standby" = posts only while the main's keys are silent; "mirror" = stores every
-   * final batch on Swarm (needs `bee`, no keys, no inbox).
+   * final batch and every final record page on Swarm (needs `bee`, no keys, no inbox).
    */
   mode: "poster" | "standby" | "mirror";
   /** The mirror's Bee and its own postage batch. */
@@ -147,7 +147,7 @@ async function runMirror(c: FileConfig): Promise<void> {
     const t = Date.now();
     try {
       const r = await mirror.tick();
-      if (r.stored) console.log(`${new Date().toISOString()} stored ${r.stored}, mirrored ${r.count} of ${r.head}`);
+      if (r.stored || r.paged) console.log(`${new Date().toISOString()} stored ${r.stored}, mirrored ${r.count} of ${r.head}; pages ${r.paged}, next ${r.page}`);
       if (r.waitingFor !== lastWait && r.waitingFor !== null) console.log(`${new Date().toISOString()} waiting for the payload of batch ${r.waitingFor}`);
       lastWait = r.waitingFor;
     } catch (e) {
