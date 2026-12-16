@@ -6,7 +6,7 @@
 // two poster sets, each key's point with the finalised block it was read at, so a read below that block is known for
 // a lag and not taken for a contradiction (Fable's round-2 F4).
 
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { BATCH_ENTRIES, entryAt, fromHex, keccak256, toHex, type Bytes } from "../../src/index.ts";
 import { OWN_START, type OwnPoint } from "../../src/chain/index.ts";
@@ -165,22 +165,36 @@ export class Store {
   private constructor(readonly dir: string) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const file = join(dir, "journal");
+    // A line counts only when whole: it parses and its newline follows. Only the last can be torn (a crash mid-write,
+    // so its write never returned and nothing acted on it); it is cut off before anything is appended, or the next
+    // record would join it on one line and be lost with it.
+    let keep: number | null = null;
     if (existsSync(file)) {
-      const lines = readFileSync(file, "utf8").split("\n");
-      lines.forEach((line, k) => {
-        if (line === "") return;
-        let rec: Rec;
+      const text = readFileSync(file);
+      const recs: Rec[] = [];
+      for (let start = 0, k = 1; start < text.length; k++) {
+        const end = text.indexOf(0x0a, start);
+        const line = text.subarray(start, end < 0 ? text.length : end);
+        let rec: Rec | null = null;
         try {
-          rec = JSON.parse(line) as Rec;
-        } catch (e) {
-          // Only the last line can be torn (a crash mid-write): it never took effect.
-          if (k >= lines.length - 2) return;
-          throw new Error(`journal line ${k + 1} does not parse`);
+          if (end >= 0) rec = JSON.parse(line.toString("utf8")) as Rec;
+        } catch {}
+        const last = end < 0 || end === text.length - 1;
+        if (rec === null) {
+          if (!last) throw new Error(`journal line ${k} does not parse`);
+          keep = start;
+          break;
         }
-        this.apply(rec);
-      });
+        recs.push(rec);
+        start = end + 1;
+      }
+      for (const rec of recs) this.apply(rec);
     }
     this.fd = openSync(file, "a", 0o600);
+    if (keep !== null) {
+      ftruncateSync(this.fd, keep);
+      fsyncSync(this.fd);
+    }
   }
 
   static open(dir: string): Store {

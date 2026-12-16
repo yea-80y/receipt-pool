@@ -1,6 +1,6 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, appendFileSync } from "node:fs";
+import { mkdtempSync, rmSync, appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -382,6 +382,40 @@ test("the store: matched by bytes; a till one entry a tag, open entries two a ta
   assert.equal(again.add(sameTag(1), TILL, 0), "tag-waiting", "after a restart too");
   assert.equal(again.add(freshThird, "open", 0), "tag-full", "after a restart too");
   again.close();
+});
+
+test("a torn last line is cut back to the last whole line before anything is appended: what follows is kept; an earlier bad line refuses", () => {
+  const d = mkdtempSync(join(tmpdir(), "rp-store-"));
+  dirs.push(d);
+  const file = join(d, "journal");
+  let s = Store.open(d);
+  assert.equal(s.add(entry(), TILL, 1), "stored");
+  s.close();
+  const whole = readFileSync(file);
+  // Each way a crash mid-write can leave the last line: half a record; garbage with its newline; a whole record whose
+  // newline never reached the disk (its write never returned, so nothing acted on it).
+  const record = JSON.stringify({ t: "add", e: toHex(entry()), src: TILL, at: 2 });
+  for (const torn of ['{"t":"add","e":"0x12', "\u0000\u0000\u0000\n", record]) {
+    writeFileSync(file, Buffer.concat([whole, Buffer.from(torn)]));
+    s = Store.open(d);
+    assert.equal(s.entries.size, 1, "the torn line never took effect");
+    assert.deepEqual(readFileSync(file), whole, "cut back to the end of the last whole line");
+    assert.equal(s.add(entry(), TILL, 3), "stored", "acknowledged");
+    s.close();
+    s = Store.open(d);
+    assert.equal(s.entries.size, 2, "the acknowledged entry is there after a restart");
+    assert.equal(s.add(entry(), TILL, 4), "stored");
+    s.close();
+    s = Store.open(d);
+    assert.equal(s.entries.size, 3, "and the journal still opens with more after it");
+    s.close();
+    writeFileSync(file, whole);
+  }
+  // Only the last line can be torn: a bad line anywhere before it (also before a torn last one) refuses to start.
+  writeFileSync(file, Buffer.concat([Buffer.from('{"t":"add"\n'), whole]));
+  assert.throws(() => Store.open(d), /journal line 1 does not parse/);
+  writeFileSync(file, Buffer.concat([whole, Buffer.from('{"t":"add"\n{"t":"ad')]));
+  assert.throws(() => Store.open(d), /journal line 2 does not parse/);
 });
 
 test("junk at a ticket's tag, final in the other set's batch, neither stands in for the real entry nor keeps it out", async () => {
