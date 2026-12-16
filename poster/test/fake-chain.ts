@@ -112,6 +112,8 @@ export class FakeChain implements ChainPort {
   readonly censorKeys = new Set<number>();
   /** Simulations get no answer while set. */
   simulateFails = false;
+  /** A broadcast this answers for is lost on the way, with that answer (one request that fails). */
+  lose: ((tx: { key: number; nonce: number; kind: Kind }) => string | null) | null = null;
   /** Payloads no source gives, by root (a batch whose places are unknown). */
   readonly hidden = new Set<Hex>();
   /** Before every read, every block is safe (a safe head that keeps up with the latest). */
@@ -427,6 +429,8 @@ export class FakeChain implements ChainPort {
     // The operator has the bytes once they are sent, whatever it then does with them.
     if (tx.call) this.show(tx.key, tx.call);
     if (this.dropBroadcasts) return "dropped";
+    const lost = this.lose?.(tx) ?? null;
+    if (lost !== null) return lost;
     if (this.mined.has(tx.hash)) return null;
     if (tx.nonce < this.nonces[tx.key]!) return "nonce too low";
     const rival = this.mempool.get(slotOf(tx.key, tx.nonce));

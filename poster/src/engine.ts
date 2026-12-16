@@ -483,7 +483,8 @@ export class Engine {
     } else send = null;
 
     // A cancel goes out every tick until its nonce is spent: it carries no payload, sending it again is free, and a
-    // lost one must not wait a resend period out of the margin.
+    // lost one must not wait a resend period out of the margin. Highest nonce first, and none below one the operator
+    // did not take: a lower cancel mined first would let the post above it be mined behind it, refused BadSeq.
     const withCancel = pending.filter((a) => a.cancel || cancels.includes(a)).sort((a, b) => b.nonce - a.nonce);
     for (const a of withCancel) {
       if (!a.cancel) {
@@ -494,7 +495,7 @@ export class Engine {
         // nothing either.
         this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.cancel, baseFee)));
       }
-      await this.chain.broadcast(a.cancel!.raw);
+      if (!taken(await this.chain.broadcast(a.cancel!.raw))) break;
     }
 
     if (send !== null) {
@@ -635,6 +636,9 @@ export class Engine {
 }
 
 const lower = (h: string) => h.toLowerCase() as Hex;
+
+/** A broadcast's answer: in the pool (null, which covers "already known"), or its nonce already spent. */
+const taken = (answer: string | null) => answer === null || /nonce too low/i.test(answer);
 
 /** A read's batches of every key asked, in stream order. */
 function batchesOf(s: PostersSync): StreamBatchRecord[] {

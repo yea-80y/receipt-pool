@@ -668,6 +668,47 @@ test("a reorg of the unsafe head unlands a post with a later one of its key behi
   }
 });
 
+test("cancels go highest nonce first and stop at the first broadcast not taken: a lower cancel only once every cancel above it is in the pool", async () => {
+  // The higher cancel's request fails once ("connection reset"), or its nonce is already spent ("nonce too low",
+  // which counts as taken: the cancel below it goes on).
+  for (const answer of ["connection reset", "nonce too low"]) {
+    const p = await setup(1);
+    p.store.add(entry(), TILL, T0);
+    const [item] = book(p.store, T0S + 2n, 1);
+    await p.engine.tick();
+    p.chain.mine(); // the first lands at the latest block
+    p.store.add(entry(), TILL, T0);
+    p.at(0, 3);
+    p.chain.censorPosts = true;
+    assert.deepEqual((await p.engine.tick()).posted, [item]);
+    const [x1, x2] = p.store.openBatches();
+    // The block that carried the first is replaced and its post gone from every pool: two posts pending on the key.
+    p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.landed[0]!.blockNumber) + 1, false);
+    p.chain.forget(x1!.attempts[0]!.txs[0]!.hash);
+    p.at(0, 270); // both past the margin (deadline T0 + 298)
+    p.chain.simulateFails = true;
+    p.chain.lose = (tx) => (tx.kind === "cancel" && tx.nonce === 1 ? answer : null);
+    const r = await p.engine.tick();
+    p.chain.lose = null;
+    p.chain.simulateFails = false;
+    if (answer === "nonce too low") {
+      assert.deepEqual(r.cancelled, [x2!.root, x1!.root]);
+      assert.equal(p.chain.pooled(0, 0)?.kind, "cancel");
+      continue;
+    }
+    assert.deepEqual(r.cancelled, [x2!.root], "the lower is not even signed while the higher is not in the pool");
+    assert.deepEqual([p.chain.pooled(0, 0), p.chain.pooled(0, 1)?.kind], [null, "post"]);
+    p.chain.censorPosts = false;
+    p.chain.mine(); // before the next tick: nothing at nonce 0, so the later post cannot be mined either
+    assert.deepEqual(p.chain.refused, []);
+    p.at(0, 271);
+    assert.deepEqual((await p.engine.tick()).cancelled, [x1!.root]);
+    assert.deepEqual([p.chain.pooled(0, 0)?.kind, p.chain.pooled(0, 1)?.kind], ["cancel", "cancel"]);
+    p.chain.mine();
+    assert.deepEqual([p.chain.refused, p.chain.landed.length], [[], 0], "no later post mined behind the cancel that dooms it");
+  }
+});
+
 test("while filler only, a dead batch holding real entries waits; its key posts filler meanwhile, and signs it again after", async () => {
   const p = await setup(1, { otherKeys: [OTHER_HEX] });
   p.store.add(entry(), TILL, T0);
