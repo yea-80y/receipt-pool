@@ -161,6 +161,52 @@ test("a dead batch is taken apart only once one of its entries landed in a batch
   assert.deepEqual(p.chain.refused, []);
 });
 
+test("a FILLER place of a dead batch landed in the other set's batch takes nothing apart: only one of its real entries does", async () => {
+  const p = await setup(1, { otherKeys: [OTHER_HEX] });
+  const es = Array.from({ length: 4 }, entry);
+  for (const e of es) p.store.add(e, TILL, T0);
+  p.chain.censorPosts = true;
+  await p.engine.tick();
+  const [x] = p.store.openBatches();
+  const payload = fromHex(x!.payload);
+  const real = new Set(es.map(hexOf));
+  const fillerPlace = Array.from({ length: 25 }, (_, k) => entryAt(payload, k)).find((e) => !real.has(hexOf(e)))!;
+  p.at(0, 270);
+  await p.engine.tick();
+  p.chain.mine();
+  // Whoever saw the pending batch hands one of its filler places to the other set's open inbox, and it lands there.
+  p.chain.external(carrying(fillerPlace), OTHER);
+  p.at(0, 300);
+  p.chain.makeSafe();
+  const r = await p.engine.tick();
+  assert.deepEqual([r.dead, r.requeued, x!.elsewhere], [[x!.root], [], null]);
+  assert.equal(p.store.queued().length, 0, "its entries stay on it: it goes out again as the same bytes");
+  p.at(1, 1);
+  p.chain.makeSafe();
+  assert.deepEqual((await p.engine.tick()).resigned, [x!.root]);
+});
+
+test("no place of an open batch, filler included, is taken in as a new entry: it could go out again in another batch of the set", async () => {
+  const p = await setup(1);
+  const es = Array.from({ length: 4 }, entry);
+  for (const e of es) p.store.add(e, TILL, T0);
+  p.chain.censorPosts = true;
+  await p.engine.tick();
+  const [x] = p.store.openBatches();
+  const payload = fromHex(x!.payload);
+  for (let k = 0; k < 25; k++) {
+    for (const source of ["open", TILL] as const) assert.equal(p.store.add(entryAt(payload, k), source, T0), "duplicate", `place ${k}, from ${source}`);
+  }
+  // Once the batch is final its places are in the stream, and are refused as such.
+  p.chain.censorPosts = false;
+  p.chain.mine();
+  p.chain.finalise();
+  p.advance(1);
+  await p.engine.tick();
+  assert.equal(x!.outcome, "final");
+  assert.equal(p.store.add(entryAt(payload, 7), "open", T0), "in-stream");
+});
+
 test("an entry of a dead batch final in the other set's batch, never seen at a safe block first, takes it apart all the same", async () => {
   const p = await setup(1, { otherKeys: [OTHER_HEX] });
   const es = Array.from({ length: 4 }, entry);

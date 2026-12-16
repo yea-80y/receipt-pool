@@ -416,10 +416,13 @@ export class Engine {
     return left;
   }
 
-  /** Records, once, that one of an open batch's places landed in another batch of either poster set. */
+  /**
+   * Records, once, that one of an open batch's real entries landed in another batch of either poster set. A filler
+   * place landing elsewhere says nothing: whoever saw the batch pending can hand one to an open inbox.
+   */
   private noteElsewhere(root: Hex, ids: Hex[]): void {
     for (const id of ids) {
-      const x = this.store.openBatchWith(id);
+      const x = this.store.openBatchOfEntry(id);
       if (x && x.root !== root && x.elsewhere === null) this.store.elsewhere(x.root, id);
     }
   }

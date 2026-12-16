@@ -144,6 +144,8 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       }
     };
     const added: Bytes[] = [];
+    /** The ids of every entry a till handed in. */
+    const handed = new Set<Hex>();
 
     // The privacy oracle, run the moment the operator is first shown a payload, within the set that showed it.
     const shown: Shown[] = [];
@@ -156,7 +158,8 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         if (p.set !== set || ![...p.ids].some((id) => ids.has(id))) continue;
         const deadlines = chain.shown.get(p.root)!.deadlines;
         const dead = deadlines.every((d) => d < safe.block.time) && !safe.batches.some((b) => toHex(b.root) === p.root && toHex(b.poster) === p.poster);
-        const elsewhere = safe.batches.some((b) => toHex(b.root) !== p.root && setOf.has(toHex(b.poster)) && payloadIds(b.payload).some((id) => p.ids.has(id)));
+        // One of its ENTRIES (bytes a till handed in), never a filler place: anyone who saw it can hand one of those in.
+        const elsewhere = safe.batches.some((b) => toHex(b.root) !== p.root && setOf.has(toHex(b.poster)) && payloadIds(b.payload).some((id) => p.ids.has(id) && handed.has(id)));
         if (!dead || !elsewhere) problems.push(`seed ${seed}: ${set} ${root} shares a place with ${p.root} (dead ${dead}, landed elsewhere ${elsewhere})`);
       }
       shown.push({ root: root as Hex, ids, poster, set });
@@ -196,6 +199,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       }
       if (r.chance(0.3)) for (let k = r.int(4); k > 0; k--) {
         const e = r.bytes(160);
+        handed.add(entryId(e));
         if (main.store.add(e, TILL, clock.t) === "stored") added.push(e);
         standby.store.add(e, TILL, clock.t);
       }

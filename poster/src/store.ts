@@ -64,7 +64,7 @@ export interface OurBatch {
   attempts: Attempt[];
   /** How many of its attempts are dead (as of a safe block timed past their deadline, root not in the stream). */
   dead: number;
-  /** An id of its places found landed in another batch of either poster set. */
+  /** An id of its real entries found landed in another batch of either poster set. */
   elsewhere: Hex | null;
   /** Final in the stream: done. Apart: taken apart, its entries back in the queue. */
   outcome: "open" | "final" | "apart";
@@ -146,7 +146,10 @@ export class Store {
   readonly batches = new Map<Hex, OurBatch>();
   /** Per poster key, its attempts in gas-nonce order: one nonce, one attempt. */
   private readonly lanes = new Map<number, Attempt[]>();
-  /** The ids of every place of every open batch -> that batch: what "one of its entries landed elsewhere" is read by. */
+  /**
+   * The ids of every place of every open batch, filler too -> that batch: bytes anyone saw in a pending batch are
+   * never taken in as a new entry, or they could go out again in another batch of the set.
+   */
   private readonly openIds = new Map<Hex, Hex>();
   readonly placedSlots = new Set<string>();
   /** Per booking id, how many of its items are placed (a requeue gives one back). */
@@ -334,7 +337,7 @@ export class Store {
   add(entry: Bytes, source: Source, at: number): AddResult {
     if (entry.length !== 160) throw new Error("an entry is 160 bytes");
     const hex = toHex(entry) as Hex;
-    if (this.entries.has(hex)) return "duplicate";
+    if (this.entries.has(hex) || this.openIds.has(entryId(entry))) return "duplicate";
     if (this.finalIds.has(entryId(entry))) return "in-stream";
     const waiting = this.byTag.get(tagOf(entry));
     if (waiting) {
@@ -396,6 +399,16 @@ export class Store {
   openBatchWith(id: Hex): OurBatch | null {
     const root = this.openIds.get(id);
     return root ? this.batches.get(root)! : null;
+  }
+
+  /**
+   * The open batch that carries this id as one of its real entries (never a filler place), if any. An entry names a
+   * batch only while placed on it: taking the batch apart clears it, and its going final forgets the entry.
+   */
+  openBatchOfEntry(id: Hex): OurBatch | null {
+    const e = this.byId.get(id);
+    const root = e === undefined ? undefined : this.entries.get(e)!.root;
+    return root === undefined ? null : this.batches.get(root)!;
   }
 
   /** Poster key k's attempts in nonce order. */
