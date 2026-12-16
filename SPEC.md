@@ -402,15 +402,15 @@ for readers and relayers that follow from the contract:
   transaction. A poster therefore never lets a post be refused: one unlanded post a key, a cancel at the margin, and
   a batch that did not land goes out again as the same bytes (§9). One case it cannot close: a third party that
   holds a signed post lands it first while the poster's own copy is on its way; that copy is refused BadSeq with
-  the same payload as the batch that landed, which shows nothing more. Two more, outside normal running, are
-  refused Expired with their payload public: a post still pending when its poster stops, which nobody then replaces
-  at its margin; and a post that landed in time and that a reorg of the unsafe head puts back in the pool past its
-  margin while the latest block both operators show still lags (the poster sees time left and does not replace it).
+  the same payload as the batch that landed, which shows nothing more. Outside normal running: a poster stopped, or
+  unable to reach its send operator, for longer than the margin while a post is pending. That post can be mined
+  after its deadline; its payload is then public, and with it which of its entries the other set has also posted.
 - A relayer simulates every send and re-send just before it, on the operator it sends to, at the latest block both
   operators show (pinned by its hash): a refused simulation's nonce goes to a transaction that posts nothing, and
-  one with no answer sends nothing. It never sends two copies, sends only while the latest block time plus the
-  margin (P: 30 s) is at or before the deadline, and replaces a post still pending past that point with a
-  transaction that posts nothing. A poster that sends its own batches is a relayer for them.
+  one with no answer sends nothing. It never sends two copies, and sends only while the later of the latest block's
+  time and its own clock, plus the margin (P: 30 s), is at or before the deadline. A post still pending past that
+  point it replaces with a transaction that posts nothing, a step that needs no read of the stream. A poster that
+  sends its own batches is a relayer for them.
 - On a chain that takes transactions as deposits from another chain, a deposit's sender may be a contract there,
   arriving under an address with no code; a reader takes the payload from that transaction's input as from any
   other. A poster key never signs an EIP-7702 authorisation on any chain: code delegated to it elsewhere could post
@@ -1243,16 +1243,25 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
     only once it is dead and one of its entries has landed in another batch of either poster set; what that shows,
     it shows only to whoever saw the dead batch. A batch is dead when a safe block (Turns) is timed past every
     deadline it was signed with and its root is in no batch of either poster set as of that block (a batch of any
-    other key keeps none alive). Signing the same batch again with the same seq needs no such wait: of two posts
-    with one seq only one can land.
+    other key keeps none alive). A dead batch is taken apart only once its key's nonce at the safe block has passed
+    every transaction it was sent in, and only if none of them carried it on chain. A batch whose bytes were once in
+    a block, its own post mined and refused or landed in a block since replaced, is public for good: it is never
+    taken apart, and goes out again as the same 4,000 bytes, also when entries of it have landed in a batch of the
+    other set meanwhile. Signing the same batch again with the same seq needs no such wait: of two posts with one
+    seq only one can land.
   - **One unlanded post a poster key.** No `Post` is signed for a key while an earlier one of that key has neither
-    landed (its root in the stream at the latest block both operators show) nor died, or while a transaction of
-    its gas key is unmined. A seq then never goes stale in normal running. More throughput is more poster keys,
-    never a deeper queue on one key.
-  - **Nothing pending past its margin.** A post not landed once the latest block time plus the margin passes its
-    deadline is replaced at the same gas nonce by a zero-value transfer to its sender, so it cannot land late as a
-    public refusal. So, at once, is a post behind a replaced one that did not land (it would be refused BadSeq) and
-    the poster's own copy of a post a third party landed first. Replacements go out highest nonce first, so no
+    landed (its root in a batch of either poster set at the latest block both operators show) nor died, or while a
+    transaction of its gas key is unmined. A key whose previous batch was landed by someone else's transaction
+    posts again only once that landing is at the safe block: nothing ties that landing to the key's own nonces, so
+    a reorg could drop it from under the next post. A seq then never goes stale in normal running. More throughput
+    is more poster keys, never a deeper queue on one key.
+  - **Nothing pending past its margin.** A post still pending is replaced at the same gas nonce by a zero-value
+    transfer to its sender once the later of the latest agreed block's time and the poster's own clock, plus the
+    margin, is past its deadline, so it cannot land late as a public refusal. The clock can replace a post or hold a
+    send; it never gives a turn or a deadline. This step needs no read of the stream and is taken first in every
+    tick, from the poster's own record (a replacement for a post already mined only fails). So, at once, is a post
+    behind a replaced one that did not land (it would be refused BadSeq) and the poster's own copy of a post a third
+    party landed first. Replacements go out highest nonce first, none below one the operator did not take, so no
     later post is mined behind the one that dooms it, and again until mined.
   - **Sent to one operator, never one that shows its pool** (serves `txpool_*` to the public). The poster asks it
     `txpool_status`, `txpool_content` and `txpool_inspect`, each on its own, and does not start on any answer
@@ -1288,7 +1297,7 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
   final in a batch of its own set or of the other set; a tag final under other bytes settles nothing, so the poster
   still posts the entry once. Batches of any other key are not read for this and settle nothing: a copy of a waiting
   entry in a stranger's batch never makes the posters drop it. Before any batch carries entries, the poster has
-  read every batch of both sets up to the block its right came from, through their own records (`headsOf`,
+  read every batch of both sets up to the latest block both operators show, through their own records (`headsOf`,
   `ownRecords`), each with its payload; while a payload is missing, a batch carries filler only. Every batch the
   other set could land in the window before is timed before that block, so its entries are dropped. Queue length and
   landing position are never reported.
@@ -1315,7 +1324,8 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
   is held for at least (P) 36 windows and then drops one level at a time while the queue is empty. Levels and their
   changes are public; the queue is not.
 - **Fee ceiling.** Above a published gas price the poster skips windows until the price falls back, but never posts
-  fewer than one batch an hour.
+  fewer than one batch an hour. The ceiling bounds the chain's own gas price alone; the fee the base layer charges
+  for a batch's bytes is not yet counted.
 - **Mirror.** Every batch from every poster goes to Swarm, junk included, as the chunk it already is, once it is in a
   finalised block; anyone checks it against the stored root. A poster does not upload its own batches separately:
   a batch uploaded before it is final could be replaced by a reorg and stay on Swarm beside the batch that replaced
@@ -1389,7 +1399,7 @@ Limits, for technical readers:
 | A hostile ticket holder posts junk | At most A batches per ticket and state are read by that event's readers. Doors that need the holder's key still fetch all of them (§14): a cost, and past the sync's limit a sync that fails, never a wrong answer |
 | A stuck or late batch | Dies at its deadline. Entries are kept by the device, the posters and the organiser's sealed order; a batch that was sent goes out again in a later turn as the same bytes (§9, Sending) |
 | A relayer holds a signed post back | Until its deadline at most; any other relayer can send the same bytes |
-| A post dies unlanded | Its operator and the sequencer can compare it with what lands later and tell its real places from filler, for that batch. The public cannot, unless it was sent to an operator that shows its pool: never use one |
+| A post dies unlanded | Its operator and the sequencer saw its bytes. It goes out again as the same bytes, which shows them nothing more; only if it is taken apart (§9) can they set it beside what its entries land in later and tell its real places from filler. The public cannot, unless it was sent to an operator that shows its pool: never use one |
 | Poster key leaked | Junk under a listed name, read by readers (no ticket made, moved or read); a terms update removes the key |
 | A sequencer leaves a post out | The poster sends it through the base layer with a deadline far enough ahead for a deposit's delay, and sends nothing else under that key meanwhile, or its seq goes stale |
 | Copied tag with a different body | Fails the mac, the iv or the signature; ignored |
