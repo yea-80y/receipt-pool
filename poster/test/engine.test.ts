@@ -161,7 +161,7 @@ test("a reorg that drops the cancel and brings the post back: the entries land o
   assert.equal(store.entries.size, 0);
 });
 
-test("a dead booked batch goes out again as the same bytes; taken apart, its slot is due again: a booking is never dropped", async () => {
+test("a dead booked batch goes out again as the same bytes, its slot not due again", async () => {
   const { chain, store, engine, advance } = await setup(4, { ...CFG, deadlineSeconds: 60 });
   const now = Math.floor(T0 / 1000);
   const b = book(now, now + 3600, 18) as Booking;
