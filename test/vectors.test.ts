@@ -59,6 +59,7 @@ import {
   promiseDigest,
   promiseStructHash,
   readEvent,
+  readEventV2,
   recoverDigest,
   recoverDoorPass,
   recoverPromise,
@@ -105,6 +106,7 @@ import {
   syncFromJson,
   verdictToJson,
 } from "../scripts/lib/json.ts";
+import { readInputV2FromJson } from "../scripts/lib/json-v2.ts";
 
 const DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "vectors");
 const load = (f: string): any => JSON.parse(readFileSync(join(DIR, f), "utf8"));
@@ -452,5 +454,32 @@ test("door: every case", () => {
       policy: policyFromJson(c.policy),
     });
     assert.deepEqual(verdictToJson(verdict), c.verdict, c.name);
+  }
+});
+
+// The same fields and forms as py/run_vectors.py's check_json_forms: a form the JSON does not write is refused by both
+// readers, or the two would read one input two ways (a JSON number above 2^53, or BigInt's " 5", "" and "0x10").
+const JSON_FORM_FIELDS: (string | number)[][] = [
+  ["event", "chainId"],
+  ["event", "versions", 0, "time"],
+  ["atBlock"],
+  ["batches", 0, "time"],
+  ["batches", 0, "blockNumber"],
+  ["seats", "versionBlocks", 0],
+  ["seats", "sales", 0, "block"],
+];
+
+test("reader v2 JSON form: chainId, times and block numbers are read only as decimal strings", () => {
+  const base = load("reader-v2.json").cases.find((c: any) => c.name === "seat/ticket").input;
+  readEventV2(readInputV2FromJson(base));
+  for (const path of JSON_FORM_FIELDS) {
+    const at = (x: any) => path.slice(0, -1).reduce((o: any, k) => o[k], x);
+    const last = path[path.length - 1]!;
+    const s: string = at(base)[last];
+    for (const form of [Number(s), true, [], ` ${s}`, "", `0x${BigInt(s).toString(16)}`]) {
+      const x = JSON.parse(JSON.stringify(base));
+      at(x)[last] = form;
+      assert.throws(() => readEventV2(readInputV2FromJson(x)), `${path.join(".")} ${JSON.stringify(form)}`);
+    }
   }
 });

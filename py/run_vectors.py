@@ -308,6 +308,35 @@ def check_typed_data(tally, v):
         tally.check(f, name + " signature", got is not None and "0x" + got.hex() == signer, "recovers another signer")
 
 
+# The same fields and forms as test/vectors.test.ts: a form the JSON does not write is refused by both readers.
+JSON_FORM_FIELDS = (("event", "chainId"), ("event", "versions", 0, "time"), ("atBlock",), ("batches", 0, "time"),
+                    ("batches", 0, "blockNumber"), ("seats", "versionBlocks", 0), ("seats", "sales", 0, "block"))
+
+
+def check_json_forms(tally, v2):
+    """chainId, times and block numbers are read only as decimal strings: a JSON number above 2^53 is one value here
+    and another in JavaScript, so a reader that took one would differ from the other reader on the same input."""
+    base = next(c["input"] for c in v2["cases"] if c["name"] == "seat/ticket")
+    read_v2(base)
+    for path in JSON_FORM_FIELDS:
+        s = base
+        for k in path:
+            s = s[k]
+        for form in (int(s), True, [], " " + s, "", hex(int(s))):
+            x = json.loads(json.dumps(base))
+            at = x
+            for k in path[:-1]:
+                at = at[k]
+            at[path[-1]] = form
+            try:
+                read_v2(x)
+                refused = False
+            except ValueError:
+                refused = True
+            tally.check("json forms", f"{'.'.join(map(str, path))} {json.dumps(form)}", refused,
+                        "accepted a form the JSON does not write")
+
+
 def main():
     t0 = time.time()
     tally = Tally()
@@ -344,6 +373,7 @@ def main():
     for case in v2["resumeRefused"]:
         got = resume_outcome(case["input"], case["state"])
         tally.check("reader-v2.json", case["name"], got == case["outcome"], f"got {got}, want {case['outcome']}")
+    check_json_forms(tally, v2)
 
     for c in load("seat-secret.json")["cases"]:
         got = sale_secret(int(c["chainId"]), hexb(c["pool"]), hexb(c["eventKey"]), hexb(c["book"]), hexb(c["claimSecret"]),

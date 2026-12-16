@@ -2,7 +2,7 @@
 // larger integers as decimal strings. `hints` is written as a sorted list (a set has no order of its own).
 
 import { CheckpointMismatch, fromHex, toHex, type ReadInputV2, type ReadResultV2, type ReaderStateV2, type SlotState } from "../../src/index.ts";
-import { readInputFromJson, readInputToJson, stateToJson, type J } from "./json.ts";
+import { readInputToJson, stateToJson, type J } from "./json.ts";
 
 const h = toHex;
 
@@ -47,17 +47,31 @@ function big(v: unknown, what: string): bigint {
   return BigInt(v);
 }
 
+/**
+ * chainId, every time and every block only as decimal strings, the form the file writes: BigInt() would also take a
+ * JSON number, true, [], "" or "0x10", which a Python reader refuses (and a number above 2^53 it reads exactly).
+ */
 export function readInputV2FromJson(j: any): ReadInputV2 {
-  const base = readInputFromJson({ event: j.event, count: j.count, batches: [], slots: [] });
+  const e = j.event;
   return {
-    event: base.event,
+    event: {
+      chainId: big(e.chainId, "chainId"),
+      pool: fromHex(e.pool),
+      eventKey: fromHex(e.eventKey),
+      N: e.N,
+      root: fromHex(e.root),
+      cancelled: e.cancelled,
+      cancelledFromBatch: e.cancelledFromBatch,
+      versions: e.versions.map((v: any) => ({ terms: fromHex(v.terms), fromBatch: v.fromBatch, time: big(v.time, "a version's time") })),
+      keys: e.keys.map((k: any) => ({ key: fromHex(k.key), fromBatch: k.fromBatch })),
+    },
     count: j.count,
     atBlock: big(j.atBlock, "atBlock"),
     batches: j.batches.map((b: any) => ({
       index: b.index,
       root: fromHex(b.root),
       poster: fromHex(b.poster),
-      time: BigInt(b.time),
+      time: big(b.time, "a batch's time"),
       blockNumber: big(b.blockNumber, "a batch's blockNumber"),
       payload: b.payload === null ? null : fromHex(b.payload),
     })),

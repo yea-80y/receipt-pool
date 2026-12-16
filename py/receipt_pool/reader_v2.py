@@ -199,11 +199,13 @@ def _batch(x, what: str) -> int:
 
 
 def _uint(x, what: str) -> int:
-    """A whole number >= 0 that may be too wide for a JSON number, so written as a decimal string or a number."""
+    """chainId, a time or a block number: a whole number >= 0 the JSON form writes as a decimal string, and read only
+    as one. A JSON number is refused, as the TypeScript reader's JSON form refuses it: above 2^53 the two languages
+    would read one number two ways."""
     # ASCII only: str.isdigit also takes other scripts' digits (and int() reads some of them), which no writer emits.
     if isinstance(x, str) and x.isascii() and x.isdigit():
         return int(x)
-    return _whole(x, what)
+    raise InputError(f"{what} is not a decimal string")
 
 
 def _u256(x, what: str) -> int:
