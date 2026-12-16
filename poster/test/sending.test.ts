@@ -270,7 +270,7 @@ test("a dead batch waits to be taken apart while a transaction of it can still b
   p.chain.makeSafe();
   const pub = await p.engine.tick();
   assert.deepEqual([pub.requeued, pub.unspent, pub.public, x!.public], [[], [], [x!.root], true]);
-  assert.deepEqual(alarms(pub), [`public: ${x!.root} was mined without landing; it goes out again as the same bytes, never apart`]);
+  assert.deepEqual(alarms(pub), [`public: ${x!.root} was mined and has not landed; it goes out again as the same bytes, never apart`]);
   // Its key's next turn: out again as the same bytes, although one of its entries is in the other set's batch.
   p.chain.censorCancels = false;
   p.at(1, 1);
@@ -283,6 +283,54 @@ test("a dead batch waits to be taken apart while a transaction of it can still b
   // Recorded: a restart keeps it.
   await p.restart();
   assert.equal(p.store.batches.get(x!.root)!.public, true);
+});
+
+test("bytes once in a block stay public although the block is replaced: mined refused, or landed, then the cancel takes the nonce", async () => {
+  for (const how of ["refused", "landed"] as const) {
+    const p = await setup(1, { otherKeys: [OTHER_HEX] });
+    const es = Array.from({ length: 4 }, entry);
+    for (const e of es) p.store.add(e, TILL, T0);
+    if (how === "refused") p.chain.censorPosts = true;
+    await p.engine.tick();
+    const [x] = p.store.openBatches();
+    if (how === "refused") {
+      // Its cancel is lost and the post kept by someone is mined after its deadline: refused, at an unsafe block.
+      const post = p.chain.pooledPosts()[0]!;
+      p.at(0, 270);
+      await p.engine.tick();
+      p.chain.forget(p.chain.pooled(0, 0)!.hash);
+      await p.chain.broadcast(post.raw);
+      p.chain.censorPosts = false;
+      p.at(0, 300);
+      p.chain.mine();
+      assert.deepEqual(p.chain.refused.map((r) => r.reason), ["Expired"]);
+    } else p.chain.mine(); // landed, at an unsafe block
+    p.advance(1);
+    const seen = await p.engine.tick();
+    assert.equal(x!.public, true, `${how}: recorded the first time it shows`);
+    assert.deepEqual(seen.public, how === "refused" ? [x!.root] : [], "a landing is recorded without a word");
+    // That block is replaced; the cancel takes the nonce in the new chain (the clock's cancel, for the landed one).
+    p.chain.censorPosts = true;
+    p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.safeBlock), false);
+    assert.equal(await p.chain.mined(x!.attempts[0]!.txs.map((t) => t.hash)), false, "no receipt left to find");
+    if (how === "landed") p.at(0, 270);
+    else p.advance(1);
+    await p.engine.tick();
+    p.chain.mine();
+    assert.deepEqual([p.chain.pooled(0, 0), p.chain.landed.length], [null, 0], "the cancel mined, nothing landed");
+    // One of its entries lands in the other set's batch; dead at a safe block past its deadline.
+    p.chain.external(carrying(es[0]!), OTHER);
+    p.at(0, 305);
+    p.chain.makeSafe();
+    const dead = await p.engine.tick();
+    assert.deepEqual([dead.dead, dead.requeued, p.store.queued().length], [[x!.root], [], 0], `${how}: never taken apart`);
+    p.chain.censorPosts = false;
+    p.at(1, 1);
+    p.chain.makeSafe();
+    assert.deepEqual((await p.engine.tick()).resigned, [x!.root], `${how}: out again as the same bytes`);
+    await p.restart();
+    assert.equal(p.store.batches.get(x!.root)!.public, true, "kept across a restart");
+  }
 });
 
 test("a receipt or nonce read that fails takes nothing apart that tick, and says so", async () => {
@@ -306,6 +354,8 @@ test("a receipt or nonce read that fails takes nothing apart that tick, and says
     assert.deepEqual([r.dead, r.requeued, x!.public], [[x!.root], [], false], fault);
     assert.ok(r.failed.some((f) => f.startsWith(`taking ${x!.root} apart: `)), fault);
     assert.ok(alarms(r).some((l) => l.startsWith(`read failed: taking ${x!.root} apart: `)), fault);
+    // The upkeep looks for its receipts every tick too (its nonce is spent at the latest block), and says so.
+    assert.equal(r.failed.some((f) => f.startsWith(`receipts of ${x!.root}: `)), fault === "receipts", fault);
     p.chain.receiptsFail = false;
     p.chain.nonceFailsAt = null;
     p.advance(1);

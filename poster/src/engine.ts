@@ -146,7 +146,10 @@ export interface TickReport {
    * (a cancel still pending), so it could still be mined and show their bytes.
    */
   unspent: Hex[];
-  /** Dead batches found public this tick (a transaction of theirs mined without landing them): never taken apart. */
+  /**
+   * Batches found public this tick from a receipt, their root not among their key's batches at the latest block (a
+   * refusal, or a landing since replaced): never taken apart. One seen landed is recorded too, without a word.
+   */
   public: Hex[];
   /** Entries waiting that a batch of either poster set carries past the final points: not placed this tick. */
   held: number;
@@ -183,7 +186,7 @@ export function alarms(r: TickReport): string[] {
   return [
     ...r.failed.map((f) => `read failed: ${f.slice(0, 200)}`),
     ...r.unspent.map((root) => `dead, not taken apart: ${root} has a transaction not yet spent at the safe block`),
-    ...r.public.map((root) => `public: ${root} was mined without landing; it goes out again as the same bytes, never apart`),
+    ...r.public.map((root) => `public: ${root} was mined and has not landed; it goes out again as the same bytes, never apart`),
   ];
 }
 
@@ -546,6 +549,23 @@ export class Engine {
     const next = this.store.nextNonce(k);
     if (spent > next) throw new Error(`gas key ${k} has sent ${spent} transactions, the journal holds ${next}`);
     const T = lat.block.time;
+    // Public is recorded the first time anything shows the batch's bytes were in a block, and kept: a block replaced
+    // later takes back neither the root among the key's batches at the latest block nor a receipt. Receipts are looked
+    // for once the latest block has passed a nonce the batch was sent at, when one of its transactions was mined.
+    for (const x of this.store.openBatches()) {
+      if (x.key !== k || x.public) continue;
+      if (landedNow.has(x.root)) this.store.public(x.root);
+      else if (x.attempts.some((a) => a.nonce < spent)) {
+        try {
+          if (await this.chain.mined(x.attempts.flatMap((a) => a.txs.map((t) => t.hash)))) {
+            this.store.public(x.root);
+            report.public.push(x.root);
+          }
+        } catch (e) {
+          report.failed.push(`receipts of ${x.root}: ${(e as Error).message}`);
+        }
+      }
+    }
     const landed = (a: Attempt) => landedNow.has(a.root) || this.store.batches.get(a.root)!.outcome === "final";
     const pending = this.store.lane(k).filter((a) => a.nonce >= spent);
     const cancels: Attempt[] = [];

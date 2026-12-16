@@ -67,8 +67,8 @@ export interface OurBatch {
   /** An id of its real entries found landed in another batch of either poster set. */
   elsewhere: Hex | null;
   /**
-   * A transaction it was sent in was mined without landing it: its bytes are public, so it is never taken apart (the
-   * public could then set it beside the batches its entries went out in).
+   * Its bytes were in a block (a transaction it was sent in was mined, landed or refused, in a block kept or later
+   * replaced), so it is never taken apart: the public could then set it beside the batches its entries went out in.
    */
   public: boolean;
   /** Final in the stream: done. Apart: taken apart, its entries back in the queue. */
@@ -397,7 +397,7 @@ export class Store {
     this.write({ t: "elsewhere", root, id });
   }
 
-  /** A transaction the batch was sent in was mined without landing it: its bytes are public. */
+  /** The batch's bytes were in a block: public for good. */
   public(root: Hex): void {
     this.write({ t: "public", root });
   }
