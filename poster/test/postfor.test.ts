@@ -124,6 +124,55 @@ test("the send operator's answers: each txpool method on its own shows a pool un
   }
 });
 
+/** A local JSON-RPC operator: answers each method from `answers` (an object to spread into the reply), records each call. */
+async function operator(answers: Map<string, object>) {
+  const calls: { method: string; params: unknown[] }[] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const all = JSON.parse(body) as { id: number; method: string; params: unknown[] }[];
+      calls.push(...all.map((m) => ({ method: m.method, params: m.params })));
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(all.map((m) => ({ jsonrpc: "2.0", id: m.id, ...(answers.get(m.method) ?? { error: { code: -32601, message: "no such method" } }) }))));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const a = server.address();
+  return { url: `http://127.0.0.1:${typeof a === "object" && a ? a.port : 0}`, calls, answers, close: () => server.close() };
+}
+
+test("a gas key's nonce at a block is asked of both reading operators at that block's hash, and the lower is taken; no answer from either is no nonce", async () => {
+  const a = await operator(new Map());
+  const b = await operator(new Map());
+  const send = await operator(new Map([["eth_getTransactionCount", { result: "0x9" }]]));
+  try {
+    const chain = new RpcChain({ ...CFG, operators: [{ name: "a", url: a.url }, { name: "b", url: b.url }], sendUrl: send.url }, { poster: POSTER, gas: GAS });
+    const at = { number: 7n, hash: new Uint8Array(32).fill(3) };
+    const gas1 = privateKeyToAccount(GAS[1]!).address;
+    for (const [x, y] of [["0x5", "0x3"], ["0x3", "0x5"], ["0x4", "0x4"]] as const) {
+      a.answers.set("eth_getTransactionCount", { result: x });
+      b.answers.set("eth_getTransactionCount", { result: y });
+      assert.equal(await chain.nonce(1, at), Math.min(Number(x), Number(y)), "too high would hide a pending post: the lower is taken");
+    }
+    for (const op of [a, b]) assert.deepEqual(op.calls.at(-1), { method: "eth_getTransactionCount", params: [gas1, { blockHash: toHex(at.hash) }] });
+    assert.equal(send.calls.length, 0, "the send operator is not asked for a block's nonce");
+    // One operator gives no answer, or a bad one: the lower cannot be known, so there is no nonce (the tick's upkeep
+    // fails; the cancels at the margin went out before it, from the journal and the clock).
+    for (const bad of [{ error: { code: -32000, message: "header not found" } }, { result: "0x" }, {}]) {
+      for (const [good, off] of [[a, b], [b, a]] as const) {
+        good.answers.set("eth_getTransactionCount", { result: "0x1" });
+        off.answers.set("eth_getTransactionCount", bad);
+        await assert.rejects(chain.nonce(1, at));
+      }
+    }
+    assert.equal(await chain.nonce(1, "pending"), 9, "pending: the node we send to, which holds our transactions");
+    assert.deepEqual(send.calls.at(-1), { method: "eth_getTransactionCount", params: [gas1, "pending"] });
+  } finally {
+    for (const op of [a, b, send]) op.close();
+  }
+});
+
 test("a poster set's keys pair one to one, and no key is listed twice in either role", () => {
   assert.throws(() => new RpcChain(CFG, { poster: POSTER, gas: [GAS[0]!] }), /one gas key per poster key/);
   assert.throws(() => new RpcChain(CFG, { poster: [], gas: [] }), /at least one poster key/);

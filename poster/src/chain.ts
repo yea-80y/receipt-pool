@@ -77,12 +77,19 @@ export class RpcChain implements ChainPort {
     return quantity(b.baseFeePerGas, "baseFeePerGas");
   }
 
-  /** The gas key's nonce. "pending" asks the node we send to (it holds our transactions); a block, the first reader. */
+  /**
+   * The gas key's nonce. "pending" asks the node we send to (it holds our transactions). At a block, both readers at
+   * its hash, the lower taken: one too high would hide a post still pending from its cancel; one too low costs a
+   * cancel at a spent nonce. Either giving no answer is no nonce.
+   */
   async nonce(key: number, at: "pending" | BlockRef): Promise<number> {
     const who = this.gasAddress(key);
     if (at === "pending") return Number(quantity(await this.one("eth_getTransactionCount", [who, "pending"]), "nonce"));
-    const [r] = await batch(this.ops[0].transport, [{ method: "eth_getTransactionCount", params: [who, { blockHash: toHex(at.hash) }] }]);
-    return Number(quantity(r, "nonce"));
+    const asked = this.ops.map(async (op) => {
+      const [r] = await batch(op.transport, [{ method: "eth_getTransactionCount", params: [who, { blockHash: toHex(at.hash) }] }]);
+      return Number(quantity(r, "nonce"));
+    });
+    return Math.min(...(await Promise.all(asked)));
   }
 
   async posters(tag: BlockTag, keys: readonly Hex[], from: readonly OwnPoint[], fromBlock: bigint | null): Promise<PostersSync> {
