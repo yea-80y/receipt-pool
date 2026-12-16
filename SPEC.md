@@ -588,7 +588,7 @@ any source (`soldBlocks` says which blocks hold them; it is only a pointer); ord
 must run without gap or overlap from the starting count, each in a block not earlier than the one before, and fold
 exactly to the head. Anything else proves nothing. A log the node marks removed is never a sale.
 
-**Rules the book relies on.** The contract cannot check these.
+**Rules the book relies on.** The contract does not check these.
 - **Pay witness.** Until `paidUntil` has passed, a payment is tied to its key id: the witness signs for another seat
   only under the same key id, and refunds only after `paidUntil`, or once the seat is sold to another key.
 - **Pass witness.** It keeps `passesUntil` to minutes: until then anyone can send a lost reservation again once its
@@ -598,8 +598,9 @@ exactly to the head. Anything else proves nothing. A log the node marks removed 
 - **Replacement.** Once a proposal is made, the old pay witness signs no `paidUntil` later than its `from`, and the new
   one re-signs under the same key id for anyone caught.
 - **Controller.** It cannot change, and should be the organiser's Safe, never a hot key. If it is lost while a pay key has
-  leaked, the book cannot stop that key: the fallback is a terms version that takes the class off pay mode 2 (its sales
-  from the stream's next batch on read `not-seated`, §6.7).
+  leaked, the book cannot stop that key: the fallback is a VALID terms version that puts the class on pay mode 1: its
+  sales from the block of the stream's next batch on read `not-seated` (§6.7). An INVALID version changes nothing for
+  sales, and any other pay mode makes the class unsupported for good.
 - **Deployment.** (a) `block.number` is the chain's own block number (true on OP Stack, not on Arbitrum). (b) 0x100 is
   checked with one valid and one invalid known P-256 answer (other code answering 1 would fail open). (c) `registry()`
   is read back.
@@ -929,6 +930,8 @@ Checks, in this order. The first that fails decides the outcome.
     flags & 0xFE = 0; returned = owner RETURN and flags & 0xFE = 0; void = owner zero, v = 0, flags = 0; any other
     status does not fit. A lastTouch that is given and not a whole number from 0 to count - 1. misses not a whole
     number 0 .. A, or above 0 for a ticket that is not owned. A sale with verdict ticket and no ticket of its slot.
+    Check 1 is about shape and fit, not truth: a held verdict other than `ticket` is taken as written; a state's
+    truth rests on its writer (the seal, §7.8).
  2. THE INPUT ITSELF -> refused, as a full read refuses it (§6.2, §6.7), and also: a batch with index below the
     state's count; with seats.book the state's book, a sale whose index is not k0 + its place in the list; with
     covered none, batches that are not every batch from the state's count to count; hints given, also an empty set
