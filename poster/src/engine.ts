@@ -325,9 +325,11 @@ export class Engine {
     await this.clockCancels(report);
 
     // (1) Newly final batches of both sets, each key's in its own order, a key stopping at its first batch whose
-    // payload no source gave (its places are unknown); taken in by stream index.
+    // payload no source gave (its places are unknown); taken in by stream index. Every batch a read shows in a block,
+    // here and below, binds its bytes before anything else is judged.
     const fin = await this.read("finalized", report);
     const unread = fin ? this.takeIn(fin, report) : [];
+    this.bindSeen(unread);
 
     // (2) At the agreed safe block: a batch whose every post is past its deadline there, its root not among its
     // key's batches as of it, is dead (SPEC §9). A dead batch is taken apart only once one of its entries has landed
@@ -336,6 +338,7 @@ export class Engine {
     const safe = await this.read("safe", report);
     const safeRoots = new Set(safe ? batchesOf(safe).map((b) => toHex(b.root) as Hex) : []);
     if (safe) {
+      this.bindSeen(batchesOf(safe));
       for (const b of batchesOf(safe)) if (b.payload) this.noteElsewhere(toHex(b.root) as Hex, payloadIds(b.payload));
       for (const x of this.store.openBatches()) {
         if (safeRoots.has(x.root)) continue;
@@ -348,7 +351,7 @@ export class Engine {
         if (this.waiting(x).length === 0) {
           this.store.apart(x.root);
           report.retired.push(x.root);
-        } else if (x.elsewhere !== null && !x.public && (await this.mayTakeApart(x, safe, report))) {
+        } else if (x.elsewhere !== null && (await this.mayTakeApart(x, safe, report))) {
           this.store.apart(x.root);
           report.requeued.push(x.root);
         }
@@ -359,6 +362,7 @@ export class Engine {
     // it nothing can be judged in time or sent.
     const lat = await this.read("latest", report);
     if (!lat) return report;
+    this.bindSeen(batchesOf(lat));
     const latestRoots = new Map<Hex, number>();
     for (const b of batchesOf(lat)) latestRoots.set(toHex(b.root) as Hex, b.index);
     const fresh = Math.abs(this.clock() - Number(lat.block.time) * 1000) <= this.cfg.freshnessSeconds * 1000;
@@ -368,16 +372,17 @@ export class Engine {
 
     // D19: an entry whose own bytes a batch of either set carries, final but not yet taken in, safe or latest, is not
     // placed again (a tag under other bytes may be junk, and settles nothing); once that batch is final it leaves for
-    // good, and if the batch is gone it is placed again. Before any batch carries entries, every batch of both sets
-    // up to the latest block both operators show has been read with its payload: while one is unknown, or the safe
-    // read is missing, filler only.
+    // good. If a reorg takes that batch out of the chain, its bytes stay public to whoever kept the replaced block, so
+    // the entry stays bound to them: it goes out in no other payload, only in those bytes again, until a batch
+    // carrying it is final. Before any batch carries entries, every batch of both sets up to the latest block both
+    // operators show has been read with its payload: while one is unknown, or the safe read is missing, filler only.
     const held = new Set<Hex>();
     let unknown = safe === null;
     for (const b of [...unread, ...(safe ? batchesOf(safe) : []), ...batchesOf(lat)]) {
       if (b.payload) for (const id of payloadIds(b.payload)) held.add(id);
       else unknown = true;
     }
-    const free = () => this.store.queued().filter((x) => !held.has(x.id));
+    const free = () => this.store.queued().filter((x) => !held.has(x.id) && this.store.boundRoot(x.id) === null);
     report.held = this.store.queued().length - free().length;
 
     // (4) Each key's posts in flight, whatever the turn: what is pending is sent again, raised or cancelled.
@@ -437,11 +442,20 @@ export class Engine {
         report.skipped.push(id);
         continue;
       }
-      const queue = filler ? [] : free().map((x) => ({ entry: x.entry, source: x.source }));
-      const { payload, placed } = assemble(queue, this.sharesFor(s), this.rnd, this.cfg.spareToTills ?? true);
-      const root = toHex(chunkAddress(payload)) as Hex;
+      // A base slot first carries the bytes of a batch of either set that a read showed in a block and that no longer
+      // stands in one, while entries we hold are bound to it: the same bytes again show nothing new, and its own set
+      // may never send them (dead, or it never saw them).
+      const again = s.kind === "base" ? this.boundAgain(latestRoots) : null;
+      let frozen: { root: Hex; payload: Hex; entries: Hex[] };
+      if (again) frozen = again;
+      else {
+        const queue = filler ? [] : free().map((x) => ({ entry: x.entry, source: x.source }));
+        const { payload, placed } = assemble(queue, this.sharesFor(s), this.rnd, this.cfg.spareToTills ?? true);
+        frozen = { root: toHex(chunkAddress(payload)) as Hex, payload: toHex(payload) as Hex, entries: placed.map((e) => toHex(e) as Hex) };
+      }
+      const root = frozen.root;
       // Frozen before any operator sees it: a simulation shows it as much as a broadcast does.
-      this.store.freeze({ root, slot: id, payload: toHex(payload) as Hex, entries: placed.map((e) => toHex(e) as Hex), key, at: this.clock() });
+      this.store.freeze({ root, slot: id, payload: frozen.payload, entries: frozen.entries, key, at: this.clock() });
       await this.sign(this.store.batches.get(root)!, lat, turn, baseFee, report);
       lanes[key] = { free: false, resign: null };
       report.posted.push(id);
@@ -483,8 +497,9 @@ export class Engine {
    * sent while a cancel above it is not in the pool. The first it answers as spent stops the sending: nonces are spent
    * in order, so every one below is spent too, and the walk never runs down the whole journal; a post below it that is
    * due a cancel still has one journaled, or it would stay due and doom every later post of its key on later ticks.
+   * The property test overrides it to show its oracle catches a step that does less.
    */
-  private async clockCancels(report: TickReport): Promise<void> {
+  protected async clockCancels(report: TickReport): Promise<void> {
     const t = this.now(null) + BigInt(this.cfg.marginSeconds);
     for (let k = 0; k < this.chain.keyCount; k++) {
       const lane = this.store.lane(k);
@@ -547,13 +562,15 @@ export class Engine {
   }
 
   /**
-   * Whether a dead batch, one of whose entries landed elsewhere, may be taken apart now. Only once its key's nonce at
-   * the safe block (both operators, the lower) has passed every transaction it was sent in, so none of them can still
-   * be mined; and only if none of them was mined at all (a receipt from either operator): one mined without landing
-   * it made its bytes public, and it then goes out again as the same bytes, never apart. A read that fails takes
-   * nothing apart this tick.
+   * Whether a dead batch, one of whose entries landed elsewhere, may be taken apart now. Never once its bytes are known
+   * public. Only once its key's nonce at the safe block (both operators, the lower) has passed every transaction it
+   * was sent in, so none of them can still be mined; and only if none of them was mined at all (a receipt from either
+   * operator): one mined without landing it made its bytes public, and it then goes out again as the same bytes,
+   * never apart. A read that fails takes nothing apart this tick. The property test overrides it to show its oracle
+   * catches a take-apart without these gates.
    */
-  private async mayTakeApart(x: OurBatch, safe: PostersSync, report: TickReport): Promise<boolean> {
+  protected async mayTakeApart(x: OurBatch, safe: PostersSync, report: TickReport): Promise<boolean> {
+    if (x.public) return false;
     try {
       const last = Math.max(...x.attempts.map((a) => a.nonce));
       if ((await this.chain.nonce(x.key, safe.block)) <= last) {
@@ -570,6 +587,33 @@ export class Engine {
       report.failed.push(`taking ${x.root} apart: ${(e as Error).message}`);
       return false;
     }
+  }
+
+  /**
+   * Batches of either set a read showed in a block: their bytes are bound until final, and one of ours among them is
+   * public from here on (recorded without a word, as a landing is), whatever becomes of that block.
+   */
+  private bindSeen(batches: readonly StreamBatchRecord[]): void {
+    for (const b of batches) {
+      const root = toHex(b.root) as Hex;
+      const ours = this.store.batches.get(root);
+      if (ours && ours.outcome === "open" && !ours.public) this.store.public(root);
+      const payload = b.payload ? (toHex(b.payload) as Hex) : (ours?.payload ?? null);
+      if (payload) this.store.bind(root, payload);
+    }
+  }
+
+  /**
+   * A bound batch that stands in no block at the latest read, never one of our own (those go out again as their own
+   * batch), with entries we hold bound to it: its bytes, to carry them.
+   */
+  private boundAgain(latestRoots: ReadonlyMap<Hex, number>): { root: Hex; payload: Hex; entries: Hex[] } | null {
+    for (const [root, b] of this.store.bindings) {
+      if (latestRoots.has(root) || this.store.batches.has(root)) continue;
+      const entries = this.store.queued().filter((x) => this.store.boundRoot(x.id) === root);
+      if (entries.length) return { root, payload: b.payload, entries: entries.map((x) => x.hex) };
+    }
+    return null;
   }
 
   /** A batch's real entries still waiting on it. */
@@ -593,12 +637,11 @@ export class Engine {
     if (spent > next) throw new Error(`gas key ${k} has sent ${spent} transactions, the journal holds ${next}`);
     const T = lat.block.time;
     // Public is recorded the first time anything shows the batch's bytes were in a block, and kept: a block replaced
-    // later takes back neither the root among the key's batches at the latest block nor a receipt. Receipts are looked
-    // for once the latest block has passed a nonce the batch was sent at, when one of its transactions was mined.
+    // later takes back neither a read that showed it there (recorded as the read comes in) nor a receipt. Receipts are
+    // looked for once the latest block has passed a nonce the batch was sent at, when one of its transactions was mined.
     for (const x of this.store.openBatches()) {
       if (x.key !== k || x.public) continue;
-      if (landedNow.has(x.root)) this.store.public(x.root);
-      else if (x.attempts.some((a) => a.nonce < spent)) {
+      if (x.attempts.some((a) => a.nonce < spent)) {
         try {
           if (await this.chain.mined(x.attempts.flatMap((a) => a.txs.map((t) => t.hash)))) {
             this.store.public(x.root);

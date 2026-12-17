@@ -441,6 +441,39 @@ test("bytes once in a block stay public although the block is replaced: mined re
   }
 });
 
+test("our batch a read showed in a block at the safe block alone, landed by a third party, is public from that read: reorged away, never taken apart", async () => {
+  const p = await setup(1, { otherKeys: [OTHER_HEX] });
+  const es = Array.from({ length: 4 }, entry);
+  for (const e of es) p.store.add(e, TILL, T0);
+  p.chain.censorPosts = true;
+  await p.engine.tick();
+  const [x] = p.store.openBatches();
+  // A third party lands our signed Post; the next tick reads it at the safe block while the latest read fails.
+  p.chain.frontRun(x!.attempts[0]!.txs[0]!.raw);
+  p.chain.makeSafe();
+  p.chain.failReads.add("latest");
+  p.advance(1);
+  await p.engine.tick();
+  p.chain.failReads.clear();
+  assert.equal(x!.public, true, "public at the read that showed it");
+  // That landing leaves the chain; no receipt of ours exists; the cancel at the margin takes the nonce.
+  p.chain.reorg(1);
+  p.at(0, 270);
+  await p.engine.tick();
+  p.chain.mine();
+  assert.deepEqual([p.chain.pooled(0, 0), p.chain.landed.length], [null, 0], "the cancel mined, nothing landed");
+  // One of its entries lands in the other set's batch; dead at a safe block past its deadline.
+  p.chain.external(carrying(es[0]!), OTHER);
+  p.at(0, 305);
+  p.chain.makeSafe();
+  const dead = await p.engine.tick();
+  assert.deepEqual([dead.dead, dead.requeued, p.store.queued().length], [[x!.root], [], 0], "never taken apart");
+  p.chain.censorPosts = false;
+  p.at(1, 1);
+  p.chain.makeSafe();
+  assert.deepEqual((await p.engine.tick()).resigned, [x!.root], "out again as the same bytes");
+});
+
 test("a receipt or nonce read that fails takes nothing apart that tick, and says so", async () => {
   for (const fault of ["receipts", "nonce"] as const) {
     const p = await setup(1, { otherKeys: [OTHER_HEX] });

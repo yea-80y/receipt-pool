@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, appendFileSync, readFileSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { buildBatch, entryAt, equal, toHex, type Bytes } from "../../src/index.ts";
+import { buildBatch, chunkAddress, entryAt, equal, toHex, type Bytes } from "../../src/index.ts";
 import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, raise, type EngineConfig } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store, type FinalBatch } from "../src/store.ts";
@@ -595,6 +595,75 @@ test("an entry the other set's batch carries waits for it: gone when that batch 
   chain.finalise();
   await engine.tick();
   assert.equal(store.add(g, TILL, T0), "in-stream");
+});
+
+/** The other set's batch carrying `e` at place 3, and whether a landed batch carries `e` anywhere. */
+const otherCarrying = (e: Bytes) => buildBatch(Array.from({ length: 25 }, (_, k) => (k === 3 ? e : new Uint8Array(randomBytes(160)))));
+const carries = (payload: Bytes, e: Bytes) => Array.from({ length: 25 }, (_, k) => k).some((k) => equal(entryAt(payload, k), e));
+const OURS = new Set(Array.from({ length: 4 }, (_, k) => toHex(posterAddress(k))));
+
+/**
+ * The other set's batch carrying an entry lands and our read shows it; then it leaves the chain. `restart` reopens our
+ * journal in between; `late` hands the entry in only after it left. Returns every landed batch that carries the entry.
+ */
+async function boundAway(how: { restart?: boolean; late?: boolean }) {
+  const s = await setup(4, SIDES);
+  s.chain.autoSafe = true;
+  const e = entry();
+  if (!how.late) s.store.add(e, TILL, T0);
+  const x = otherCarrying(e);
+  s.chain.external(x, OTHER_SET);
+  assert.equal((await s.engine.tick()).held, how.late ? 0 : 1, "held while it stands");
+  s.chain.mine();
+  let store = s.store;
+  let engine = s.engine;
+  if (how.restart) {
+    store.close();
+    store = Store.open(s.dir);
+    engine = new Engine(store, s.chain, SIDES, () => s.clock.t);
+    await engine.init();
+  }
+  // A reorg takes it out of the chain: whoever kept the replaced block keeps its bytes.
+  s.chain.landed.splice(s.chain.landed.findIndex((b) => equal(b.root, chunkAddress(x))), 1);
+  if (how.late) assert.equal(store.add(e, TILL, s.clock.t), "stored");
+  s.advance(W);
+  await engine.tick();
+  s.chain.mine();
+  s.chain.finalise();
+  await engine.tick();
+  return { root: toHex(chunkAddress(x)), carriers: s.chain.landed.filter((b) => carries(b.payload, e)), store };
+}
+
+test("an entry a read showed in the other set's batch stays bound to those bytes: reorged away, it goes out again in them alone, under our key", async () => {
+  for (const how of [{}, { restart: true }, { late: true }]) {
+    const { root, carriers, store } = await boundAway(how);
+    assert.deepEqual(
+      carriers.map((b) => [toHex(b.root), OURS.has(toHex(b.poster))]),
+      [[root, true]],
+      `${JSON.stringify(how)}: those bytes again, never a new payload`,
+    );
+    assert.deepEqual([store.entries.size, store.bindings.size], [0, 0], "final, gone from the queue, and every binding ended");
+  }
+});
+
+test("a bound batch that still stands is never posted again: its own set's landing carries the entry, and the binding ends when it is final", async () => {
+  const { chain, store, engine, advance } = await setup(4, SIDES);
+  chain.autoSafe = true;
+  const e = entry();
+  store.add(e, TILL, T0);
+  const x = otherCarrying(e);
+  chain.external(x, OTHER_SET);
+  for (let w = 0; w < 3; w++) {
+    await engine.tick();
+    chain.mine();
+    advance(W);
+  }
+  assert.equal(chain.landed.filter((b) => equal(b.root, chunkAddress(x))).length, 1, "no copy while it stands");
+  assert.equal(occurrences(chain, e), 1);
+  assert.equal(store.bindings.has(toHex(chunkAddress(x)) as `0x${string}`), true);
+  chain.finalise();
+  await engine.tick();
+  assert.deepEqual([store.entries.size, store.bindings.size], [0, 0]);
 });
 
 test("a crash after signing: the journal holds the transaction, and a restart sends it", async () => {

@@ -93,6 +93,7 @@ type Rec =
   | { t: "public"; root: Hex }
   | { t: "apart"; root: Hex }
   | { t: "fin"; poster: Hex; index: number; root: Hex; ids: Hex[]; count: number; fp: Hex; block: string; time: string; at: string }
+  | { t: "bind"; root: Hex; payload: Hex }
   | { t: "booking"; id: string; start: number; count: number; till: Hex; at: number };
 
 /**
@@ -149,6 +150,13 @@ export class Store {
    * counts. A batch of any other key is never taken in: a stranger's copy of a waiting entry settles nothing (D19).
    */
   readonly finalIds = new Set<Hex>();
+  /**
+   * Batches of either poster set a read showed in a block, not yet final, with their bytes. A block replaced later takes
+   * back nothing: whoever kept it can set those bytes beside any other payload, so each id of their places not yet
+   * final stays bound to them (`boundTo`, the first such batch) and goes out in no other payload.
+   */
+  readonly bindings = new Map<Hex, { payload: Hex; ids: Hex[] }>();
+  private readonly boundTo = new Map<Hex, Hex>();
   readonly batches = new Map<Hex, OurBatch>();
   /** Per poster key, its attempts in gas-nonce order: one nonce, one attempt. */
   private readonly lanes = new Map<number, Attempt[]>();
@@ -234,7 +242,8 @@ export class Store {
         return;
       }
       case "freeze": {
-        this.batches.set(r.root, { root: r.root, slot: r.slot, payload: r.payload, entries: r.entries, key: r.key, at: r.at, attempts: [], dead: 0, elsewhere: null, public: false, outcome: "open" });
+        // Bytes already bound were in a block: a batch of them is public from the start.
+        this.batches.set(r.root, { root: r.root, slot: r.slot, payload: r.payload, entries: r.entries, key: r.key, at: r.at, attempts: [], dead: 0, elsewhere: null, public: this.bindings.has(r.root), outcome: "open" });
         for (const id of placeIds(r.payload)) this.openIds.set(id, r.root);
         this.placedSlots.add(r.slot);
         const bid = bookingOf(r.slot);
@@ -309,7 +318,13 @@ export class Store {
         for (const id of r.ids) {
           const e = this.byId.get(id);
           if (e) this.forget(e);
+          const bound = this.boundTo.get(id);
+          if (bound === undefined) continue;
+          this.boundTo.delete(id);
+          const b = this.bindings.get(bound);
+          if (b && !b.ids.some((x) => this.boundTo.get(x) === bound)) this.bindings.delete(bound);
         }
+        this.bindings.delete(r.root);
         const f = this.finals.get(r.poster) ?? { count: 0, fingerprint: toHex(OWN_START.fingerprint) as Hex, last: -1, times: [] };
         f.count = r.count;
         f.fingerprint = r.fp;
@@ -323,6 +338,13 @@ export class Store {
       case "booking":
         this.bookings.push({ id: r.id, start: r.start, count: r.count, till: r.till });
         return;
+      case "bind": {
+        const ids = placeIds(r.payload).filter((id) => !this.finalIds.has(id));
+        if (ids.length === 0) return;
+        this.bindings.set(r.root, { payload: r.payload, ids });
+        for (const id of ids) if (!this.boundTo.has(id)) this.boundTo.set(id, r.root);
+        return;
+      }
     }
   }
 
@@ -400,6 +422,17 @@ export class Store {
   /** The batch's bytes were in a block: public for good. */
   public(root: Hex): void {
     this.write({ t: "public", root });
+  }
+
+  /** A batch of either poster set a read showed in a block, with its bytes, unless held already or every place final. */
+  bind(root: Hex, payload: Hex): void {
+    if (this.bindings.has(root) || placeIds(payload).every((id) => this.finalIds.has(id))) return;
+    this.write({ t: "bind", root, payload });
+  }
+
+  /** The batch whose bytes this id is bound to, if any. */
+  boundRoot(id: Hex): Hex | null {
+    return this.boundTo.get(id) ?? null;
   }
 
   /** Takes a dead batch apart: its entries still waiting go back to the queue. */
