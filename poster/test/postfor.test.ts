@@ -190,10 +190,14 @@ test("a receipt for any of a batch's transactions from either reading operator m
     const receipt = { result: { status: "0x0", blockNumber: "0x7" } };
     const none = { result: null };
     const silent = { error: { code: -32000, message: "unavailable" } };
-    const cases: [object, object, boolean | "throws"][] = [
+    /** A receipt for the second transaction alone. */
+    const second = (params: unknown[]) => (params[0] === hashes[1] ? receipt : none);
+    const cases: [Answer, Answer, boolean | "throws"][] = [
       [none, none, false],
       [receipt, none, true],
       [none, receipt, true],
+      [second, none, true],
+      [none, second, true],
       [receipt, silent, true],
       [silent, receipt, true],
       [none, silent, "throws"],

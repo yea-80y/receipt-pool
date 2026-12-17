@@ -144,6 +144,10 @@ test("the margin has no default; every other sending setting does", async () => 
   assert.doesNotMatch(set.err, /Seconds/, "the engine took the defaults");
   assert.ok(asked.includes("eth_getTransactionCount"));
   assert.equal(existsSync(set.dataDir), true);
+  // A setting given is the one the engine checks: a block time that is not whole seconds is refused.
+  const block = await run({ marginSeconds: 30, blockSeconds: 0.5 });
+  assert.equal(block.code, 1);
+  assert.match(block.err, /blockSeconds: a whole number of seconds/);
 });
 
 test("a read that fails is logged on every tick it fails, never once for a run of them", async () => {

@@ -204,6 +204,88 @@ test("our post still out, another batch a read shows sharing a real entry with i
   }
 });
 
+test("our post still out, another batch sharing an entry with it shown by the finalised read alone (behind a payload no source gives): cancelled at that read", async () => {
+  const p = await setup(1, { otherKeys: [OTHER_HEX] });
+  const es = Array.from({ length: 4 }, entry);
+  for (const e of es) p.store.add(e, TILL, T0);
+  p.chain.censorPosts = true;
+  await p.engine.tick();
+  const [x] = p.store.openBatches();
+  p.at(0, 100);
+  const unknown = carrying(entry());
+  p.chain.external(unknown, OTHER);
+  p.chain.hidden.add(toHex(chunkAddress(unknown)) as Hex);
+  p.chain.external(carrying(es[0]!), OTHER);
+  p.chain.finalise();
+  p.chain.failReads.add("safe");
+  p.chain.failReads.add("latest");
+  const sentBefore = p.chain.sent.length;
+  const r = await p.engine.tick();
+  assert.equal(r.finalised, 0, "neither taken in: the first has no payload");
+  assert.deepEqual(r.cancelled, [x!.root]);
+  assert.deepEqual(p.chain.sent.slice(sentBefore).map((s) => [s.kind, s.nonce]), [["cancel", 0]]);
+});
+
+test("our batch a read showed in a block is public: another batch the same read shows sharing an entry with it cancels nothing", async () => {
+  const p = await setup(1, { otherKeys: [OTHER_HEX] });
+  const es = Array.from({ length: 4 }, entry);
+  for (const e of es) p.store.add(e, TILL, T0);
+  await p.engine.tick();
+  const [x] = p.store.openBatches();
+  p.chain.mine(); // ours lands
+  p.advance(1);
+  await p.engine.tick();
+  assert.deepEqual([x!.public, x!.elsewhere], [true, null], "its own landing is not elsewhere");
+  p.chain.external(carrying(es[0]!), OTHER); // then the other set's, sharing an entry
+  p.advance(1);
+  const sentBefore = p.chain.sent.length;
+  const r = await p.engine.tick();
+  assert.deepEqual(r.cancelled, [], "its landing is what it is: a cancel would only take its key's later posts with it");
+  assert.equal(p.chain.sent.slice(sentBefore).some((s) => s.kind === "cancel"), false);
+});
+
+test("our batch final at the same read that first shows another batch sharing its entry: nothing to cancel", async () => {
+  const p = await setup(1, { otherKeys: [OTHER_HEX] });
+  const es = Array.from({ length: 4 }, entry);
+  for (const e of es) p.store.add(e, TILL, T0);
+  await p.engine.tick();
+  const [x] = p.store.openBatches();
+  // The other set's batch lands first, then ours; every read but the finalised one fails until both are final.
+  p.chain.external(carrying(es[0]!), OTHER);
+  p.chain.mine();
+  p.chain.finalise();
+  p.chain.failReads.add("safe");
+  p.chain.failReads.add("latest");
+  p.advance(1);
+  const sentBefore = p.chain.sent.length;
+  const r = await p.engine.tick();
+  assert.equal(x!.outcome, "final");
+  assert.deepEqual(r.cancelled, []);
+  assert.equal(p.chain.sent.slice(sentBefore).some((s) => s.kind === "cancel"), false);
+});
+
+test("a post cancelled at the read, the other batch still shown at the next: its journaled cancel goes by the clock's step and the upkeep, not again from the read", async () => {
+  const p = await setup(1, { otherKeys: [OTHER_HEX] });
+  const es = Array.from({ length: 4 }, entry);
+  for (const e of es) p.store.add(e, TILL, T0);
+  p.chain.censorPosts = true;
+  p.chain.censorCancels = true;
+  await p.engine.tick();
+  const [x] = p.store.openBatches();
+  p.at(0, 100);
+  p.chain.external(carrying(es[0]!), OTHER);
+  assert.deepEqual((await p.engine.tick()).cancelled, [x!.root]);
+  const asked: number[] = [];
+  p.chain.lose = (tx) => {
+    if (tx.kind === "cancel") asked.push(tx.nonce);
+    return null;
+  };
+  p.advance(1);
+  const r = await p.engine.tick();
+  assert.deepEqual(r.cancelled, [], "already cancelled");
+  assert.deepEqual(asked, [0, 0], "the clock's step, then the upkeep's: never a third from the read");
+});
+
 test("a FILLER place of a dead batch landed in the other set's batch takes nothing apart: only one of its real entries does", async () => {
   const p = await setup(1, { otherKeys: [OTHER_HEX] });
   const es = Array.from({ length: 4 }, entry);
@@ -516,21 +598,26 @@ test("our batch a read showed in a block at the safe block alone, landed by a th
 });
 
 test("a place of a batch of ours, public and retired, handed in later is a duplicate: bound to bytes we never send again, it would wait for good", async () => {
-  const p = await setup(1);
-  await p.engine.tick(); // nothing queued: filler only
-  const [x] = p.store.openBatches();
-  p.chain.mine();
-  p.advance(1);
-  await p.engine.tick();
-  assert.equal(x!.public, true);
-  // A reorg drops it; dead at a safe block past its deadline with no entry waiting: retired.
-  p.chain.reorg(1);
-  p.at(0, 305);
-  p.chain.makeSafe();
-  assert.deepEqual((await p.engine.tick()).retired, [x!.root]);
-  // Whoever saw it hands one of its places in.
-  assert.equal(p.store.add(entryAt(fromHex(x!.payload), 5), "open", p.clock.t), "duplicate");
-  assert.equal(p.store.queued().length, 0);
+  // The read that shows it may carry no payload: our own record has its bytes.
+  for (const payloads of ["given", "withheld"] as const) {
+    const p = await setup(1);
+    await p.engine.tick(); // nothing queued: filler only
+    const [x] = p.store.openBatches();
+    p.chain.mine();
+    p.advance(1);
+    p.chain.hidePayloads = payloads === "withheld";
+    await p.engine.tick();
+    p.chain.hidePayloads = false;
+    assert.equal(x!.public, true, payloads);
+    // A reorg drops it; dead at a safe block past its deadline with no entry waiting: retired.
+    p.chain.reorg(1);
+    p.at(0, 305);
+    p.chain.makeSafe();
+    assert.deepEqual((await p.engine.tick()).retired, [x!.root], payloads);
+    // Whoever saw it hands one of its places in.
+    assert.equal(p.store.add(entryAt(fromHex(x!.payload), 5), "open", p.clock.t), "duplicate", payloads);
+    assert.equal(p.store.queued().length, 0, payloads);
+  }
 });
 
 test("a receipt or nonce read that fails takes nothing apart that tick, and says so", async () => {
