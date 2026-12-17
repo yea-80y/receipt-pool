@@ -1263,6 +1263,30 @@ test("a landed post's cancel answered \"nonce too low\" is sent again once a reo
   assert.deepEqual([d.dead, d.resigned], [[x!.root], [x!.root]], "dead after all: the same bytes again");
 });
 
+// The poster's side of a put-back refusal: put back past its deadline, the post is refused only if a block comes before
+// the poster's next tick. A tick in between, reads failing or not, puts the journal's cancel in its place (with the
+// reads failing, step 0 alone can).
+test("a landed post put back by a reorg past its deadline: the next tick, its reads answering or failing, replaces it with the journal's cancel, and it is never mined", async () => {
+  for (const reads of ["answering", "failing"] as const) {
+    const p = await setup(1);
+    p.store.add(entry(), TILL, T0);
+    await p.engine.tick();
+    p.chain.mine(); // landed, at an unsafe block
+    const [x] = p.store.openBatches();
+    p.at(0, 270);
+    assert.deepEqual((await p.engine.tick()).cancelled, [x!.root], `${reads}: a cancel at its margin, answered nonce too low`);
+    p.at(0, 300); // past its deadline (298)
+    p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.safeBlock), true);
+    assert.equal(p.chain.pooled(0, 0)!.kind, "post", reads);
+    if (reads === "failing") for (const tag of ["finalized", "safe", "latest"] as const) p.chain.failReads.add(tag);
+    await p.engine.tick();
+    assert.equal(p.chain.pooled(0, 0)!.kind, "cancel", `${reads}: the cancel in its place`);
+    p.chain.failReads.clear();
+    p.chain.mine();
+    assert.deepEqual([p.chain.refused, p.chain.landed.length], [[], 0], reads);
+  }
+});
+
 test("every send is simulated first: a refused simulation is never broadcast and its nonce is cancelled; no answer sends nothing", async () => {
   const p = await setup(1);
   p.store.add(entry(), TILL, T0);

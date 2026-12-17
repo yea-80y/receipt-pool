@@ -69,6 +69,8 @@ export interface Refused {
   /** The refused Post's seq, and its block's hash (set once the block is sealed). */
   seq: number;
   hash: Hex | null;
+  /** Its place in the order of events (`FakeChain.nextEvent`). */
+  order: number;
 }
 
 /** A batch a third party landed, kept when its block is replaced: the signed Post, and where it stood. */
@@ -154,7 +156,15 @@ export class FakeChain implements ChainPort {
   readonly sent: Sent[] = [];
   readonly refused: Refused[] = [];
   /** Every post a reorg put back in the pool after it had been mined, with the clock (ms) of that reorg. */
-  readonly putBack: { key: number; nonce: number; root: Hex; deadline: bigint; at: number }[] = [];
+  readonly putBack: { key: number; nonce: number; root: Hex; deadline: bigint; at: number; order: number }[] = [];
+  private events = 0;
+  /**
+   * The next place in one order of the events a judge compares: refusals, put-backs and whatever a caller numbers
+   * (a schedule's ticks). Events in one clock millisecond keep the order they happened in.
+   */
+  nextEvent(): number {
+    return ++this.events;
+  }
   readonly landed: Landed[] = [];
   /** Every payload the operator was shown (in a simulation or a broadcast), by root, with each deadline it carried. */
   readonly shown = new Map<Hex, { payload: Bytes; key: number; deadlines: bigint[] }>();
@@ -374,7 +384,7 @@ export class FakeChain implements ChainPort {
             ? "BadSeq"
             : null;
     if (reason) {
-      this.refused.push({ key, nonce, reason, root: toHex(root) as Hex, block: number, time, deadline: call.deadline, seal: this.seals + 1, seq: call.seq, hash: null });
+      this.refused.push({ key, nonce, reason, root: toHex(root) as Hex, block: number, time, deadline: call.deadline, seal: this.seals + 1, seq: call.seq, hash: null, order: this.nextEvent() });
       return false;
     }
     this.everLanded.add(toHex(root) as Hex);
@@ -721,7 +731,7 @@ export class FakeChain implements ChainPort {
         this.succeededTx.delete(tx.hash);
         if (!reinject) continue;
         this.mempool.set(slotOf(tx.key, tx.nonce), tx);
-        if (tx.call) this.putBack.push({ key: tx.key, nonce: tx.nonce, root: toHex(chunkAddress(tx.call.payload)) as Hex, deadline: tx.call.deadline, at: this.clock() });
+        if (tx.call) this.putBack.push({ key: tx.key, nonce: tx.nonce, root: toHex(chunkAddress(tx.call.payload)) as Hex, deadline: tx.call.deadline, at: this.clock(), order: this.nextEvent() });
       }
     }
     while (this.landed.length && this.landed.at(-1)!.blockNumber > keep) this.landed.pop();

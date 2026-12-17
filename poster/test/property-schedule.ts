@@ -22,7 +22,8 @@
 //     refusal counted apart below;
 //   - no postFor of either set is ever mined refused, but for kinds counted apart: our copy's BadSeq after a third
 //     party landed the same signed Post (root, seq and deadline) in that block's chain; a post expiring while its
-//     poster sent nothing from its cancel point on (down, or every tick's broadcasts lost);
+//     set sent nothing for it from its cancel point on (down, or that broadcast lost each tick); a post a reorg put
+//     back past its cancel point, mined before its set's next tick sent anything for it (SPEC 5.1);
 //   - no window holds a batch of each set;
 //   - no entry twice in the batches of one set (nor, as the turns also give, a till's entry in the batches of the two);
 //   - no Post lands a place a batch of either set already carried, safe, when the operator first saw that Post;
@@ -89,6 +90,8 @@ export interface Options {
   profile?: "fast" | "base";
   /** Set false: no read ever fails and no view goes stale, to measure what normal running costs. */
   readFailures?: boolean;
+  /** Set false: a put-back refusal (SPEC 5.1) fails like any other, to show the schedules reach one. */
+  excusePutBacks?: boolean;
 }
 
 /**
@@ -211,7 +214,7 @@ function prng(seed: number) {
   };
 }
 
-type SetName = "main" | "standby";
+export type SetName = "main" | "standby";
 
 interface Shown {
   root: Hex;
@@ -246,6 +249,50 @@ export function frontRunExcused(chain: FakeChain, x: Refused): boolean {
 /** The excuse as it was: any BadSeq of a root the third party ever landed first, whatever Post, whatever chain. */
 export function frontRunExcusedByRoot(chain: FakeChain, x: Refused): boolean {
   return x.reason === "BadSeq" && chain.thirdLanded.some((b) => b.root === x.root && b.seal <= x.seal);
+}
+
+/**
+ * A tick as the schedule ran it: its set, its clock, its place in the chain's event order, and what of its sending
+ * the schedule failed (every broadcast, in an outage; or single ones, by key and nonce).
+ */
+export interface TickRecord {
+  side: SetName;
+  t: number;
+  order: number;
+  dropped: boolean;
+  lost: Set<string>;
+}
+
+/** No tick of the set that `counts` and came before refusal x sent x's own key and nonce: each dropped it or lost it. */
+function silentFor(ticks: readonly TickRecord[], side: SetName, x: Refused, counts: (m: TickRecord) => boolean): boolean {
+  return ticks.every((m) => m.side !== side || !counts(m) || m.order > x.order || m.dropped || m.lost.has(`${x.key}:${x.nonce}`));
+}
+
+/** The first clock millisecond whose second, plus the margin, is past the deadline: where a cancel is due. */
+const cancelPoint = (deadline: bigint, margin: bigint) => Number((deadline - margin + 1n) * 1000n);
+
+/** A post expiring while its set sent nothing for it from its cancel point on (down, or that broadcast lost each tick). */
+export function unattended(ticks: readonly TickRecord[], side: SetName, x: Refused, margin: bigint): boolean {
+  return x.reason === "Expired" && silentFor(ticks, side, x, (m) => m.t >= cancelPoint(x.deadline, margin));
+}
+
+/** The excuse as it was: every tick from the cancel point lost some broadcast, whichever. */
+function unattendedByAnyLoss(ticks: readonly TickRecord[], side: SetName, x: Refused, margin: bigint): boolean {
+  return x.reason === "Expired" && ticks.every((m) => m.side !== side || m.t < cancelPoint(x.deadline, margin) || m.order > x.order || m.dropped || m.lost.size > 0);
+}
+
+/**
+ * SPEC 5.1's case: a reorg put the landed post back in the pool past its cancel point (its cancel had been answered
+ * "nonce too low"), and a block mined it before any tick of its set sent anything for it. Judged from the reorg's
+ * record and the ticks' alone, in event order: a tick in the same clock millisecond before the reorg does not count.
+ */
+export function putBackLate(chain: FakeChain, ticks: readonly TickRecord[], side: SetName, x: Refused, margin: bigint): boolean {
+  return (
+    x.reason === "Expired" &&
+    chain.putBack.some(
+      (p) => p.key === x.key && p.nonce === x.nonce && p.root === x.root && p.order < x.order && p.at >= cancelPoint(x.deadline, margin) && silentFor(ticks, side, x, (m) => m.order > p.order),
+    )
+  );
 }
 
 export async function runSchedule(seed: number, steps: number, trace: ((line: string) => void) | null = null, control: Control = "none", opts: Options = {}): Promise<string[]> {
@@ -391,21 +438,21 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     };
 
     const short = (h: string) => h.slice(2, 8);
-    // The schedule's own record of every tick: when it ran, how many refusals and put-backs the chain held by then,
-    // and whether the schedule made its broadcasts fail (an outage, or one it dropped). The excused refusals are
-    // judged from this alone, never from what an engine reports.
-    const ticks: { side: SetName; t: number; refusedAt: number; lost: boolean }[] = [];
-    let ticking: (typeof ticks)[number] | null = null;
+    // The schedule's own record of every tick: when it ran, its place among the chain's refusals and put-backs, and
+    // which of its broadcasts the schedule made fail (all, in an outage; or one, by key and nonce). The excused
+    // refusals are judged from this alone, never from what an engine reports.
+    const ticks: TickRecord[] = [];
+    let ticking: TickRecord | null = null;
     /** The share of broadcasts lost one at a time: 1%, half during a long spell. */
     let loseRate = 0.01;
-    chain.lose = () => {
+    chain.lose = (tx) => {
       if (!r.chance(loseRate)) return null;
-      if (ticking) ticking.lost = true;
+      ticking?.lost.add(`${tx.key}:${tx.nonce}`);
       stats.lostBroadcasts++;
       return "connection reset";
     };
     const tick = async (s: Side) => {
-      ticking = { side: s.name, t: clock.t, refusedAt: chain.refused.length, lost: chain.dropBroadcasts };
+      ticking = { side: s.name, t: clock.t, order: chain.nextEvent(), dropped: chain.dropBroadcasts, lost: new Set() };
       ticks.push(ticking);
       inStep0.add(s.name);
       try {
@@ -694,30 +741,33 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     // D10a accepts one refusal: a third party lands our signed post first and our own copy, not yet replaced, is
     // refused BadSeq with the same payload as the batch the third party landed (it shows nothing): the same signed
     // Post, landed in the refused block's own chain. Outside normal running, counted apart: a post that expires while
-    // its poster sent nothing from its cancel point to the refusal (it ran no tick, or the schedule made every tick's
-    // broadcasts fail). Both are judged from the schedule's own record of what it did, never from what an engine
-    // reports. Every other one is a failure, a post a reorg put back in the pool included: the clock cancels it at
-    // its margin.
+    // its set sent nothing for it from its cancel point to the refusal (it ran no tick, or each tick's broadcast for
+    // it failed); and SPEC 5.1's put-back, a post a reorg put back in the pool past its cancel point and mined before
+    // its set's next tick sent anything for it. All are judged from the schedule's own record of what it did, never
+    // from what an engine reports. Every other one is a failure, a post put back sooner included: a tick after the
+    // reorg sends the journal's cancel in its place.
     const margin = BigInt(BASE.marginSeconds);
-    /** The first clock millisecond whose second, plus the margin, is past the deadline: where a cancel is due. */
-    const cancelPoint = (deadline: bigint) => Number((deadline - margin + 1n) * 1000n);
-    /** No tick of the side from `from` until refusal `i` had its broadcasts go out. */
-    const silent = (side: SetName, from: number, i: number) => ticks.every((m) => m.side !== side || m.t < from || m.refusedAt > i || m.lost);
     type Refusal = (typeof chain.refused)[number];
-    const unattended = (x: Refusal, i: number) => x.reason === "Expired" && silent(x.key < MAIN_KEYS ? "main" : "standby", cancelPoint(x.deadline), i);
+    const sideOf = (x: Refusal): SetName => (x.key < MAIN_KEYS ? "main" : "standby");
     const refused: Refusal[] = [];
     /** Refusals of ours outside normal running: their payloads are public by it, and judged apart below. */
     const outside = new Set<Refusal>();
-    chain.refused.forEach((x, i) => {
+    chain.refused.forEach((x) => {
       if (x.nonce === null) return;
       if (chain.putBack.some((p) => p.key === x.key && p.nonce === x.nonce && p.root === x.root)) stats.putBackRefusals++;
       const tight = frontRunExcused(chain, x);
       if (frontRunExcusedByRoot(chain, x) && !tight) stats.frontRunByRootOnly++;
       if (tight) stats.frontRunRefusals++;
-      else if (unattended(x, i)) {
+      else if (unattended(ticks, sideOf(x), x, margin)) {
         stats.downRefusals++;
         outside.add(x);
-      } else refused.push(x);
+      } else {
+        if (unattendedByAnyLoss(ticks, sideOf(x), x, margin)) stats.downByAnyLossOnly++;
+        const late = putBackLate(chain, ticks, sideOf(x), x, margin);
+        if (late) stats.putBackLate++;
+        if (late && (opts.excusePutBacks ?? true)) outside.add(x);
+        else refused.push(x);
+      }
     });
 
     // Public payloads, across both sets and in either order: any two different ones that share a till's entry show
@@ -862,6 +912,8 @@ export const stats = {
   frontRunByRootOnly: 0,
   /** Refused posts a reorg had put back in the pool after they were mined (the reorg record). */
   putBackRefusals: 0,
+  /** Of those, SPEC 5.1's case: put back past the cancel point and mined before a tick of its set sent for it. */
+  putBackLate: 0,
   /** Batches frozen by either set; dead batches taken apart (entries back in the queue) and retired (none waiting). */
   batches: 0,
   requeued: 0,
@@ -888,6 +940,8 @@ export const stats = {
   safeLags: [] as number[],
   /** Posts that expired while their poster sent nothing from their cancel point on. */
   downRefusals: 0,
+  /** Refusals the excuse as it was (a tick silent on any lost broadcast) let through and this one does not. */
+  downByAnyLossOnly: 0,
   /** Posts the third party landed (signed, shown, unexpired; cancelled or not). */
   thirdLandings: 0,
   /** Ticks that reported a failed read; ticks that threw. */
