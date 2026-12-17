@@ -66,6 +66,20 @@ export interface Refused {
   deadline: bigint;
   /** The seal count once its block was sealed (an order a reorg never rewinds; the record stays when it is replaced). */
   seal: number;
+  /** The refused Post's seq, and its block's hash (set once the block is sealed). */
+  seq: number;
+  hash: Hex | null;
+}
+
+/** A batch a third party landed, kept when its block is replaced: the signed Post, and where it stood. */
+export interface ThirdLanding {
+  root: Hex;
+  seq: number;
+  deadline: bigint;
+  /** The seal count once its block was sealed, and that block's number and hash. */
+  seal: number;
+  block: bigint;
+  hash: Hex | null;
 }
 
 interface Block {
@@ -124,6 +138,8 @@ export class FakeChain implements ChainPort {
   receiptsFail = false;
   /** Reads of these tags fail (an operator that does not answer, or two that disagree). */
   readonly failReads = new Set<BlockTag>();
+  /** Every read through a view at these key offsets fails: one poster set's own operators gone, the other's fine. */
+  readonly blind = new Set<number>();
   /** A broadcast this answers for is lost on the way, with that answer (one request that fails). */
   lose: ((tx: { key: number; nonce: number; kind: Kind }) => string | null) | null = null;
   /** Payloads no source gives, by root (a batch whose places are unknown). */
@@ -150,8 +166,37 @@ export class FakeChain implements ChainPort {
   seals = 0;
   /** Per root of a postFor of ours, the seal count once the first block holding it (landed or refused) was sealed. */
   readonly inBlockAt = new Map<Hex, number>();
-  /** Every batch a third party landed, kept when its block is replaced, with the seal count once that block was sealed. */
-  readonly thirdLanded: { root: Hex; seal: number }[] = [];
+  /** Every batch a third party landed, kept when its block is replaced. */
+  readonly thirdLanded: ThirdLanding[] = [];
+  /** Every root of a postFor of ours that ever landed, in a block kept or since replaced. */
+  readonly everLanded = new Set<Hex>();
+  /** Every block ever sealed, replaced ones included, by hash: its number and its parent's hash. */
+  private readonly sealed = new Map<Hex, { number: bigint; parent: Hex | null }>();
+  /**
+   * Every root a poster's read through a view showed in a block (in a batch read, or a receipt of its own post): per
+   * view (its first key), the seal count and the clock when that view first showed it.
+   */
+  readonly seenBy = new Map<Hex, Map<number, { seal: number; t: number }>>();
+  /** Per root, the seal count when an operator was first shown a Post of it. */
+  readonly firstShownAt = new Map<Hex, number>();
+  private readonly byHash = new Map<Hex, FakeTx>();
+
+  private noteSeen(root: Hex, view: number): void {
+    const by = this.seenBy.get(root) ?? new Map<number, { seal: number; t: number }>();
+    if (!by.has(view)) by.set(view, { seal: this.seals, t: this.clock() });
+    this.seenBy.set(root, by);
+  }
+
+  /** A signed transaction's key, nonce and kind. */
+  txOf(raw: Hex): { key: number; nonce: number; kind: Kind } | null {
+    const tx = this.byRaw.get(raw);
+    return tx ? { key: tx.key, nonce: tx.nonce, kind: tx.kind } : null;
+  }
+
+  /** The key and gas nonce of every postFor signed for this root. */
+  postsOf(root: Hex): { key: number; nonce: number }[] {
+    return [...this.byHash.values()].filter((t) => t.call && toHex(chunkAddress(t.call.payload)) === root).map((t) => ({ key: t.key, nonce: t.nonce }));
+  }
   /** Per Post (root and deadline), the seal count when the operator first saw it. */
   readonly shownAt = new Map<string, number>();
   finalBlock = 0n;
@@ -182,6 +227,7 @@ export class FakeChain implements ChainPort {
     this.nonces = Array.from({ length: keyCount }, () => 0);
     this.history = [[...this.nonces]];
     this.blocks = [{ number: 0n, time: this.now(), hash: this.newHash(), txs: [] }];
+    this.sealed.set(toHex(this.blocks[0]!.hash) as Hex, { number: 0n, parent: null });
   }
 
   private now(): bigint {
@@ -212,13 +258,25 @@ export class FakeChain implements ChainPort {
       addresses: this.addresses.slice(offset, offset + count),
       baseFee: () => c.baseFee(),
       nonce: (k, at) => c.nonce(offset + k, at),
-      posters: (tag, keys, from, fromBlock) => c.posters(tag, keys, from, fromBlock),
+      posters: async (tag, keys, from, fromBlock) => {
+        if (c.blind.has(offset)) throw new SyncError("rpc", `operator a: no answer at ${tag}`);
+        const sync = await c.posters(tag, keys, from, fromBlock);
+        for (const p of sync.posters) for (const b of p.batches) c.noteSeen(toHex(b.root) as Hex, offset);
+        return sync;
+      },
       signPost: (k, root, deadline, seq) => c.signPost(offset + k, root, deadline, seq),
       signPostFor: (k, n, call, f) => c.signPostFor(offset + k, n, call, f),
       signCancel: (k, n, f) => c.signCancel(offset + k, n, f),
       simulate: (k, call, at, gas) => c.simulate(offset + k, call, at, gas),
       broadcast: (raw) => c.broadcast(raw),
-      mined: (hashes) => c.mined(hashes),
+      mined: async (hashes) => {
+        const any = await c.mined(hashes);
+        for (const h of hashes) {
+          const call = c.minedTx.has(h) ? c.byHash.get(h)?.call : null;
+          if (call) c.noteSeen(toHex(chunkAddress(call.payload)) as Hex, offset);
+        }
+        return any;
+      },
       landedOwn: (hashes) => c.landedOwn(hashes),
     };
   }
@@ -233,8 +291,40 @@ export class FakeChain implements ChainPort {
   private seal(time: bigint, txs: FakeTx[]): void {
     this.seals++;
     const number = this.head.number + 1n;
-    this.blocks.push({ number, time, hash: this.newHash(), txs });
+    const parent = toHex(this.head.hash) as Hex;
+    const block = { number, time, hash: this.newHash(), txs };
+    this.blocks.push(block);
     this.history[Number(number)] = [...this.nonces];
+    const hash = toHex(block.hash) as Hex;
+    this.sealed.set(hash, { number, parent });
+    for (const list of [this.refused, this.thirdLanded]) {
+      for (let i = list.length - 1; i >= 0 && list[i]!.seal === this.seals; i--) list[i]!.hash = hash;
+    }
+  }
+
+  /** Whether the block `ancestor` is the block `of` or one of its ancestors: one chain, whatever replaced either since. */
+  inChainOf(ancestor: Hex, of: Hex): boolean {
+    const top = this.sealed.get(ancestor);
+    if (!top) return false;
+    for (let h: Hex | null = of; h !== null; ) {
+      const b = this.sealed.get(h);
+      if (!b || b.number < top.number) return false;
+      if (h === ancestor) return true;
+      h = b.parent;
+    }
+    return false;
+  }
+
+  /** Whether the block `hash` is in the chain as it stands. */
+  stands(hash: Hex): boolean {
+    return this.inChainOf(hash, toHex(this.head.hash) as Hex);
+  }
+
+  /** The highest block of the chain as it stands timed at or before `time` (the genesis block at the least). */
+  blockAtOrBefore(time: bigint): bigint {
+    let i = this.blocks.length - 1;
+    while (i > 0 && this.blocks[i]!.time > time) i--;
+    return BigInt(i);
   }
 
   private beat(): void {
@@ -284,10 +374,11 @@ export class FakeChain implements ChainPort {
             ? "BadSeq"
             : null;
     if (reason) {
-      this.refused.push({ key, nonce, reason, root: toHex(root) as Hex, block: number, time, deadline: call.deadline, seal: this.seals + 1 });
+      this.refused.push({ key, nonce, reason, root: toHex(root) as Hex, block: number, time, deadline: call.deadline, seal: this.seals + 1, seq: call.seq, hash: null });
       return false;
     }
-    if (third) this.thirdLanded.push({ root: toHex(root) as Hex, seal: this.seals + 1 });
+    this.everLanded.add(toHex(root) as Hex);
+    if (third) this.thirdLanded.push({ root: toHex(root) as Hex, seq: call.seq, deadline: call.deadline, seal: this.seals + 1, block: number, hash: null });
     this.landed.push({ root, poster: posterAddress(key), time, blockNumber: number, payload: call.payload, deadline: call.deadline, ...(third ? { third } : {}) });
     return true;
   }
@@ -418,6 +509,7 @@ export class FakeChain implements ChainPort {
     const raw = ("0x" + Buffer.from(JSON.stringify(body)).toString("hex")) as Hex;
     const tx: FakeTx = { hash: toHex(keccak256(Buffer.from(raw.slice(2), "hex"))) as Hex, raw, key, nonce, kind, call, fees };
     this.byRaw.set(raw, tx);
+    this.byHash.set(tx.hash, tx);
     return { hash: tx.hash, raw, maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas };
   }
 
@@ -440,6 +532,7 @@ export class FakeChain implements ChainPort {
       this.onFirstShown?.(root, call.payload, key);
       s = { payload: call.payload, key, deadlines: [] };
       this.shown.set(root, s);
+      this.firstShownAt.set(root, this.seals);
     }
     s.deadlines.push(call.deadline);
     const post = `${root}:${call.deadline}`;
@@ -582,6 +675,11 @@ export class FakeChain implements ChainPort {
   /** The raw bytes of every post in the pool (what a third party watching it could send). */
   pooledPosts(): { raw: Hex; hash: Hex }[] {
     return [...this.mempool.values()].filter((t) => t.kind === "post").map((t) => ({ raw: t.raw, hash: t.hash }));
+  }
+
+  /** Every transaction in the pool, posts and cancels. */
+  pooledAll(): { hash: Hex; kind: Kind; key: number }[] {
+    return [...this.mempool.values()].map((t) => ({ hash: t.hash, kind: t.kind, key: t.key }));
   }
 
   /** Final (and safe) up to the block that carried batch `count - 1`. */

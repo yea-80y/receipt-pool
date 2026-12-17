@@ -592,10 +592,9 @@ export class Engine {
    * public. Only once its key's nonce at the safe block (both operators, the lower) has passed every transaction it
    * was sent in, so none of them can still be mined; and only if none of them was mined at all (a receipt from either
    * operator): one mined without landing it made its bytes public, and it then goes out again as the same bytes,
-   * never apart. A read that fails takes nothing apart this tick. The property test overrides it to show its oracle
-   * catches a take-apart without these gates.
+   * never apart. A read that fails takes nothing apart this tick.
    */
-  protected async mayTakeApart(x: OurBatch, safe: PostersSync, report: TickReport): Promise<boolean> {
+  private async mayTakeApart(x: OurBatch, safe: PostersSync, report: TickReport): Promise<boolean> {
     if (x.public) return false;
     try {
       const last = Math.max(...x.attempts.map((a) => a.nonce));
