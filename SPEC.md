@@ -1320,8 +1320,9 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
   will never send again (retired: no real entry of it still waiting) is dropped when handed in, since nothing else
   could carry it. While the batch stands in a block at the poster's latest read, its own landing carries the entry and
   nothing more is sent. Once it stands in none, a poster of either set holding an entry bound to it posts those same
-  bytes again under its own key in its next base slot (a batch of its own set goes out again as itself instead); in
-  the stream twice, the bytes count once (an entry that applied moved its ticket's awaited tags on, §6.5; a slot's
+  bytes again under its own key in its next base slot (a batch of its own set goes out again as itself instead),
+  once no other batch a read shows carries the entry (that one may yet be final) and no payload is missing (below).
+  In the stream twice, the bytes count once (an entry that applied moved its ticket's awaited tags on, §6.5; a slot's
   first claim wins, §6.6). Its own set may be dead, or may never have seen it. Batches of any other key are not read
   for this and settle nothing: a copy of a waiting entry in a stranger's batch never makes the posters drop it. Before
   any batch carries entries, the poster has read every batch of both sets up to the latest block both operators show,

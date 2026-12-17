@@ -681,6 +681,64 @@ test("while a bound batch stands in no block, a booked slot due meanwhile places
   );
 });
 
+test("a bound batch out of the chain is not sent again while another batch carrying its entry stands: that one may yet be final", async () => {
+  const s = await setup(4, SIDES);
+  s.chain.autoSafe = true;
+  const e = entry();
+  s.store.add(e, TILL, T0);
+  const w = otherCarrying(e);
+  s.chain.external(w, OTHER_SET);
+  await s.engine.tick();
+  s.chain.mine();
+  // A reorg takes W out; the other set, which never saw it in a block, sends the entry in other bytes.
+  s.chain.landed.splice(s.chain.landed.findIndex((b) => equal(b.root, chunkAddress(w))), 1);
+  const x = otherCarrying(e);
+  s.chain.external(x, OTHER_SET);
+  s.advance(W);
+  await s.engine.tick();
+  s.chain.mine();
+  assert.deepEqual(
+    s.chain.landed.filter((b) => carries(b.payload, e)).map((b) => toHex(b.root)),
+    [toHex(chunkAddress(x))],
+    "W's bytes wait: X carries the entry",
+  );
+  s.chain.finalise();
+  s.advance(W);
+  await s.engine.tick();
+  s.chain.mine();
+  assert.equal(occurrences(s.chain, e), 1, "final in X: never sent again");
+  assert.equal(s.store.entries.size, 0);
+});
+
+test("a bound batch out of the chain waits while a batch a read shows has no payload from any source: that one may carry its entry", async () => {
+  const s = await setup(4, SIDES);
+  s.chain.autoSafe = true;
+  const e = entry();
+  s.store.add(e, TILL, T0);
+  const w = otherCarrying(e);
+  s.chain.external(w, OTHER_SET);
+  await s.engine.tick();
+  s.chain.mine();
+  s.chain.landed.splice(s.chain.landed.findIndex((b) => equal(b.root, chunkAddress(w))), 1);
+  const u = otherCarrying(entry());
+  s.chain.external(u, OTHER_SET);
+  s.chain.hidden.add(toHex(chunkAddress(u)) as `0x${string}`);
+  s.advance(W);
+  const r = await s.engine.tick();
+  assert.equal(r.filler, true);
+  s.chain.mine();
+  assert.equal(occurrences(s.chain, e), 0, "W's bytes wait");
+  // U's payload known, and not carrying the entry: W's bytes go out.
+  s.chain.hidden.clear();
+  s.advance(W);
+  await s.engine.tick();
+  s.chain.mine();
+  assert.deepEqual(
+    s.chain.landed.filter((b) => carries(b.payload, e)).map((b) => [toHex(b.root), OURS.has(toHex(b.poster))]),
+    [[toHex(chunkAddress(w)), true]],
+  );
+});
+
 test("a bound batch carrying nothing we hold is never posted by us: its bytes again would carry nothing of ours", async () => {
   const s = await setup(4, SIDES);
   s.chain.autoSafe = true;

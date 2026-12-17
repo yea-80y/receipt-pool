@@ -446,9 +446,10 @@ export class Engine {
         continue;
       }
       // A base slot first carries the bytes of a batch of either set that a read showed in a block and that no longer
-      // stands in one, while entries we hold are bound to it: the same bytes again show nothing new, and its own set
-      // may never send them (dead, or it never saw them).
-      const again = s.kind === "base" ? this.boundAgain(latestRoots) : null;
+      // stands in one, while entries we hold are bound to it and no other batch carries them: the same bytes again
+      // show nothing new, and its own set may never send them (dead, or it never saw them). While filler only they
+      // wait like everything else: a batch whose payload is unknown may carry those entries.
+      const again = s.kind === "base" && !filler ? this.boundAgain(latestRoots, held) : null;
       let frozen: { root: Hex; payload: Hex; entries: Hex[] };
       if (again) frozen = again;
       else {
@@ -633,12 +634,13 @@ export class Engine {
 
   /**
    * A bound batch that stands in no block at the latest read, never one of our own (those go out again as their own
-   * batch), with entries we hold bound to it: its bytes, to carry them.
+   * batch), with entries we hold bound to it and carried by no batch a read shows: its bytes, to carry them. An entry
+   * another batch still carries waits for that batch, which may yet be final.
    */
-  private boundAgain(latestRoots: ReadonlyMap<Hex, number>): { root: Hex; payload: Hex; entries: Hex[] } | null {
+  private boundAgain(latestRoots: ReadonlyMap<Hex, number>, held: ReadonlySet<Hex>): { root: Hex; payload: Hex; entries: Hex[] } | null {
     for (const [root, b] of this.store.bindings) {
       if (latestRoots.has(root) || this.store.batches.has(root)) continue;
-      const entries = this.store.queued().filter((x) => this.store.boundRoot(x.id) === root);
+      const entries = this.store.queued().filter((x) => this.store.boundRoot(x.id) === root && !held.has(x.id));
       if (entries.length) return { root, payload: b.payload, entries: entries.map((x) => x.hex) };
     }
     return null;
