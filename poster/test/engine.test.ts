@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, appendFileSync, readFileSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { buildBatch, chunkAddress, entryAt, equal, toHex, type Bytes } from "../../src/index.ts";
+import { buildBatch, chunkAddress, entryAt, equal, keccak256, toHex, type Bytes } from "../../src/index.ts";
 import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, raise, type EngineConfig } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store, type FinalBatch } from "../src/store.ts";
@@ -664,6 +664,35 @@ test("a bound batch that still stands is never posted again: its own set's landi
   chain.finalise();
   await engine.tick();
   assert.deepEqual([store.entries.size, store.bindings.size], [0, 0]);
+});
+
+test("a binding of our own batch is journaled without its bytes, which its freeze record holds: after a restart it binds the same", async () => {
+  const s = await setup(1, SIDES);
+  const e = entry();
+  s.store.add(e, TILL, T0);
+  const theirs = otherCarrying(entry());
+  s.chain.external(theirs, OTHER_SET);
+  await s.engine.tick();
+  s.chain.mine();
+  s.advance(1);
+  await s.engine.tick();
+  const [ours] = s.store.openBatches();
+  const binds = readFileSync(join(s.dir, "journal"), "utf8")
+    .split("\n")
+    .filter((l) => l.includes('"t":"bind"'))
+    .map((l) => JSON.parse(l) as { root: string; payload?: string });
+  assert.deepEqual(
+    binds.map((b) => [b.root, b.payload]),
+    [
+      [toHex(chunkAddress(theirs)), toHex(theirs)],
+      [ours!.root, undefined],
+    ],
+  );
+  s.store.close();
+  const store = Store.open(s.dir);
+  assert.deepEqual(store.bindings.get(ours!.root)?.payload, ours!.payload);
+  assert.equal(store.boundRoot(toHex(keccak256(e)) as `0x${string}`), ours!.root, "its entry bound to it");
+  store.close();
 });
 
 test("a crash after signing: the journal holds the transaction, and a restart sends it", async () => {

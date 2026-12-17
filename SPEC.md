@@ -1313,9 +1313,10 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
   entry whose own bytes are final in a batch of its own set or of the other set; a tag final under other bytes
   settles nothing, so the poster still posts the entry once.
 - **Bound entries.** Every batch of either set that a read of the poster shows in a block (finalised, safe or
-  latest) is journaled with its 4,000 bytes. Each of its places not yet final is bound to those bytes until a batch
-  carrying it is final: a reorg that takes the batch out of the chain takes it from no one who kept the block, so a
-  bound entry goes out in no other payload, also one handed in later. A place of a batch of the poster's own that it
+  latest) is journaled with its 4,000 bytes (a batch of its own by its root alone: its record holds them). Each of
+  its places not yet final is bound to those bytes until a batch carrying it is final: a reorg that takes the batch
+  out of the chain takes it from no one who kept the block, so a bound entry goes out in no other payload, also one
+  handed in later. A place of a batch of the poster's own that it
   will never send again (retired: no real entry of it still waiting) is dropped when handed in, since nothing else
   could carry it. While the batch stands in a block at the poster's latest read, its own landing carries the entry and
   nothing more is sent. Once it stands in none, a poster of either set holding an entry bound to it posts those same

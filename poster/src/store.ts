@@ -93,7 +93,8 @@ type Rec =
   | { t: "public"; root: Hex }
   | { t: "apart"; root: Hex }
   | { t: "fin"; poster: Hex; index: number; root: Hex; ids: Hex[]; count: number; fp: Hex; block: string; time: string; at: string }
-  | { t: "bind"; root: Hex; payload: Hex }
+  // No payload for a batch of ours: its freeze record holds the bytes.
+  | { t: "bind"; root: Hex; payload?: Hex }
   | { t: "booking"; id: string; start: number; count: number; till: Hex; at: number };
 
 /**
@@ -340,9 +341,11 @@ export class Store {
         this.bookings.push({ id: r.id, start: r.start, count: r.count, till: r.till });
         return;
       case "bind": {
-        const ids = placeIds(r.payload).filter((id) => !this.finalIds.has(id));
+        const payload = r.payload ?? this.batches.get(r.root)?.payload;
+        if (payload === undefined) throw new Error(`journal: batch ${r.root} bound without its bytes, and not one of ours`);
+        const ids = placeIds(payload).filter((id) => !this.finalIds.has(id));
         if (ids.length === 0) return;
-        this.bindings.set(r.root, { payload: r.payload, ids });
+        this.bindings.set(r.root, { payload, ids });
         for (const id of ids) if (!this.boundTo.has(id)) this.boundTo.set(id, r.root);
         return;
       }
@@ -431,7 +434,7 @@ export class Store {
   /** A batch of either poster set a read showed in a block, with its bytes, unless held already or every place final. */
   bind(root: Hex, payload: Hex): void {
     if (this.bindings.has(root) || placeIds(payload).every((id) => this.finalIds.has(id))) return;
-    this.write({ t: "bind", root, payload });
+    this.write(this.batches.has(root) ? { t: "bind", root } : { t: "bind", root, payload });
   }
 
   /** The batch whose bytes this id is bound to, if any. */
