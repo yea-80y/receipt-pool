@@ -1249,12 +1249,15 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
     the poster has seen its bytes in a block (a read showing it at any block, or its own post mined and refused or
     landed), in a block kept or since replaced: it is never taken apart, and goes out again as the same 4,000 bytes.
     Its entries are bound to those bytes in both sets (Bound entries, below), so the other set never places them in a
-    payload of its own once a read of it has shown the batch. The poster sees only what its reads show. A post mined
-    in a block that was replaced before any read of the poster showed it, refused or landed, leaves nothing to find:
-    the poster takes its batch apart like any other dead one, and whoever kept the replaced block can set it beside
-    the batch its entries land in; the same holds for a set that places an entry before any read of it showed a batch
-    of the other set carrying it. Signing the same batch again with the same seq needs no such wait: of two posts
-    with one seq only one can land.
+    payload of its own once a read of it has shown the batch. A post of its own still pending when a read shows
+    another batch of either set sharing a real entry with it is replaced at that read (Nothing pending past its
+    margin, below): only its operator holds its bytes yet. The poster sees only what its reads show. A post mined in a
+    block that was replaced before any read of the poster showed it, refused or landed, leaves nothing to find: the
+    poster takes its batch apart like any other dead one, and whoever kept the replaced block can set it beside the
+    batch its entries land in. The same holds for a set that placed an entry before any read of it showed a batch of
+    the other set carrying it, when its post was in a block before a read showed that batch, or a third party landed
+    it after the replacement went out. Signing the same batch again with the same seq needs no such wait: of two
+    posts with one seq only one can land.
   - **One unlanded post a poster key.** No `Post` is signed for a key while an earlier one of that key has neither
     landed (its root in a batch of either poster set at the latest block both operators show) nor died, or while a
     transaction of its gas key is unmined. A key whose previous batch was landed by someone else's transaction
@@ -1268,12 +1271,14 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
     tick, from the poster's own record and its clock alone (a replacement for a post already mined only fails). With
     no read it cannot tell whether the post it replaces landed, so every later post of the same key is replaced with
     it: a later post mined behind the replacement would be refused BadSeq. The price is a later post replaced that
-    would have landed. Every replacement already in the record goes out again in this step on every tick, whatever
-    its batch became since, so a lost request or a pool that dropped it cannot leave a post to be mined past its
-    deadline while the reads fail. Replacements go out highest nonce first: none below one the operator did not
-    take, so no later post is mined behind the one that dooms it, and none below one it answers as already spent,
-    since nonces are spent in order. Once the reads answer, the same tick also replaces a post behind a replaced one
-    that did not land (it would be refused BadSeq) and the poster's own copy of a post a third party landed first.
+    would have landed. Every replacement already in the record goes out again in this step on every tick, whatever its
+    batch became since, so a lost request or a pool that dropped it cannot leave a post to be mined past its deadline
+    while the reads fail. Replacements go out highest nonce first: none below one the operator did not take, so no
+    later post is mined behind the one that dooms it, and none below one it answers as already spent, since nonces are
+    spent in order. Once the reads answer, the same tick also replaces a post behind a replaced one that did not land
+    (it would be refused BadSeq) and the poster's own copy of a post a third party landed first. A post whose batch
+    shares a real entry with another batch a read shows in a block is replaced, with every later post of its key, by
+    the same walk from that read, also when the latest read then fails.
   - **Sent to one operator, never one that shows its pool** (serves `txpool_*` to the public). The poster asks it
     `txpool_status`, `txpool_content` and `txpool_inspect`, each on its own, and does not start on any answer
     unless the operator is the poster's own.

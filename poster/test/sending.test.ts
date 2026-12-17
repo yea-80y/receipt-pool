@@ -163,6 +163,47 @@ test("a dead batch is taken apart only once one of its entries landed in a batch
   assert.deepEqual(p.chain.refused, []);
 });
 
+test("our post still out, another batch a read shows sharing a real entry with it: cancelled at that read, before its margin, and never lands beside it", async () => {
+  for (const shownAt of ["latest", "safe, the latest read failing"] as const) {
+    const p = await setup(1, { otherKeys: [OTHER_HEX] });
+    const es = Array.from({ length: 4 }, entry);
+    for (const e of es) p.store.add(e, TILL, T0);
+    p.chain.censorPosts = true;
+    await p.engine.tick();
+    const [x] = p.store.openBatches();
+    p.at(0, 100); // well before its margin
+    p.chain.external(carrying(es[0]!), OTHER);
+    if (shownAt !== "latest") {
+      p.chain.makeSafe();
+      p.chain.failReads.add("latest");
+    }
+    const sentBefore = p.chain.sent.length;
+    const r = await p.engine.tick();
+    p.chain.failReads.clear();
+    assert.deepEqual(r.cancelled, [x!.root], shownAt);
+    assert.deepEqual(p.chain.sent.slice(sentBefore).map((s) => [s.kind, s.nonce]), [["cancel", 0]], `${shownAt}: sent at that read`);
+    assert.equal(x!.elsewhere !== null, true, `${shownAt}: to be taken apart once dead`);
+    // Its posts let through again: the cancel is mined first, and the batch never lands.
+    p.chain.censorPosts = false;
+    p.chain.mine();
+    p.at(0, 300);
+    p.chain.makeSafe();
+    const dead = await p.engine.tick();
+    assert.deepEqual([dead.dead, dead.requeued], [[x!.root], [x!.root]], shownAt);
+    for (let w = 1; w <= 4; w++) {
+      p.at(w, 1);
+      p.chain.makeSafe();
+      await p.engine.tick();
+      p.chain.mine();
+      p.chain.finalise();
+    }
+    await p.engine.tick();
+    for (const e of es) assert.equal(occurrences(p.chain, e), 1, shownAt);
+    assert.equal(p.chain.landed.some((b) => toHex(b.root) === x!.root), false, shownAt);
+    assert.deepEqual(p.chain.refused, [], shownAt);
+  }
+});
+
 test("a FILLER place of a dead batch landed in the other set's batch takes nothing apart: only one of its real entries does", async () => {
   const p = await setup(1, { otherKeys: [OTHER_HEX] });
   const es = Array.from({ length: 4 }, entry);

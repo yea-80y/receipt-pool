@@ -326,10 +326,12 @@ export class Engine {
 
     // (1) Newly final batches of both sets, each key's in its own order, a key stopping at its first batch whose
     // payload no source gave (its places are unknown); taken in by stream index. Every batch a read shows in a block,
-    // here and below, binds its bytes before anything else is judged.
+    // here and below, binds its bytes before anything else is judged, and names each batch of ours still out that
+    // shares a real entry with it.
+    const carried = new Set<Hex>();
     const fin = await this.read("finalized", report);
-    const unread = fin ? this.takeIn(fin, report) : [];
-    this.bindSeen(unread);
+    const unread = fin ? this.takeIn(fin, report, carried) : [];
+    this.bindSeen(unread, carried);
 
     // (2) At the agreed safe block: a batch whose every post is past its deadline there, its root not among its
     // key's batches as of it, is dead (SPEC §9). A dead batch is taken apart only once one of its entries has landed
@@ -338,8 +340,7 @@ export class Engine {
     const safe = await this.read("safe", report);
     const safeRoots = new Set(safe ? batchesOf(safe).map((b) => toHex(b.root) as Hex) : []);
     if (safe) {
-      this.bindSeen(batchesOf(safe));
-      for (const b of batchesOf(safe)) if (b.payload) this.noteElsewhere(toHex(b.root) as Hex, payloadIds(b.payload));
+      this.bindSeen(batchesOf(safe), carried);
       for (const x of this.store.openBatches()) {
         if (safeRoots.has(x.root)) continue;
         const n = x.attempts.length;
@@ -359,10 +360,12 @@ export class Engine {
     }
 
     // (3) The agreed latest block: what has landed, and whether the machine's clock agrees with the chain's. Without
-    // it nothing can be judged in time or sent.
+    // it nothing can be judged in time or sent, but a post of ours a read showed another batch sharing an entry with
+    // is cancelled all the same.
     const lat = await this.read("latest", report);
+    if (lat) this.bindSeen(batchesOf(lat), carried);
+    await this.cancelCarried(carried, report);
     if (!lat) return report;
-    this.bindSeen(batchesOf(lat));
     const latestRoots = new Map<Hex, number>();
     for (const b of batchesOf(lat)) latestRoots.set(toHex(b.root) as Hex, b.index);
     const fresh = Math.abs(this.clock() - Number(lat.block.time) * 1000) <= this.cfg.freshnessSeconds * 1000;
@@ -502,29 +505,48 @@ export class Engine {
   protected async clockCancels(report: TickReport): Promise<void> {
     const t = this.now(null) + BigInt(this.cfg.marginSeconds);
     for (let k = 0; k < this.chain.keyCount; k++) {
-      const lane = this.store.lane(k);
-      const due = lane.filter((a) => a.cancel === null && t > a.deadline && this.store.batches.get(a.root)!.outcome === "open");
-      const lowest = due.length ? Math.min(...due.map((a) => a.nonce)) : Infinity;
-      const go = lane.filter((a) => a.cancel !== null || a.nonce >= lowest);
-      let spent = false;
-      for (const a of go.sort((x, y) => y.nonce - x.nonce)) {
-        if (a.cancel === null) {
-          this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.txs[a.txs.length - 1]!, 0n)));
-          report.cancelled.push(a.root);
-        }
-        if (spent) continue;
-        const answer = await this.chain.broadcast(a.cancel!.raw);
-        if (!taken(answer)) break;
-        spent = answer !== null;
-      }
+      const due = this.store.lane(k).filter((a) => a.cancel === null && t > a.deadline && this.store.batches.get(a.root)!.outcome === "open");
+      await this.cancelFrom(k, due.length ? Math.min(...due.map((a) => a.nonce)) : Infinity, report);
     }
+  }
+
+  /** Key k's cancels: one for each post from nonce `lowest` up, and every one the journal holds, by the walk above. */
+  private async cancelFrom(k: number, lowest: number, report: TickReport): Promise<void> {
+    const go = this.store.lane(k).filter((a) => a.cancel !== null || a.nonce >= lowest);
+    let spent = false;
+    for (const a of go.sort((x, y) => y.nonce - x.nonce)) {
+      if (a.cancel === null) {
+        this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.txs[a.txs.length - 1]!, 0n)));
+        report.cancelled.push(a.root);
+      }
+      if (spent) continue;
+      const answer = await this.chain.broadcast(a.cancel!.raw);
+      if (!taken(answer)) break;
+      spent = answer !== null;
+    }
+  }
+
+  /**
+   * Our posts still out whose batch shares a real entry with another batch a read showed in a block this tick: each
+   * cancelled now, every later post of its key with it, while its bytes are with our operator alone. Landed, it would
+   * show that entry in two payloads; the entry is bound to the other's bytes already. One the same reads showed in a
+   * block is public, and left as it is.
+   */
+  private async cancelCarried(carried: ReadonlySet<Hex>, report: TickReport): Promise<void> {
+    const lowest = new Map<number, number>();
+    for (const root of carried) {
+      const x = this.store.batches.get(root)!;
+      if (x.outcome !== "open" || x.public) continue;
+      for (const a of x.attempts) if (a.cancel === null) lowest.set(x.key, Math.min(lowest.get(x.key) ?? Infinity, a.nonce));
+    }
+    for (const [k, n] of lowest) await this.cancelFrom(k, n, report);
   }
 
   /**
    * Takes in a finalised read's batches, each key's from its point until one whose payload no source gave, each with
    * that key's point after it; in stream index order. Returns the batches left out.
    */
-  private takeIn(fin: PostersSync, report: TickReport): StreamBatchRecord[] {
+  private takeIn(fin: PostersSync, report: TickReport, carried: Set<Hex>): StreamBatchRecord[] {
     const next: FinalBatch[] = [];
     const left: StreamBatchRecord[] = [];
     for (const ps of fin.posters) {
@@ -543,7 +565,7 @@ export class Engine {
       }
     }
     for (const f of next.sort((a, b) => a.index - b.index)) {
-      this.noteElsewhere(f.root, f.ids);
+      this.noteElsewhere(f.root, f.ids, carried);
       this.store.final(f);
       report.finalised++;
     }
@@ -551,13 +573,16 @@ export class Engine {
   }
 
   /**
-   * Records, once, that one of an open batch's real entries landed in another batch of either poster set. A filler
-   * place landing elsewhere says nothing: whoever saw the batch pending can hand one to an open inbox.
+   * Records, once, that one of an open batch's real entries landed in another batch of either poster set, and names
+   * that batch in `carried`. A filler place landing elsewhere says nothing: whoever saw the batch pending can hand one
+   * to an open inbox.
    */
-  private noteElsewhere(root: Hex, ids: Hex[]): void {
+  private noteElsewhere(root: Hex, ids: Hex[], carried: Set<Hex>): void {
     for (const id of ids) {
       const x = this.store.openBatchOfEntry(id);
-      if (x && x.root !== root && x.elsewhere === null) this.store.elsewhere(x.root, id);
+      if (!x || x.root === root) continue;
+      carried.add(x.root);
+      if (x.elsewhere === null) this.store.elsewhere(x.root, id);
     }
   }
 
@@ -591,15 +616,18 @@ export class Engine {
 
   /**
    * Batches of either set a read showed in a block: their bytes are bound until final, and one of ours among them is
-   * public from here on (recorded without a word, as a landing is), whatever becomes of that block.
+   * public from here on (recorded without a word, as a landing is), whatever becomes of that block. Each of our open
+   * batches sharing a real entry with one is named in `carried`.
    */
-  private bindSeen(batches: readonly StreamBatchRecord[]): void {
+  private bindSeen(batches: readonly StreamBatchRecord[], carried: Set<Hex>): void {
     for (const b of batches) {
       const root = toHex(b.root) as Hex;
       const ours = this.store.batches.get(root);
       if (ours && ours.outcome === "open" && !ours.public) this.store.public(root);
       const payload = b.payload ? (toHex(b.payload) as Hex) : (ours?.payload ?? null);
-      if (payload) this.store.bind(root, payload);
+      if (!payload) continue;
+      this.store.bind(root, payload);
+      this.noteElsewhere(root, payloadIds(fromHex(payload)), carried);
     }
   }
 
