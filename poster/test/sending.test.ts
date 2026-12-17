@@ -309,6 +309,42 @@ test("a batch sent at two nonces waits to be taken apart until the safe block's 
   assert.deepEqual([dead.dead, dead.requeued, dead.unspent], [[x!.root], [], [x!.root]], "nonce 1 not spent at the safe block: its post can still be mined");
 });
 
+test("a batch sent at two nonces, its first post mined refused while receipts gave no answer: the check at its death asks every attempt's, so never apart", async () => {
+  const p = await setup(1, { otherKeys: [OTHER_HEX] });
+  const es = Array.from({ length: 4 }, entry);
+  for (const e of es) p.store.add(e, TILL, T0);
+  p.chain.censorPosts = true;
+  await p.engine.tick();
+  const [x] = p.store.openBatches();
+  const post = p.chain.pooledPosts()[0]!;
+  p.at(0, 270);
+  await p.engine.tick();
+  // The sequencer drops the cancel and mines the post after its deadline: refused, its bytes in a block. No receipt
+  // answers from here on, so the upkeep never learns it.
+  p.chain.receiptsFail = true;
+  p.chain.forget(p.chain.pooled(0, 0)!.hash);
+  assert.equal(await p.chain.broadcast(post.raw), null);
+  p.chain.censorPosts = false;
+  p.at(0, 300);
+  p.chain.mine();
+  assert.deepEqual(p.chain.refused.map((r) => r.reason), ["Expired"]);
+  p.chain.censorPosts = true;
+  p.at(1, 1);
+  p.chain.makeSafe();
+  const again = await p.engine.tick();
+  assert.deepEqual([again.resigned, x!.public], [[x!.root], false], "dead, out again as the same bytes at nonce 1, not known public");
+  p.at(1, 270);
+  await p.engine.tick();
+  p.chain.mine(); // the second cancel takes nonce 1: that post is never mined
+  p.chain.external(carrying(es[0]!), OTHER);
+  p.at(2, 1);
+  p.chain.makeSafe();
+  assert.equal(x!.public, false, "receipts never answered while the batch was alive");
+  p.chain.receiptsFail = false;
+  const r = await p.engine.tick();
+  assert.deepEqual([r.requeued, r.public, x!.public], [[], [x!.root], true], "the first post's receipt, read at its death: public, never apart");
+});
+
 test("a dead batch held from being taken apart is never signed again meanwhile: its key posts other batches", async () => {
   const p = await setup(1, { otherKeys: [OTHER_HEX] });
   const es = Array.from({ length: 4 }, entry);
