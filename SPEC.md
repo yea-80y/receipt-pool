@@ -1310,17 +1310,18 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
 - **Bound entries.** Every batch of either set that a read of the poster shows in a block (finalised, safe or
   latest) is journaled with its 4,000 bytes. Each of its places not yet final is bound to those bytes until a batch
   carrying it is final: a reorg that takes the batch out of the chain takes it from no one who kept the block, so a
-  bound entry goes out in no other payload, also one handed in later. While the batch stands in a block at the
-  poster's latest read, its own landing carries the entry and nothing more is sent. Once it stands in none, a poster
-  of either set holding an entry bound to it posts those same bytes again under its own key in its next base slot (a
-  batch of its own set goes out again as itself instead); in the stream twice, the bytes count once (an entry that
-  applied moved its ticket's awaited tags on, §6.5; a slot's first claim wins, §6.6). Its own set may be dead, or
-  may never have seen it. Batches of any other key are not read for this and settle nothing: a copy of a waiting
-  entry in a stranger's batch never makes the posters drop it. Before any batch carries entries, the poster has
-  read every batch of both sets up to the latest block both operators show, through their own records (`headsOf`,
-  `ownRecords`), each with its payload; while a payload is missing, a batch carries filler only. Every batch the
-  other set could land in the window before is timed before that block, so its entries are dropped. Queue length and
-  landing position are never reported.
+  bound entry goes out in no other payload, also one handed in later. A place of a batch of the poster's own that it
+  will never send again (retired: no real entry of it still waiting) is dropped when handed in, since nothing else
+  could carry it. While the batch stands in a block at the poster's latest read, its own landing carries the entry and
+  nothing more is sent. Once it stands in none, a poster of either set holding an entry bound to it posts those same
+  bytes again under its own key in its next base slot (a batch of its own set goes out again as itself instead); in
+  the stream twice, the bytes count once (an entry that applied moved its ticket's awaited tags on, §6.5; a slot's
+  first claim wins, §6.6). Its own set may be dead, or may never have seen it. Batches of any other key are not read
+  for this and settle nothing: a copy of a waiting entry in a stranger's batch never makes the posters drop it. Before
+  any batch carries entries, the poster has read every batch of both sets up to the latest block both operators show,
+  through their own records (`headsOf`, `ownRecords`), each with its payload; while a payload is missing, a batch
+  carries filler only. Every batch the other set could land in the window before is timed before that block, so its
+  entries are dropped. Queue length and landing position are never reported.
   An entry its sender also posts by another route can show twice. A holder who posts a move themselves and also
   hands it in shows which of the posters' places matched: only the holder can cause it, and a device that posts for
   itself does not also hand the entry in. After an outage of both posters in which the organiser posted waiting

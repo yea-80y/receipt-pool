@@ -474,6 +474,24 @@ test("our batch a read showed in a block at the safe block alone, landed by a th
   assert.deepEqual((await p.engine.tick()).resigned, [x!.root], "out again as the same bytes");
 });
 
+test("a place of a batch of ours, public and retired, handed in later is a duplicate: bound to bytes we never send again, it would wait for good", async () => {
+  const p = await setup(1);
+  await p.engine.tick(); // nothing queued: filler only
+  const [x] = p.store.openBatches();
+  p.chain.mine();
+  p.advance(1);
+  await p.engine.tick();
+  assert.equal(x!.public, true);
+  // A reorg drops it; dead at a safe block past its deadline with no entry waiting: retired.
+  p.chain.reorg(1);
+  p.at(0, 305);
+  p.chain.makeSafe();
+  assert.deepEqual((await p.engine.tick()).retired, [x!.root]);
+  // Whoever saw it hands one of its places in.
+  assert.equal(p.store.add(entryAt(fromHex(x!.payload), 5), "open", p.clock.t), "duplicate");
+  assert.equal(p.store.queued().length, 0);
+});
+
 test("a receipt or nonce read that fails takes nothing apart that tick, and says so", async () => {
   for (const fault of ["receipts", "nonce"] as const) {
     const p = await setup(1, { otherKeys: [OTHER_HEX] });

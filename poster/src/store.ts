@@ -97,8 +97,9 @@ type Rec =
   | { t: "booking"; id: string; start: number; count: number; till: Hex; at: number };
 
 /**
- * duplicate: these bytes are waiting. in-stream: these bytes are final in the stream. tag-waiting: this till has
- * another entry waiting at this tag. tag-full: an open entry at a tag MAX_OPEN_PER_TAG entries are waiting at.
+ * duplicate: these bytes are waiting, or are a place of a batch of ours. in-stream: these bytes are final in the
+ * stream. tag-waiting: this till has another entry waiting at this tag. tag-full: an open entry at a tag
+ * MAX_OPEN_PER_TAG entries are waiting at.
  */
 export type AddResult = "stored" | "duplicate" | "in-stream" | "tag-waiting" | "tag-full";
 
@@ -368,7 +369,10 @@ export class Store {
   add(entry: Bytes, source: Source, at: number): AddResult {
     if (entry.length !== 160) throw new Error("an entry is 160 bytes");
     const hex = toHex(entry) as Hex;
-    if (this.entries.has(hex) || this.openIds.has(entryId(entry))) return "duplicate";
+    // A place of a batch of ours no longer open is bound to its public bytes, which we never send again: it would wait
+    // for good.
+    const bound = this.boundTo.get(entryId(entry));
+    if (this.entries.has(hex) || this.openIds.has(entryId(entry)) || (bound !== undefined && this.batches.has(bound))) return "duplicate";
     if (this.finalIds.has(entryId(entry))) return "in-stream";
     const waiting = this.byTag.get(tagOf(entry));
     if (waiting) {
