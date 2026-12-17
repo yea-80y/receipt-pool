@@ -43,6 +43,14 @@ const jobs = Math.max(1, Number(opt("jobs", String(Math.min(8, availableParallel
 const given = opt("out", "");
 const out = given || mkdtempSync(join(tmpdir(), "receipt-pool-diff-v2-"));
 mkdirSync(out, { recursive: true });
+/** Set once `out` holds a difference: a saved input, or what the readers were given and answered in a run that differed. */
+let keep = false;
+// A folder of our own making goes on every way out, an uncaught throw included, unless it holds a difference: every
+// run makes one, and they filled the disk.
+process.on("exit", () => {
+  if (keep) console.log(`what the readers were given and answered is kept in ${out}`);
+  else if (!given) rmSync(out, { recursive: true, force: true });
+});
 
 type Stats = Record<string, number>;
 
@@ -421,6 +429,7 @@ if (differing.length) {
   const py = (await pythonRead([small])).outputs[0]!;
   const file = join(out, `diff-${names[k]!.replace(/\//g, "-")}.json`);
   writeFileSync(file, stringify({ name: names[k]!, input: small, typescript: ts, python: py, original: inputs[k]! }));
+  keep = true;
   console.log(`smallest input that still differs (${names[k]}), saved to ${file}:`);
   console.log(stringify({ input: small, typescript: ts, python: py }));
 }
@@ -525,7 +534,5 @@ for (const o of ["accepted", "contradiction", "not-resumable", "refused"]) count
 bars.push(["resume.checkpoints", 150], ...["accepted", "contradiction", "not-resumable", "refused"].map((o): [string, number] => [`resume.edited.${o}`, 5]));
 const short = streams >= 300 ? bars.filter(([k, n]) => (counts[k] ?? 0) < n) : [];
 for (const [k, n] of short) console.log(`BELOW THE BAR: ${k} is ${counts[k] ?? 0}, needs ${n}`);
-// A folder of our own making goes once it holds nothing to look at: every run makes one, and they filled the disk.
-if (differing.length) console.log(`what the readers were given and answered is kept in ${out}`);
-else if (!given) rmSync(out, { recursive: true, force: true });
+keep ||= differing.length > 0;
 process.exit(differing.length || short.length ? 1 : 0);

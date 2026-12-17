@@ -27,6 +27,14 @@ const seed = Number(opt("seed", "1"));
 const python = opt("python", "python3");
 const given = opt("out", "");
 const out = given || mkdtempSync(join(tmpdir(), "receipt-pool-diff-"));
+/** Set once a difference is saved in `out`. */
+let keep = false;
+// A folder of our own making goes on every way out, an early exit or an uncaught throw included, unless it holds a
+// saved difference: every run makes one, and they filled the disk.
+process.on("exit", () => {
+  if (keep) console.log(`what the readers were given and answered is kept in ${out}`);
+  else if (!given) rmSync(out, { recursive: true, force: true });
+});
 
 const names: string[] = [];
 const inputs: J[] = [];
@@ -69,10 +77,8 @@ for (let k = 0; k < streams; k++) {
   diffs++;
   const file = join(out, `diff-${names[k]!.replace(/\//g, "-")}.json`);
   writeFileSync(file, stringify({ name: names[k]!, input: inputs[k]!, typescript: expected[k]!, python: actual[k] ?? null }));
+  keep = true;
   console.log(`DIFF ${names[k]} -> ${file}`);
 }
 console.log(diffs ? `${diffs} stream(s) differ` : "the two readers agree on every stream");
-// A folder of our own making goes once it holds nothing to look at: every run makes one, and they filled the disk.
-if (diffs) console.log(`what the readers were given and answered is kept in ${out}`);
-else if (!given) rmSync(out, { recursive: true, force: true });
 process.exit(diffs ? 1 : 0);

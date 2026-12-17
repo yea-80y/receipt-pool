@@ -73,6 +73,31 @@ test("a run leaves no folder of its own behind unless it found a difference: the
   }
 });
 
+test("a run that stops early or throws leaves no folder of its own behind either", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rp-diff-tmp-"));
+  try {
+    const ours = () => readdirSync(tmp).filter((n) => n.startsWith("receipt-pool-diff-"));
+    const ways: [string, string[], string][] = [
+      ["scripts/differential.ts", ["--python", "false"], "the Python reader fails: it exits 2"],
+      ["scripts/differential.ts", ["--python", "true"], "the Python reader writes nothing: an uncaught throw"],
+      ["scripts/differential-v2.ts", ["--python", "false"], "the Python reader fails: an uncaught rejection"],
+      ["scripts/differential-v2.ts", ["--load", join(tmp, "absent.json")], "a file it cannot read: an uncaught throw"],
+    ];
+    const left: string[] = [];
+    for (const [script, args, how] of ways) {
+      const r = spawnSync(process.execPath, ["--import", "tsx", script, "--streams", "2", ...args], { cwd: ROOT, encoding: "utf8", env: { ...process.env, TMPDIR: tmp } });
+      assert.notEqual(r.status, 0, `${script}, ${how}: ${r.stdout}${r.stderr}`);
+      for (const name of ours()) {
+        left.push(`${script}, ${how}`);
+        rmSync(join(tmp, name), { recursive: true, force: true });
+      }
+    }
+    assert.deepEqual(left, [], "each run's folder is gone");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("both readers agree on random streams", { skip: !python && "python3 not found" }, () => {
   assert.ok(existsSync(join(ROOT, "py", "read.py")));
   const r = spawnSync(process.execPath, ["--import", "tsx", "scripts/differential.ts", "--streams", "60", "--seed", "7"], {
