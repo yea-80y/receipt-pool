@@ -125,7 +125,10 @@ test("the send operator's answers: each txpool method on its own shows a pool un
 });
 
 /** A local JSON-RPC operator: answers each method from `answers` (an object to spread into the reply), records each call. */
-async function operator(answers: Map<string, object>) {
+/** An answer by method: the same for every call, or one per call's params. */
+type Answer = object | ((params: unknown[]) => object);
+
+async function operator(answers: Map<string, Answer>) {
   const calls: { method: string; params: unknown[] }[] = [];
   const server = createServer((req, res) => {
     let body = "";
@@ -134,7 +137,11 @@ async function operator(answers: Map<string, object>) {
       const all = JSON.parse(body) as { id: number; method: string; params: unknown[] }[];
       calls.push(...all.map((m) => ({ method: m.method, params: m.params })));
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify(all.map((m) => ({ jsonrpc: "2.0", id: m.id, ...(answers.get(m.method) ?? { error: { code: -32601, message: "no such method" } }) }))));
+      const answer = (m: { method: string; params: unknown[] }) => {
+        const a = answers.get(m.method) ?? { error: { code: -32601, message: "no such method" } };
+        return typeof a === "function" ? a(m.params) : a;
+      };
+      res.end(JSON.stringify(all.map((m) => ({ jsonrpc: "2.0", id: m.id, ...answer(m) }))));
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -183,10 +190,14 @@ test("a receipt for any of a batch's transactions from either reading operator m
     const receipt = { result: { status: "0x0", blockNumber: "0x7" } };
     const none = { result: null };
     const silent = { error: { code: -32000, message: "unavailable" } };
-    const cases: [object, object, boolean | "throws"][] = [
+    /** A receipt for the second transaction alone. */
+    const second = (params: unknown[]) => (params[0] === hashes[1] ? receipt : none);
+    const cases: [Answer, Answer, boolean | "throws"][] = [
       [none, none, false],
       [receipt, none, true],
       [none, receipt, true],
+      [second, none, true],
+      [none, second, true],
       [receipt, silent, true],
       [silent, receipt, true],
       [none, silent, "throws"],
@@ -206,7 +217,12 @@ test("a receipt for any of a batch's transactions from either reading operator m
   }
 });
 
-test("our own post landed its batch only on a receipt with status 1 from either reading operator; a refused one is not", async () => {
+// The two receipt reads fail in opposite directions. `mined` keeps a dead batch whole (public): a wrong "mined" only
+// costs taking apart, so either operator's receipt is enough. `landedOwn` frees a key at an unsafe block: a wrong
+// "landed" (one operator on a branch a reorg drops, against the other's refusal or silence) lets the next post be mined
+// where the batch no longer is, refused BadSeq. So it takes both operators' status 1 for the same post, and anything
+// else waits for the safe block; no answer from either is a failed read, reported by the tick, that frees nothing.
+test("our own post landed its batch only when both reading operators hold a receipt with status 1 for the same post; anything else waits, no answer throws", async () => {
   const a = await operator(new Map());
   const b = await operator(new Map());
   const send = await operator(new Map());
@@ -217,28 +233,75 @@ test("our own post landed its batch only on a receipt with status 1 from either 
     const refused = { result: { status: "0x0", blockNumber: "0x7" } };
     const none = { result: null };
     const silent = { error: { code: -32000, message: "unavailable" } };
-    const cases: [object, object, boolean | "throws"][] = [
+    /** Landed for one of the two posts only, none for the other. */
+    const onlyPost = (k: number) => (params: unknown[]) => (params[0] === hashes[k] ? landed : none);
+    const cases: [Answer, Answer, boolean | "throws"][] = [
+      [landed, landed, true],
+      [onlyPost(1), onlyPost(1), true],
       [none, none, false],
       [refused, refused, false],
-      [landed, none, true],
-      [none, landed, true],
-      [refused, landed, true],
-      [landed, silent, true],
-      [silent, landed, true],
+      [landed, none, false],
+      [none, landed, false],
+      [refused, landed, false],
+      [landed, refused, false],
+      [onlyPost(0), onlyPost(1), false],
+      [landed, silent, "throws"],
+      [silent, landed, "throws"],
       [refused, silent, "throws"],
       [silent, none, "throws"],
       [silent, silent, "throws"],
     ];
-    for (const [x, y, want] of cases) {
+    for (const [i, [x, y, want]] of cases.entries()) {
       a.answers.set("eth_getTransactionReceipt", x);
       b.answers.set("eth_getTransactionReceipt", y);
-      if (want === "throws") await assert.rejects(chain.landedOwn(hashes), JSON.stringify([x, y]));
-      else assert.equal(await chain.landedOwn(hashes), want, JSON.stringify([x, y]));
+      if (want === "throws") await assert.rejects(chain.landedOwn(hashes), `case ${i}`);
+      else assert.equal(await chain.landedOwn(hashes), want, `case ${i}`);
     }
     for (const op of [a, b]) assert.deepEqual(op.calls.slice(-2), hashes.map((h) => ({ method: "eth_getTransactionReceipt", params: [h] })), "every hash, of both");
     assert.equal(send.calls.length, 0);
   } finally {
     for (const op of [a, b, send]) op.close();
+  }
+});
+
+// The clock's step stops sending a key's cancels at the first answer that is not null: an operator's word for a
+// transaction it already holds must come back null, or a pooled cancel would stop every lower one.
+test("a broadcast is null when the send operator takes it or already holds it; any other answer comes back as said, \"nonce too low\" included", async () => {
+  const send = await operator(new Map());
+  try {
+    const chain = new RpcChain({ ...CFG, sendUrl: send.url }, { poster: POSTER, gas: GAS });
+    const raw = `0x02${"ab".repeat(40)}` as Hex;
+    const refused = (message: string) => ({ error: { code: -32000, message } });
+    const cases: [object, RegExp | null][] = [
+      [{ result: `0x${"cd".repeat(32)}` }, null],
+      [refused("already known"), null],
+      [refused("ALREADY KNOWN"), null],
+      [refused("known transaction: 0x1234"), null],
+      [refused("nonce too low: next nonce 5, tx nonce 3"), /nonce too low/],
+      [refused("replacement transaction underpriced"), /underpriced/],
+      [refused("transaction pool is full"), /pool is full/],
+      [{}, /no result/],
+    ];
+    for (const [answer, want] of cases) {
+      send.answers.set("eth_sendRawTransaction", answer);
+      const got = await chain.broadcast(raw);
+      if (want === null) assert.equal(got, null, JSON.stringify(answer));
+      else assert.match(got ?? "null", want, JSON.stringify(answer));
+    }
+    // A public Base Sepolia send operator's own words, as a test-network run recorded them: a duplicate, an
+    // underpriced replacement, a spent nonce. Every word but the first comes back as said, after the method's name.
+    const recorded: [string, string | null][] = [
+      ["already known", null],
+      ["replacement transaction underpriced", "eth_sendRawTransaction: replacement transaction underpriced"],
+      ["nonce too low: next nonce 17, tx nonce 16", "eth_sendRawTransaction: nonce too low: next nonce 17, tx nonce 16"],
+    ];
+    for (const [message, want] of recorded) {
+      send.answers.set("eth_sendRawTransaction", refused(message));
+      assert.equal(await chain.broadcast(raw), want, message);
+    }
+    assert.deepEqual(send.calls.at(-1), { method: "eth_sendRawTransaction", params: [raw] });
+  } finally {
+    send.close();
   }
 });
 

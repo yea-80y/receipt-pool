@@ -54,6 +54,8 @@ interface FileConfig {
   marginSeconds: number;
   /** Nothing sent unless the machine's clock is within this of the latest block's time (default 10). */
   freshnessSeconds?: number;
+  /** The chain's block time (default 2, Base's): the clock's distance from the chain alarms past (margin - this) / 2, or the freshness limit if lower. */
+  blockSeconds?: number;
   /** A pending post is raised 25% after this long, twice at most (default 6). */
   stuckSeconds?: number;
   /** A pending post is simulated and sent again this often (default 30); a cancel goes again every tick. */
@@ -85,6 +87,7 @@ async function main() {
     gasLimit: BigInt(c.gasLimit ?? "250000"),
     marginSeconds: c.marginSeconds,
     freshnessSeconds: c.freshnessSeconds ?? SEND_DEFAULTS.freshnessSeconds,
+    blockSeconds: c.blockSeconds ?? SEND_DEFAULTS.blockSeconds,
     stuckSeconds: c.stuckSeconds ?? SEND_DEFAULTS.stuckSeconds,
     resendSeconds: c.resendSeconds ?? SEND_DEFAULTS.resendSeconds,
     role: c.mode === "standby" ? "standby" : "main",

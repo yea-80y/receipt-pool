@@ -93,11 +93,14 @@ type Rec =
   | { t: "public"; root: Hex }
   | { t: "apart"; root: Hex }
   | { t: "fin"; poster: Hex; index: number; root: Hex; ids: Hex[]; count: number; fp: Hex; block: string; time: string; at: string }
+  // No payload for a batch of ours: its freeze record holds the bytes.
+  | { t: "bind"; root: Hex; payload?: Hex }
   | { t: "booking"; id: string; start: number; count: number; till: Hex; at: number };
 
 /**
- * duplicate: these bytes are waiting. in-stream: these bytes are final in the stream. tag-waiting: this till has
- * another entry waiting at this tag. tag-full: an open entry at a tag MAX_OPEN_PER_TAG entries are waiting at.
+ * duplicate: these bytes are waiting, or are a place of a batch of ours. in-stream: these bytes are final in the
+ * stream. tag-waiting: this till has another entry waiting at this tag. tag-full: an open entry at a tag
+ * MAX_OPEN_PER_TAG entries are waiting at.
  */
 export type AddResult = "stored" | "duplicate" | "in-stream" | "tag-waiting" | "tag-full";
 
@@ -149,6 +152,13 @@ export class Store {
    * counts. A batch of any other key is never taken in: a stranger's copy of a waiting entry settles nothing (D19).
    */
   readonly finalIds = new Set<Hex>();
+  /**
+   * Batches of either poster set a read showed in a block, not yet final, with their bytes. A block replaced later takes
+   * back nothing: whoever kept it can set those bytes beside any other payload, so each id of their places not yet
+   * final stays bound to them (`boundTo`, the first such batch) and goes out in no other payload.
+   */
+  readonly bindings = new Map<Hex, { payload: Hex; ids: Hex[] }>();
+  private readonly boundTo = new Map<Hex, Hex>();
   readonly batches = new Map<Hex, OurBatch>();
   /** Per poster key, its attempts in gas-nonce order: one nonce, one attempt. */
   private readonly lanes = new Map<number, Attempt[]>();
@@ -234,7 +244,8 @@ export class Store {
         return;
       }
       case "freeze": {
-        this.batches.set(r.root, { root: r.root, slot: r.slot, payload: r.payload, entries: r.entries, key: r.key, at: r.at, attempts: [], dead: 0, elsewhere: null, public: false, outcome: "open" });
+        // Bytes already bound were in a block: a batch of them is public from the start.
+        this.batches.set(r.root, { root: r.root, slot: r.slot, payload: r.payload, entries: r.entries, key: r.key, at: r.at, attempts: [], dead: 0, elsewhere: null, public: this.bindings.has(r.root), outcome: "open" });
         for (const id of placeIds(r.payload)) this.openIds.set(id, r.root);
         this.placedSlots.add(r.slot);
         const bid = bookingOf(r.slot);
@@ -309,7 +320,13 @@ export class Store {
         for (const id of r.ids) {
           const e = this.byId.get(id);
           if (e) this.forget(e);
+          const bound = this.boundTo.get(id);
+          if (bound === undefined) continue;
+          this.boundTo.delete(id);
+          const b = this.bindings.get(bound);
+          if (b && !b.ids.some((x) => this.boundTo.get(x) === bound)) this.bindings.delete(bound);
         }
+        this.bindings.delete(r.root);
         const f = this.finals.get(r.poster) ?? { count: 0, fingerprint: toHex(OWN_START.fingerprint) as Hex, last: -1, times: [] };
         f.count = r.count;
         f.fingerprint = r.fp;
@@ -323,6 +340,15 @@ export class Store {
       case "booking":
         this.bookings.push({ id: r.id, start: r.start, count: r.count, till: r.till });
         return;
+      case "bind": {
+        const payload = r.payload ?? this.batches.get(r.root)?.payload;
+        if (payload === undefined) throw new Error(`journal: batch ${r.root} bound without its bytes, and not one of ours`);
+        const ids = placeIds(payload).filter((id) => !this.finalIds.has(id));
+        if (ids.length === 0) return;
+        this.bindings.set(r.root, { payload, ids });
+        for (const id of ids) if (!this.boundTo.has(id)) this.boundTo.set(id, r.root);
+        return;
+      }
     }
   }
 
@@ -346,7 +372,10 @@ export class Store {
   add(entry: Bytes, source: Source, at: number): AddResult {
     if (entry.length !== 160) throw new Error("an entry is 160 bytes");
     const hex = toHex(entry) as Hex;
-    if (this.entries.has(hex) || this.openIds.has(entryId(entry))) return "duplicate";
+    // A place of a batch of ours no longer open is bound to its public bytes, which we never send again: it would wait
+    // for good.
+    const bound = this.boundTo.get(entryId(entry));
+    if (this.entries.has(hex) || this.openIds.has(entryId(entry)) || (bound !== undefined && this.batches.has(bound))) return "duplicate";
     if (this.finalIds.has(entryId(entry))) return "in-stream";
     const waiting = this.byTag.get(tagOf(entry));
     if (waiting) {
@@ -400,6 +429,17 @@ export class Store {
   /** The batch's bytes were in a block: public for good. */
   public(root: Hex): void {
     this.write({ t: "public", root });
+  }
+
+  /** A batch of either poster set a read showed in a block, with its bytes, unless held already or every place final. */
+  bind(root: Hex, payload: Hex): void {
+    if (this.bindings.has(root) || placeIds(payload).every((id) => this.finalIds.has(id))) return;
+    this.write(this.batches.has(root) ? { t: "bind", root } : { t: "bind", root, payload });
+  }
+
+  /** The batch whose bytes this id is bound to, if any. */
+  boundRoot(id: Hex): Hex | null {
+    return this.boundTo.get(id) ?? null;
   }
 
   /** Takes a dead batch apart: its entries still waiting go back to the queue. */

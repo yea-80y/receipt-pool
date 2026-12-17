@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, appendFileSync, readFileSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { buildBatch, entryAt, equal, toHex, type Bytes } from "../../src/index.ts";
+import { buildBatch, chunkAddress, entryAt, equal, fromHex, keccak256, toHex, type Bytes } from "../../src/index.ts";
 import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, raise, type EngineConfig } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store, type FinalBatch } from "../src/store.ts";
@@ -595,6 +595,249 @@ test("an entry the other set's batch carries waits for it: gone when that batch 
   chain.finalise();
   await engine.tick();
   assert.equal(store.add(g, TILL, T0), "in-stream");
+});
+
+/** The other set's batch carrying `e` at place 3, and whether a landed batch carries `e` anywhere. */
+const otherCarrying = (e: Bytes) => buildBatch(Array.from({ length: 25 }, (_, k) => (k === 3 ? e : new Uint8Array(randomBytes(160)))));
+const carries = (payload: Bytes, e: Bytes) => Array.from({ length: 25 }, (_, k) => k).some((k) => equal(entryAt(payload, k), e));
+const OURS = new Set(Array.from({ length: 4 }, (_, k) => toHex(posterAddress(k))));
+
+/**
+ * The other set's batch carrying an entry lands and our read shows it; then it leaves the chain. `restart` reopens our
+ * journal in between; `late` hands the entry in only after it left. Returns every landed batch that carries the entry.
+ */
+async function boundAway(how: { restart?: boolean; late?: boolean }) {
+  const s = await setup(4, SIDES);
+  s.chain.autoSafe = true;
+  const e = entry();
+  if (!how.late) s.store.add(e, TILL, T0);
+  const x = otherCarrying(e);
+  s.chain.external(x, OTHER_SET);
+  assert.equal((await s.engine.tick()).held, how.late ? 0 : 1, "held while it stands");
+  s.chain.mine();
+  let store = s.store;
+  let engine = s.engine;
+  if (how.restart) {
+    store.close();
+    store = Store.open(s.dir);
+    engine = new Engine(store, s.chain, SIDES, () => s.clock.t);
+    await engine.init();
+  }
+  // A reorg takes it out of the chain: whoever kept the replaced block keeps its bytes.
+  s.chain.landed.splice(s.chain.landed.findIndex((b) => equal(b.root, chunkAddress(x))), 1);
+  if (how.late) assert.equal(store.add(e, TILL, s.clock.t), "stored");
+  s.advance(W);
+  await engine.tick();
+  assert.equal(store.batches.get(toHex(chunkAddress(x)) as `0x${string}`)?.public, true, "our copy of those bytes is public from its freeze");
+  s.chain.mine();
+  s.chain.finalise();
+  await engine.tick();
+  return { root: toHex(chunkAddress(x)), carriers: s.chain.landed.filter((b) => carries(b.payload, e)), store };
+}
+
+test("an entry a read showed in the other set's batch stays bound to those bytes: reorged away, it goes out again in them alone, under our key", async () => {
+  for (const how of [{}, { restart: true }, { late: true }]) {
+    const { root, carriers, store } = await boundAway(how);
+    assert.deepEqual(
+      carriers.map((b) => [toHex(b.root), OURS.has(toHex(b.poster))]),
+      [[root, true]],
+      `${JSON.stringify(how)}: those bytes again, never a new payload`,
+    );
+    assert.deepEqual([store.entries.size, store.bindings.size], [0, 0], "final, gone from the queue, and every binding ended");
+  }
+});
+
+test("while a bound batch stands in no block, a booked slot due meanwhile places a new payload without the bound entry; the next base slot carries those bytes", async () => {
+  const s = await setup(4, SIDES);
+  s.chain.autoSafe = true;
+  const e = entry();
+  const f = entry();
+  s.store.add(e, TILL, T0);
+  // Due 100 s into window 1006, after that window's base batch.
+  s.store.addBooking(book(Math.floor(T0 / 1000), 1006 * W + 100, 18) as Booking, T0);
+  const x = otherCarrying(e);
+  s.chain.external(x, OTHER_SET);
+  await s.engine.tick(); // window 1000's base batch; e held for x
+  s.chain.mine();
+  s.at(6, 1);
+  assert.deepEqual((await s.engine.tick()).posted, ["w:1006"], "x still stands: e held");
+  s.chain.mine();
+  s.chain.landed.splice(s.chain.landed.findIndex((b) => equal(b.root, chunkAddress(x))), 1);
+  s.store.add(f, TILL, s.clock.t);
+  s.at(6, 100);
+  const r = await s.engine.tick();
+  assert.equal(r.posted.length, 1, "the booked item");
+  const booked = s.store.batches.get(s.store.openBatches().find((y) => y.slot === r.posted[0])!.root)!;
+  assert.notEqual(booked.root, toHex(chunkAddress(x)), "a booked slot never carries bound bytes");
+  assert.equal(carries(fromHex(booked.payload), e), false, "nor the bound entry in a new payload");
+  assert.equal(carries(fromHex(booked.payload), f), true);
+  s.chain.mine();
+  s.at(7, 1);
+  await s.engine.tick();
+  s.chain.mine();
+  assert.deepEqual(
+    s.chain.landed.filter((b) => carries(b.payload, e)).map((b) => [toHex(b.root), OURS.has(toHex(b.poster))]),
+    [[toHex(chunkAddress(x)), true]],
+  );
+});
+
+test("a bound batch out of the chain is not sent again while another batch carrying its entry stands: that one may yet be final", async () => {
+  const s = await setup(4, SIDES);
+  s.chain.autoSafe = true;
+  const e = entry();
+  s.store.add(e, TILL, T0);
+  const w = otherCarrying(e);
+  s.chain.external(w, OTHER_SET);
+  await s.engine.tick();
+  s.chain.mine();
+  // A reorg takes W out; the other set, which never saw it in a block, sends the entry in other bytes.
+  s.chain.landed.splice(s.chain.landed.findIndex((b) => equal(b.root, chunkAddress(w))), 1);
+  const x = otherCarrying(e);
+  s.chain.external(x, OTHER_SET);
+  s.advance(W);
+  await s.engine.tick();
+  s.chain.mine();
+  assert.deepEqual(
+    s.chain.landed.filter((b) => carries(b.payload, e)).map((b) => toHex(b.root)),
+    [toHex(chunkAddress(x))],
+    "W's bytes wait: X carries the entry",
+  );
+  s.chain.finalise();
+  s.advance(W);
+  await s.engine.tick();
+  s.chain.mine();
+  assert.equal(occurrences(s.chain, e), 1, "final in X: never sent again");
+  assert.equal(s.store.entries.size, 0);
+});
+
+test("a bound batch out of the chain waits while a batch a read shows has no payload from any source: that one may carry its entry", async () => {
+  const s = await setup(4, SIDES);
+  s.chain.autoSafe = true;
+  const e = entry();
+  s.store.add(e, TILL, T0);
+  const w = otherCarrying(e);
+  s.chain.external(w, OTHER_SET);
+  await s.engine.tick();
+  s.chain.mine();
+  s.chain.landed.splice(s.chain.landed.findIndex((b) => equal(b.root, chunkAddress(w))), 1);
+  const u = otherCarrying(entry());
+  s.chain.external(u, OTHER_SET);
+  s.chain.hidden.add(toHex(chunkAddress(u)) as `0x${string}`);
+  s.advance(W);
+  const r = await s.engine.tick();
+  assert.equal(r.filler, true);
+  s.chain.mine();
+  assert.equal(occurrences(s.chain, e), 0, "W's bytes wait");
+  // U's payload known, and not carrying the entry: W's bytes go out.
+  s.chain.hidden.clear();
+  s.advance(W);
+  await s.engine.tick();
+  s.chain.mine();
+  assert.deepEqual(
+    s.chain.landed.filter((b) => carries(b.payload, e)).map((b) => [toHex(b.root), OURS.has(toHex(b.poster))]),
+    [[toHex(chunkAddress(w)), true]],
+  );
+});
+
+test("a bound batch carrying nothing we hold is never posted by us: its bytes again would carry nothing of ours", async () => {
+  const s = await setup(4, SIDES);
+  s.chain.autoSafe = true;
+  const x = otherCarrying(entry());
+  s.chain.external(x, OTHER_SET);
+  await s.engine.tick();
+  s.chain.mine();
+  assert.equal(s.store.bindings.has(toHex(chunkAddress(x)) as `0x${string}`), true);
+  s.chain.landed.splice(s.chain.landed.findIndex((b) => equal(b.root, chunkAddress(x))), 1);
+  s.advance(W);
+  await s.engine.tick();
+  s.chain.mine();
+  assert.equal(s.chain.landed.some((b) => equal(b.root, chunkAddress(x))), false);
+});
+
+test("a bound batch that still stands is never posted again: its own set's landing carries the entry, and the binding ends when it is final", async () => {
+  const { chain, store, engine, advance } = await setup(4, SIDES);
+  chain.autoSafe = true;
+  const e = entry();
+  store.add(e, TILL, T0);
+  const x = otherCarrying(e);
+  chain.external(x, OTHER_SET);
+  for (let w = 0; w < 3; w++) {
+    await engine.tick();
+    chain.mine();
+    advance(W);
+  }
+  assert.equal(chain.landed.filter((b) => equal(b.root, chunkAddress(x))).length, 1, "no copy while it stands");
+  assert.equal(occurrences(chain, e), 1);
+  assert.equal(store.bindings.has(toHex(chunkAddress(x)) as `0x${string}`), true);
+  chain.finalise();
+  await engine.tick();
+  assert.deepEqual([store.entries.size, store.bindings.size], [0, 0]);
+});
+
+test("a binding of our own batch is journaled without its bytes, which its freeze record holds: after a restart it binds the same", async () => {
+  const s = await setup(1, SIDES);
+  const e = entry();
+  s.store.add(e, TILL, T0);
+  const theirs = otherCarrying(entry());
+  s.chain.external(theirs, OTHER_SET);
+  await s.engine.tick();
+  s.chain.mine();
+  s.advance(1);
+  await s.engine.tick();
+  const [ours] = s.store.openBatches();
+  const binds = readFileSync(join(s.dir, "journal"), "utf8")
+    .split("\n")
+    .filter((l) => l.includes('"t":"bind"'))
+    .map((l) => JSON.parse(l) as { root: string; payload?: string });
+  assert.deepEqual(
+    binds.map((b) => [b.root, b.payload]),
+    [
+      [toHex(chunkAddress(theirs)), toHex(theirs)],
+      [ours!.root, undefined],
+    ],
+  );
+  s.store.close();
+  const store = Store.open(s.dir);
+  assert.deepEqual(store.bindings.get(ours!.root)?.payload, ours!.payload);
+  assert.equal(store.boundRoot(toHex(keccak256(e)) as `0x${string}`), ours!.root, "its entry bound to it");
+  store.close();
+});
+
+test("a full batch of the other set replaced by one with the same entries in another order: both bindings end when the second is final, and a final place is never bound again", async () => {
+  const s = await setup(1, SIDES);
+  s.chain.autoSafe = true;
+  const es = Array.from({ length: 25 }, entry);
+  const id = (e: Bytes) => toHex(keccak256(e)) as `0x${string}`;
+  const w = buildBatch(es);
+  const x = buildBatch([...es].reverse());
+  const wRoot = toHex(chunkAddress(w)) as `0x${string}`;
+  const xRoot = toHex(chunkAddress(x)) as `0x${string}`;
+  s.chain.external(w, OTHER_SET);
+  await s.engine.tick();
+  assert.equal(s.store.boundRoot(id(es[0]!)), wRoot);
+  // A reorg takes it out; the replacement carries every one of its entries, so none is bound to the replacement.
+  s.chain.landed.splice(s.chain.landed.findIndex((b) => equal(b.root, chunkAddress(w))), 1);
+  s.chain.external(x, OTHER_SET);
+  s.advance(1);
+  await s.engine.tick();
+  assert.deepEqual([s.store.bindings.has(wRoot), s.store.bindings.has(xRoot), s.store.boundRoot(id(es[0]!))], [true, true, wRoot]);
+  s.chain.finalise();
+  s.advance(1);
+  await s.engine.tick();
+  assert.equal(s.store.bindings.size, 0, "every place final: neither binding is left");
+  assert.equal(s.store.boundRoot(id(es[0]!)), null);
+  // W's bytes again, every place final, and a batch carrying one final entry among its fillers.
+  const v = otherCarrying(es[0]!);
+  s.chain.external(w, OTHER_SET);
+  s.chain.external(v, OTHER_SET);
+  s.advance(1);
+  await s.engine.tick();
+  assert.equal(s.store.boundRoot(id(es[0]!)), null, "a final place is bound to nothing");
+  const binds = readFileSync(join(s.dir, "journal"), "utf8")
+    .split("\n")
+    .filter((l) => l.includes('"t":"bind"'))
+    .map((l) => (JSON.parse(l) as { root: string }).root);
+  assert.deepEqual(binds, [wRoot, xRoot, toHex(chunkAddress(v))], "W's bytes again bind nothing: no record");
 });
 
 test("a crash after signing: the journal holds the transaction, and a restart sends it", async () => {

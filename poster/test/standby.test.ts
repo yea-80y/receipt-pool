@@ -9,8 +9,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { entryAt, equal, toHex, type Bytes } from "../../src/index.ts";
-import { Engine, SEND_DEFAULTS, type EngineConfig, type TickReport } from "../src/engine.ts";
+import { entryAt, equal, fromHex, toHex, type Bytes } from "../../src/index.ts";
+import { SyncError } from "../../src/chain/index.ts";
+import { Engine, SEND_DEFAULTS, payloadIds, type ChainPort, type EngineConfig, type TickReport } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
 import { FakeChain, TILL, TILLS, type Landed } from "./fake-chain.ts";
@@ -33,11 +34,12 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-async function pair() {
+/** `mainVia` wraps the main's port: its own reading operators, say, apart from the standby's. */
+async function pair(mainVia: (port: ChainPort) => ChainPort = (port) => port) {
   const clock = { t: T0 };
   const chain = new FakeChain(7, () => clock.t);
   chain.autoSafe = true;
-  const mainPort = chain.view(0, 4);
+  const mainPort = mainVia(chain.view(0, 4));
   const standbyPort = chain.view(4, 3);
   const open = () => {
     const d = mkdtempSync(join(tmpdir(), "rp-standby-"));
@@ -187,6 +189,43 @@ test("the main back the next window drops the standby's entries: each lands once
   assert.equal(p.ms.entries.size, 0);
   assert.equal(p.ss.entries.size, 0);
   assert.deepEqual(p.chain.refused, [], "nothing of either set refused: not even an Expired post of the main's");
+});
+
+test("the main's reads fail past its margin and its one cancel is lost while the standby lands the window's entries: the cancel goes again every tick, so the main's post is never mined beside the standby's batch", async () => {
+  // The main's own reading operators stop answering (the standby reads through its own): no upkeep runs for it.
+  let blind = false;
+  const p = await pair((port) => ({ ...port, posters: (...a) => (blind ? Promise.reject(new SyncError("rpc", "the main's operators: no answer")) : port.posters(...a)) }));
+  const es = Array.from({ length: 5 }, entry);
+  for (const e of es) p.both(e);
+  // The main's posts stay in the pool, unmined (a price the base fee passed, a sequencer leaving them out).
+  for (const k of MAIN_KEYS) p.chain.censorKeys.add(k);
+  assert.deepEqual((await p.main.tick()).posted, ["w:1000"]);
+  const [x] = [...p.ms.batches.values()];
+  assert.equal(x!.attempts[0]!.deadline, BigInt(1000 * W + W / 2 - 1));
+  blind = true;
+  let once = true;
+  p.chain.lose = (tx) => (tx.kind === "cancel" && tx.key === 0 && once ? ((once = false), "connection reset") : null);
+  for (let s = 270; s <= 330; s += 5) {
+    p.clock.t = (1000 * W + s) * 1000;
+    await p.main.tick();
+    await p.standby.tick();
+    p.chain.mine();
+  }
+  const ys = p.byStandby();
+  assert.equal(ys.length, 1, "the standby took the window's second half");
+  for (const e of es) assert.equal(occurrences(p.chain, e), 1, "the main's entries, in the standby's batch");
+  // The main's post is let through, past its deadline.
+  p.chain.censorKeys.clear();
+  p.chain.mine();
+  // Refused, its calldata is public beside the standby's batch: the same entries at other places among other filler,
+  // so the places the two share are the real ones.
+  const xIds = new Set(payloadIds(fromHex(x!.payload)));
+  const shared = payloadIds(ys[0]!.payload).filter((id) => xIds.has(id)).length;
+  assert.deepEqual(
+    p.chain.refused.map((r) => [r.reason, r.key, r.root]),
+    [],
+    `the main's post refused while the standby's batch, sharing ${shared} of its places, landed: those places show as real`,
+  );
 });
 
 test("a main whose first-half batch landed takes the second half too, with deadline W + L - 1; one whose did not, does not", async () => {

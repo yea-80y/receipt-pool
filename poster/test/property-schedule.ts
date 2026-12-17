@@ -4,16 +4,26 @@
 // operators that disagree), late landings, restarts, a third party that lands any signed, unexpired Post the operator
 // was shown (most of all one the poster gave up on, and ahead of a post just sent at the same key and seq: a pool
 // watched, stronger than the private send a poster uses), simulations with no answer, strangers posting copies of
-// entries and of whole payloads, and filler places of shown batches handed to either set's open inbox. Tills hand
-// every entry to both sets; one booking keeps keys posting several batches a window. Judged from chain facts only,
+// entries and of whole payloads, and filler places of shown batches handed to either set's open inbox. Long spells
+// too: one set's reads, or both sets', failing for longer than the margin, with sends lost, pools dropping what they
+// hold, and posts left out of blocks. Tills hand every entry to both sets, but a till's link to the standby fails
+// for spells, so a standby batch can carry some of a main batch's entries and not all. One booking keeps keys posting
+// several batches a window. Two profiles: "fast", short windows and a safe block close behind the head; "base", the
+// real window and the safe and finalised blocks as far behind as Base's were measured. Judged from chain facts only,
 // never an engine's state (a tick that throws is no problem by itself):
 //   - within one set, no two DIFFERENT payloads the operator was ever shown share a place, unless the first was dead
 //     when the second was first shown (every deadline it was shown with before the safe block's time, its root not
 //     among its key's batches as of that block) and one of its ENTRIES (bytes a till handed in) had landed in another
 //     batch of either poster set as of that block;
-//   - no postFor of either set is ever mined refused, but for two kinds counted apart: our copy's BadSeq after the
-//     third party landed the same root first; a post expiring while its poster sent nothing from its cancel point on
-//     (down, or every tick's broadcasts lost);
+//   - of two DIFFERENT public payloads of either set sharing an entry, in either order, the set of the later one
+//     never placed it after a read of that set showed the earlier in a block, nor left its own post out once a read
+//     did (the cases its reads could not see are counted apart, below): a payload is public once it was in a block
+//     (landed, by us or a third party, or our own post mined and refused), the block kept or replaced, but for a
+//     refusal counted apart below;
+//   - no postFor of either set is ever mined refused, but for kinds counted apart: our copy's BadSeq after a third
+//     party landed the same signed Post (root, seq and deadline) in that block's chain; a post expiring while its
+//     set sent nothing for it from its cancel point on (down, or that broadcast lost each tick); a post a reorg put
+//     back past its cancel point, mined before its set's next tick sent anything for it (SPEC 5.1);
 //   - no window holds a batch of each set;
 //   - no entry twice in the batches of one set (nor, as the turns also give, a till's entry in the batches of the two);
 //   - no Post lands a place a batch of either set already carried, safe, when the operator first saw that Post;
@@ -31,7 +41,7 @@ import { Engine, payloadIds, type ChainPort, type EngineConfig, type LaneState, 
 import { DEFAULT_SCHEDULE, TILL_PLACES, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store, entryId } from "../src/store.ts";
 import { mainHeldTurn, windowOf, type Turn } from "../src/turn.ts";
-import { FakeChain, STRANGER, TILL, TILLS } from "./fake-chain.ts";
+import { FakeChain, STRANGER, TILL, TILLS, type Refused } from "./fake-chain.ts";
 
 type Hex = `0x${string}`;
 /**
@@ -41,18 +51,48 @@ type Hex = `0x${string}`;
 const BOOKED = 60;
 const MAIN_KEYS = 3;
 const STANDBY_KEYS = 2;
-const W = 120;
-const BASE: Omit<EngineConfig, "role" | "otherKeys"> = {
+/** A set's first key on the chain: its view's operators and keys start there. */
+const viewOf = (set: SetName) => (set === "main" ? 0 : MAIN_KEYS);
+const MARGIN = 30;
+const configFor = (W: number): Omit<EngineConfig, "role" | "otherKeys"> => ({
   // Above the fee ceiling a base batch every second window, so a dear spell does not empty a short schedule.
   schedule: { ...DEFAULT_SCHEDULE, windowSeconds: W, hourlyWindows: 2 },
   priorityFeeWei: 1_000_000n,
   gasLimit: 250_000n,
-  marginSeconds: 30,
+  marginSeconds: MARGIN,
   freshnessSeconds: 10,
   stuckSeconds: 6,
   resendSeconds: 8,
   tills: TILLS,
+});
+
+/**
+ * Base mainnet, read once a minute at two public operators from 2026-12-16 (341 reads): how far the agreed safe and
+ * finalised blocks (the lower of the two) trailed the agreed latest block, in seconds, at every fifth percentile.
+ * Safe: p50 82, p95 104, max 117. Finalised: p50 1,232, p95 1,553.
+ */
+const BASE_SAFE_LAG = [56, 64, 67, 69, 71, 73, 76, 77, 79, 81, 82, 85, 87, 89, 91, 93, 94, 97, 100, 104, 117];
+const BASE_FINAL_LAG = [861, 993, 1041, 1078, 1106, 1124, 1150, 1172, 1197, 1218, 1232, 1258, 1285, 1298, 1322, 1349, 1372, 1414, 1444, 1553, 2586];
+/** The table's value at quantile u (0..1), between its points. */
+const quantile = (table: readonly number[], u: number): number => {
+  const x = u * (table.length - 1);
+  const i = Math.min(table.length - 2, Math.floor(x));
+  return table[i]! + (table[i + 1]! - table[i]!) * (x - i);
 };
+
+export interface Options {
+  /**
+   * "fast" (the default): 120 s windows, the safe block 0-4 blocks behind the head on half the steps (6.4 s on
+   * average). "base": the real 600 s window, entries handed in a fifth as often a second, and the safe and finalised
+   * heads moving as Base's do: in jumps, each to a lag from the low tenth of the measured ones, the next jump once the
+   * lag reaches one from the high tenth, so the lag a read sees runs over the measured range.
+   */
+  profile?: "fast" | "base";
+  /** Set false: no read ever fails and no view goes stale, to measure what normal running costs. */
+  readFailures?: boolean;
+  /** Set false: a put-back refusal (SPEC 5.1) fails like any other, to show the schedules reach one. */
+  excusePutBacks?: boolean;
+}
 
 /**
  * The rule each control breaks: "latest-main", the main's right read at the latest block (Fable case 5);
@@ -60,9 +100,49 @@ const BASE: Omit<EngineConfig, "role" | "otherKeys"> = {
  * half (case 3); "stranger-settles", the main reading a stranger's key as the other set's, so its batches settle;
  * "refill", a dead batch signed again with new filler (the frozen payload); "never-cancel", no cancel ever sent (no
  * refusal on chain); "free-when-spent", a key free once its nonces are spent although a cancelled Post can still land
- * (rule 3).
+ * (rule 3); "step0-once", the clock's step as it was before it sent its cancels again (each cancel sent once, at its
+ * margin); "no-clock-cancel", no clock's step at all. A take-apart without its gates is no control here: with entries
+ * bound to every batch a read shows, no schedule reached a pair it would make (the unit tests hold those gates).
  */
-export type Control = "none" | "latest-main" | "latest-both" | "no-gate" | "stranger-settles" | "refill" | "never-cancel" | "free-when-spent";
+export type Control =
+  | "none"
+  | "latest-main"
+  | "latest-both"
+  | "no-gate"
+  | "stranger-settles"
+  | "refill"
+  | "never-cancel"
+  | "free-when-spent"
+  | "step0-once"
+  | "no-clock-cancel";
+
+/** The clock's step before it sent its cancels again: a key's journaled cancels go only beside a newly due one. */
+class StepZeroOnce extends Engine {
+  protected override async clockCancels(report: TickReport): Promise<void> {
+    const [store, chain, cfg] = [this["store"], this["chain"], this["cfg"]];
+    const t = this["now"](null) + BigInt(cfg.marginSeconds);
+    for (let k = 0; k < chain.keyCount; k++) {
+      const lane = store.lane(k).filter((a) => store.batches.get(a.root)!.outcome === "open");
+      const due = lane.filter((a) => a.cancel === null && t > a.deadline);
+      if (due.length === 0) continue;
+      const lowest = Math.min(...due.map((a) => a.nonce));
+      const go = store.lane(k).filter((a) => a.nonce >= lowest && (a.cancel !== null || due.includes(a)));
+      for (const a of go.sort((x, y) => y.nonce - x.nonce)) {
+        if (a.cancel === null) {
+          store.cancel(a, await chain.signCancel(k, a.nonce, this["cancelFees"](a.txs[a.txs.length - 1]!, 0n)));
+          report.cancelled.push(a.root);
+        }
+        const answer = await chain.broadcast(a.cancel!.raw);
+        if (!(answer === null || /nonce too low/i.test(answer))) break;
+      }
+    }
+  }
+}
+
+/** No clock's step: a post is cancelled only by a tick whose reads answer. */
+class NoClockCancel extends Engine {
+  protected override async clockCancels(): Promise<void> {}
+}
 
 /** The right to post read at the latest block instead of the safe one. */
 class RightAtLatest extends Engine {
@@ -134,7 +214,7 @@ function prng(seed: number) {
   };
 }
 
-type SetName = "main" | "standby";
+export type SetName = "main" | "standby";
 
 interface Shown {
   root: Hex;
@@ -154,11 +234,76 @@ interface Side {
   skipped: boolean;
 }
 
-export async function runSchedule(seed: number, steps: number, trace: ((line: string) => void) | null = null, control: Control = "none"): Promise<string[]> {
+/**
+ * Whether a refusal is our copy's BadSeq after a third party landed the same signed Post (root, seq and deadline) in
+ * a block of the refused one's own chain: the one refusal no poster can prevent, and it shows nothing more.
+ */
+export function frontRunExcused(chain: FakeChain, x: Refused): boolean {
+  return (
+    x.reason === "BadSeq" &&
+    x.hash !== null &&
+    chain.thirdLanded.some((b) => b.root === x.root && b.seq === x.seq && b.deadline === x.deadline && b.hash !== null && chain.inChainOf(b.hash, x.hash!))
+  );
+}
+
+/** The excuse as it was: any BadSeq of a root the third party ever landed first, whatever Post, whatever chain. */
+export function frontRunExcusedByRoot(chain: FakeChain, x: Refused): boolean {
+  return x.reason === "BadSeq" && chain.thirdLanded.some((b) => b.root === x.root && b.seal <= x.seal);
+}
+
+/**
+ * A tick as the schedule ran it: its set, its clock, its place in the chain's event order, and what of its sending
+ * the schedule failed (every broadcast, in an outage; or single ones, by key and nonce).
+ */
+export interface TickRecord {
+  side: SetName;
+  t: number;
+  order: number;
+  dropped: boolean;
+  lost: Set<string>;
+}
+
+/** No tick of the set that `counts` and came before refusal x sent x's own key and nonce: each dropped it or lost it. */
+function silentFor(ticks: readonly TickRecord[], side: SetName, x: Refused, counts: (m: TickRecord) => boolean): boolean {
+  return ticks.every((m) => m.side !== side || !counts(m) || m.order > x.order || m.dropped || m.lost.has(`${x.key}:${x.nonce}`));
+}
+
+/** The first clock millisecond whose second, plus the margin, is past the deadline: where a cancel is due. */
+const cancelPoint = (deadline: bigint, margin: bigint) => Number((deadline - margin + 1n) * 1000n);
+
+/** A post expiring while its set sent nothing for it from its cancel point on (down, or that broadcast lost each tick). */
+export function unattended(ticks: readonly TickRecord[], side: SetName, x: Refused, margin: bigint): boolean {
+  return x.reason === "Expired" && silentFor(ticks, side, x, (m) => m.t >= cancelPoint(x.deadline, margin));
+}
+
+/** The excuse as it was: every tick from the cancel point lost some broadcast, whichever. */
+function unattendedByAnyLoss(ticks: readonly TickRecord[], side: SetName, x: Refused, margin: bigint): boolean {
+  return x.reason === "Expired" && ticks.every((m) => m.side !== side || m.t < cancelPoint(x.deadline, margin) || m.order > x.order || m.dropped || m.lost.size > 0);
+}
+
+/**
+ * SPEC 5.1's case: a reorg put the landed post back in the pool past its cancel point (its cancel had been answered
+ * "nonce too low"), and a block mined it before any tick of its set sent anything for it. Judged from the reorg's
+ * record and the ticks' alone, in event order: a tick in the same clock millisecond before the reorg does not count.
+ */
+export function putBackLate(chain: FakeChain, ticks: readonly TickRecord[], side: SetName, x: Refused, margin: bigint): boolean {
+  return (
+    x.reason === "Expired" &&
+    chain.putBack.some(
+      (p) => p.key === x.key && p.nonce === x.nonce && p.root === x.root && p.order < x.order && p.at >= cancelPoint(x.deadline, margin) && silentFor(ticks, side, x, (m) => m.order > p.order),
+    )
+  );
+}
+
+export async function runSchedule(seed: number, steps: number, trace: ((line: string) => void) | null = null, control: Control = "none", opts: Options = {}): Promise<string[]> {
   const r = prng(seed);
   const problems: string[] = [];
   const dirs: string[] = [];
   const log = (s: string) => trace?.(s);
+  const base = opts.profile === "base";
+  const readsFail = opts.readFailures ?? true;
+  const W = base ? 600 : 120;
+  const BASE = configFor(W);
   try {
     const clock = { t: 1000 * W * 1000 + 1000 };
     const chain = new FakeChain(MAIN_KEYS + STANDBY_KEYS, () => clock.t);
@@ -167,9 +312,62 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     const rnd = (n: number) => r.bytes(n);
     /** The ids of every entry a till handed in. */
     const handed = new Set<Hex>();
-    const [mainPort, standbyPort] = views.map((v) =>
-      control === "refill" ? refilling(v, (id) => handed.has(id), rnd) : control === "never-cancel" ? cancelling(v, (raw) => chain.isCancel(raw)) : v,
+    const bySide = new Map<SetName, Side>();
+    /** The sides whose tick has not yet read anything: the clock's step, before any read. */
+    const inStep0 = new Set<SetName>();
+    /** Every cancel a set signed: its key, nonce and the clock. */
+    const cancelsSent: { side: SetName; key: number; nonce: number; t: number }[] = [];
+    const [mainPort, standbyPort] = views.map((v, i) =>
+      watching(
+        control === "refill" ? refilling(v, (id) => handed.has(id), rnd) : control === "never-cancel" ? cancelling(v, (raw) => chain.isCancel(raw)) : v,
+        i === 0 ? "main" : "standby",
+      ),
     ) as [ChainPort, ChainPort];
+    /**
+     * Counts the cancels the clock's step signs for a post not itself past its margin (every later post of a key with
+     * a due one), and of those the ones not needed: every post of the key from the lowest due one up to it landed by
+     * our own transaction in the chain as it stands, and its own not yet mined, so it was live and nothing doomed it.
+     */
+    function watching(port: ChainPort, name: SetName): ChainPort {
+      return {
+        ...port,
+        posters: (...a) => {
+          inStep0.delete(name);
+          return port.posters(...a);
+        },
+        signCancel: async (k, nonce, fees) => {
+          cancelsSent.push({ side: name, key: viewOf(name) + k, nonce, t: clock.t });
+          const side = bySide.get(name);
+          if (side && inStep0.has(name)) {
+            const t = BigInt(Math.floor(clock.t / 1000)) + BigInt(MARGIN);
+            const lane = side.store.lane(k);
+            const due = (x: (typeof lane)[number]) => x.cancel === null && t > x.deadline && side.store.batches.get(x.root)!.outcome === "open";
+            const a = lane.find((x) => x.nonce === nonce)!;
+            if (!due(a)) {
+              stats.laterCancels++;
+              const lowest = Math.min(...lane.filter(due).map((x) => x.nonce));
+              const below = lane.filter((x) => x.nonce >= lowest && x.nonce < nonce);
+              const hashes = (x: (typeof lane)[number]) => x.txs.map((tx) => tx.hash);
+              let landed = below.length > 0;
+              for (const x of below) landed &&= await chain.landedOwn(hashes(x));
+              if (landed && !(await chain.mined(hashes(a)))) {
+                stats.laterCancelsUnneeded++;
+                log(`  ${name} key ${k}: the clock's step cancels live post ${nonce}, every post below it to ${lowest} landed`);
+              }
+            }
+          } else if (side) {
+            const a = side.store.lane(k).find((x) => x.nonce === nonce);
+            const x = a && side.store.batches.get(a.root);
+            const t = BigInt(Math.floor(clock.t / 1000)) + BigInt(MARGIN);
+            if (a && x && a.cancel === null && x.elsewhere !== null && t <= a.deadline) {
+              stats.carriedCancels++;
+              log(`  ${name} key ${k}: cancels post ${nonce} of ${short(x.root)} before its margin, an entry of it shown in another batch`);
+            }
+          }
+          return port.signCancel(k, nonce, fees);
+        },
+      };
+    }
     const engineFor = (name: SetName, store: Store, port: ChainPort, cfg: EngineConfig): Engine => {
       const K =
         control === "latest-both" || (control === "latest-main" && name === "main")
@@ -178,7 +376,11 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
             ? NoGate
             : control === "free-when-spent"
               ? FreeWhenSpent
-              : Engine;
+              : control === "step0-once"
+                ? StepZeroOnce
+                : control === "no-clock-cancel"
+                  ? NoClockCancel
+                  : Engine;
       return new K(store, port, cfg, () => clock.t, rnd);
     };
     const make = (name: SetName, port: ChainPort, otherKeys: readonly Hex[]): Side => {
@@ -192,6 +394,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     const main = make("main", mainPort, standbyPort.addresses);
     const standby = make("standby", standbyPort, mainPort.addresses);
     const sides = [main, standby];
+    for (const s of sides) bySide.set(s.name, s);
     for (const s of sides) await s.engine.init();
     // A till's booking, with both sets, on sale a minute in: its items through the hour give a window more than one
     // batch, so a key can be due a new batch while a cancelled Post of it can still land.
@@ -229,29 +432,35 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         // One of its ENTRIES (bytes a till handed in), never a filler place: anyone who saw it can hand one of those in.
         const elsewhere = safe.batches.some((b) => toHex(b.root) !== p.root && setOf.has(toHex(b.poster)) && payloadIds(b.payload).some((id) => p.ids.has(id) && handed.has(id)));
         if (!dead || !elsewhere) problems.push(`seed ${seed}: ${set} ${root} shares a place with ${p.root} (dead ${dead}, landed elsewhere ${elsewhere})`);
+        else stats.sharedPairs++;
       }
       shown.push({ root: root as Hex, ids, poster, set });
     };
 
     const short = (h: string) => h.slice(2, 8);
-    // The schedule's own record of every tick: when it ran, how many refusals and put-backs the chain held by then,
-    // and whether the schedule made its broadcasts fail (an outage, or one it dropped). The excused refusals are
-    // judged from this alone, never from what an engine reports.
-    const ticks: { side: SetName; t: number; refusedAt: number; lost: boolean }[] = [];
-    let ticking: (typeof ticks)[number] | null = null;
-    chain.lose = () => {
-      if (!r.chance(0.01)) return null;
-      if (ticking) ticking.lost = true;
+    // The schedule's own record of every tick: when it ran, its place among the chain's refusals and put-backs, and
+    // which of its broadcasts the schedule made fail (all, in an outage; or one, by key and nonce). The excused
+    // refusals are judged from this alone, never from what an engine reports.
+    const ticks: TickRecord[] = [];
+    let ticking: TickRecord | null = null;
+    /** The share of broadcasts lost one at a time: 1%, half during a long spell. */
+    let loseRate = 0.01;
+    chain.lose = (tx) => {
+      if (!r.chance(loseRate)) return null;
+      ticking?.lost.add(`${tx.key}:${tx.nonce}`);
       stats.lostBroadcasts++;
       return "connection reset";
     };
     const tick = async (s: Side) => {
-      ticking = { side: s.name, t: clock.t, refusedAt: chain.refused.length, lost: chain.dropBroadcasts };
+      ticking = { side: s.name, t: clock.t, order: chain.nextEvent(), dropped: chain.dropBroadcasts, lost: new Set() };
       ticks.push(ticking);
+      inStep0.add(s.name);
       try {
         const rep: TickReport = await s.engine.tick();
         if (rep.turn) stats.turns[s.name]++;
         if (rep.failed.length) stats.readFailures++;
+        stats.requeued += rep.requeued.length;
+        stats.retired += rep.retired.length;
         if (trace) {
           const parts = (["posted", "resigned", "raised", "cancelled", "dead", "requeued", "retired"] as const)
             .filter((k) => rep[k].length)
@@ -269,11 +478,23 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         log(`  ${s.name} tick threw ${(e as Error).message}`);
       } finally {
         ticking = null;
+        inStep0.delete(s.name);
       }
     };
     const refusedBefore = { n: 0 };
     let outageUntil = 0;
     const mainKeys = Array.from({ length: MAIN_KEYS }, (_, k) => k);
+    /** A till whose link to the standby is down: what it hands in meanwhile reaches the main alone. */
+    let standbyLinkDown = false;
+    /**
+     * A long spell: reads failing (one set's operators, or every operator) until readsBackAt, longer than the margin,
+     * with half of sends lost and pools dropping what they hold; posts, a third party's too, left out of blocks until
+     * postsBackAt, which may come first, so a post can be mined while its poster still cannot read.
+     */
+    let spell: { readsBackAt: number; postsBackAt: number; who: "both" | SetName } | null = null;
+    /** Base profile: the lag at which the safe and finalised heads next jump. */
+    let safeJumpAt = 0n;
+    let finalJumpAt = 0n;
 
     for (let s = 0; s < steps && problems.length === 0; s++) {
       clock.t += (1 + r.int(4)) * 1000;
@@ -282,14 +503,38 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         for (const x of chain.refused.slice(refusedBefore.n)) log(`  REFUSED ${x.reason} key ${x.key} nonce ${x.nonce} ${short(x.root)} at ${x.time} deadline ${x.deadline}`);
         refusedBefore.n = chain.refused.length;
       }
-      if (r.chance(0.3)) for (let k = r.int(4); k > 0; k--) {
+      if (r.chance(standbyLinkDown ? 0.1 : 0.02)) log(`  till link to the standby down ${(standbyLinkDown = !standbyLinkDown)}`);
+      if (r.chance(base ? 0.06 : 0.3)) for (let k = r.int(4); k > 0; k--) {
         const e = r.bytes(160);
         handed.add(entryId(e));
         if (main.store.add(e, TILL, clock.t) === "stored") added.push(e);
-        standby.store.add(e, TILL, clock.t);
+        if (!standbyLinkDown) standby.store.add(e, TILL, clock.t);
+      }
+      if (spell) {
+        if (spell.readsBackAt <= clock.t && spell.readsBackAt > 0) {
+          chain.failReads.clear();
+          chain.blind.clear();
+          loseRate = 0.01;
+          spell.readsBackAt = 0;
+          log(`  long spell: reads back`);
+        }
+        if (spell.postsBackAt <= clock.t && spell.postsBackAt > 0) {
+          chain.censorPosts = false;
+          spell.postsBackAt = 0;
+          log(`  long spell: posts back`);
+        }
+        if (spell.readsBackAt === 0 && spell.postsBackAt === 0) spell = null;
+        else if (spell.readsBackAt > 0 && r.chance(0.05)) {
+          const pool = chain.pooledAll();
+          if (pool.length) {
+            const x = pool[r.int(pool.length)]!;
+            chain.forget(x.hash);
+            log(`  long spell: the pool drops ${x.kind} ${short(x.hash)}`);
+          }
+        }
       }
       // Faults come in spells: rare to start, short once started.
-      if (r.chance(chain.censorPosts ? 0.1 : 0.01)) log(`  stuck ${(chain.censorPosts = !chain.censorPosts)}`);
+      if (!spell && r.chance(chain.censorPosts ? 0.1 : 0.01)) log(`  stuck ${(chain.censorPosts = !chain.censorPosts)}`);
       // A stuck main: its posts stay in the pool, the standby's land.
       const mainStuck = chain.censorKeys.size > 0;
       if (r.chance(mainStuck ? 0.08 : 0.02)) {
@@ -318,7 +563,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       if (r.chance(chain.simulateFails ? 0.1 : 0.01)) log(`  simulate fails ${(chain.simulateFails = !chain.simulateFails)}`);
       if (r.chance(chain.baseFeeWei === 5_000_000n ? 0.02 : 0.08)) log(`  base fee ${(chain.baseFeeWei = chain.baseFeeWei === 5_000_000n ? 80_000_000n : 5_000_000n)}`);
       // Reads that fail for a spell: an operator with no answer at a tag, or two that disagree.
-      if (r.chance(chain.failReads.size ? 0.2 : 0.02)) {
+      if (readsFail && !spell && r.chance(chain.failReads.size ? 0.2 : 0.02)) {
         if (chain.failReads.size) chain.failReads.clear();
         else chain.failReads.add((["finalized", "safe", "latest"] as const)[r.int(3)]!);
         log(`  reads failing ${[...chain.failReads].join(" ") || "none"}`);
@@ -333,13 +578,15 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       }
       // A third party lands any signed Post it was shown, cancelled or not, while unexpired; one the poster replaced (or
       // lost) and that never landed, the likeliest: it lands what the poster gave up on.
-      const stranded = chain.strandedPosts();
+      // Not while a long spell keeps posts out of blocks: a third party's postFor is a post too.
+      const postsHeld = spell !== null && spell.postsBackAt > 0;
+      const stranded = postsHeld ? [] : chain.strandedPosts();
       if (stranded.length && r.chance(0.2)) {
         const p = stranded[r.int(stranded.length)]!;
         chain.thirdLands(p.key, p.call);
         stats.thirdLandings++;
         log(`  third party lands ${short(toHex(chunkAddress(p.call.payload)))} seq ${p.call.seq}, given up on, block ${chain.latestBlock}`);
-      } else if (r.chance(0.05)) {
+      } else if (!postsHeld && r.chance(0.05)) {
         const seen = chain.signedPosts();
         if (seen.length) {
           const p = seen[r.int(seen.length)]!;
@@ -378,8 +625,9 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       }
       // A reorg of the unsafe head, likelier while it reaches back across a window's start: there a right read from
       // a replaced block puts a batch in the window before the one it was signed for.
+      // In the base profile, five times as many steps a window and the unsafe head some 40 blocks long: rarer.
       const across = chain.asOf("safe").block.time / BigInt(W) < chain.asOf("latest").block.time / BigInt(W);
-      if (r.chance(across ? 0.4 : 0.05)) {
+      if (r.chance(across ? (base ? 0.1 : 0.4) : base ? 0.01 : 0.05)) {
         const unsafe = Number(chain.latestBlock - chain.safeBlock);
         const depth = r.chance(0.5) ? unsafe : Math.min(1 + r.int(4), unsafe);
         if (depth > 0) {
@@ -396,7 +644,9 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         }
       }
       // A stale view: the operators answer a tag some blocks back, for a while.
-      if (r.chance(0.05)) {
+      if (!readsFail) {
+        // None.
+      } else if (r.chance(0.05)) {
         const tag = (["finalized", "safe", "latest"] as const)[r.int(3)]!;
         chain.lag[tag] = 1 + r.int(3);
         log(`  stale ${tag} ${chain.lag[tag]}`);
@@ -409,10 +659,25 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
           side.skipped = false;
         } else side.skipped = true;
       }
+      // A long spell starts between a send and the block that may carry it, likelier while a post of ours is in the pool:
+      // then the post can outlive its margin with no read to judge it by.
+      if (readsFail && !spell) {
+        const ours = chain.pooledAll().filter((x) => x.kind === "post" && x.key < MAIN_KEYS + STANDBY_KEYS);
+        if (r.chance(ours.length ? (base ? 0.01 : 0.03) : base ? 0.001 : 0.003)) {
+          const of: SetName = ours.length ? (ours[r.int(ours.length)]!.key < MAIN_KEYS ? "main" : "standby") : r.chance(0.5) ? "main" : "standby";
+          spell = { readsBackAt: clock.t + (35 + r.int(41)) * 1000, postsBackAt: clock.t + (20 + r.int(56)) * 1000, who: r.chance(0.5) ? "both" : of };
+          stats.longSpells++;
+          if (spell.who === "both") for (const tag of ["finalized", "safe", "latest"] as const) chain.failReads.add(tag);
+          else chain.blind.add(spell.who === "main" ? 0 : MAIN_KEYS);
+          chain.censorPosts = true;
+          loseRate = 0.5;
+          log(`  long spell: ${spell.who} reads failing until ${spell.readsBackAt / 1000}, posts stuck until ${spell.postsBackAt / 1000}`);
+        }
+      }
       // Time passes between a send and the block that may carry it. A third party watching the pool lands first a Post
       // it was shown, given up on, at the key and seq of one just sent.
       if (r.chance(0.3)) clock.t += r.int(4) * 1000;
-      const rivals = chain.rivalPosts();
+      const rivals = spell !== null && spell.postsBackAt > 0 ? [] : chain.rivalPosts();
       if (rivals.length && r.chance(0.5)) {
         const p = rivals[r.int(rivals.length)]!;
         chain.thirdLands(p.key, p.call);
@@ -424,11 +689,26 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         chain.mine();
         if (chain.landed.length > before) log(`  mined block ${chain.latestBlock}: ${chain.landed.slice(before).map((b) => `${short(toHex(b.root))}@${b.time % BigInt(W)}`).join(",")}`);
       }
-      if (r.chance(0.5)) {
-        const to = chain.latestBlock - BigInt(r.int(5));
-        if (to >= chain.safeBlock) chain.makeSafe(to);
+      if (!base) {
+        if (r.chance(0.5)) {
+          const to = chain.latestBlock - BigInt(r.int(5));
+          if (to >= chain.safeBlock) chain.makeSafe(to);
+        }
+        if (r.chance(0.08)) chain.finaliseAt(chain.safeBlock);
+      } else {
+        const head = chain.asOf("latest").block.time;
+        if (head - chain.asOf("safe").block.time >= safeJumpAt) {
+          const to = chain.blockAtOrBefore(head - BigInt(Math.round(quantile(BASE_SAFE_LAG, r.next() * 0.1))));
+          if (to > chain.safeBlock) chain.makeSafe(to);
+          safeJumpAt = BigInt(Math.round(quantile(BASE_SAFE_LAG, 0.9 + r.next() * 0.1)));
+        }
+        if (head - chain.asOf("finalized").block.time >= finalJumpAt) {
+          const to = chain.blockAtOrBefore(head - BigInt(Math.round(quantile(BASE_FINAL_LAG, r.next() * 0.1))));
+          if (to > chain.finalBlock && to <= chain.safeBlock) chain.finaliseAt(to);
+          finalJumpAt = BigInt(Math.round(quantile(BASE_FINAL_LAG, 0.9 + r.next() * 0.1)));
+        }
       }
-      if (r.chance(0.08)) chain.finaliseAt(chain.safeBlock);
+      stats.safeLags.push(Number(chain.asOf("latest").block.time - chain.asOf("safe").block.time));
       for (const side of sides) {
         if (side.alive && r.chance(0.02)) {
           log(`  restart ${side.name}`);
@@ -441,6 +721,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     Object.assign(chain, { censorPosts: false, dropBroadcasts: false, simulateFails: false, baseFeeWei: 5_000_000n, lose: null });
     chain.censorKeys.clear();
     chain.failReads.clear();
+    chain.blind.clear();
     for (const tag of ["finalized", "safe", "latest"] as const) delete chain.lag[tag];
     if (!main.alive) {
       main.alive = true;
@@ -458,27 +739,94 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     }
 
     // D10a accepts one refusal: a third party lands our signed post first and our own copy, not yet replaced, is
-    // refused BadSeq with the same payload as the batch the third party landed (it shows nothing). Outside normal
-    // running, counted apart: a post that expires while its poster sent nothing from its cancel point to the refusal
-    // (it ran no tick, or the schedule made every tick's broadcasts fail). Both are judged from the schedule's own
-    // record of what it did, never from what an engine reports. Every other one is a failure, a post a reorg put back
-    // in the pool included: the clock cancels it at its margin.
+    // refused BadSeq with the same payload as the batch the third party landed (it shows nothing): the same signed
+    // Post, landed in the refused block's own chain. Outside normal running, counted apart: a post that expires while
+    // its set sent nothing for it from its cancel point to the refusal (it ran no tick, or each tick's broadcast for
+    // it failed); and SPEC 5.1's put-back, a post a reorg put back in the pool past its cancel point and mined before
+    // its set's next tick sent anything for it. All are judged from the schedule's own record of what it did, never
+    // from what an engine reports. Every other one is a failure, a post put back sooner included: a tick after the
+    // reorg sends the journal's cancel in its place.
     const margin = BigInt(BASE.marginSeconds);
-    /** The first clock millisecond whose second, plus the margin, is past the deadline: where a cancel is due. */
-    const cancelPoint = (deadline: bigint) => Number((deadline - margin + 1n) * 1000n);
-    /** No tick of the side from `from` until refusal `i` had its broadcasts go out. */
-    const silent = (side: SetName, from: number, i: number) => ticks.every((m) => m.side !== side || m.t < from || m.refusedAt > i || m.lost);
     type Refusal = (typeof chain.refused)[number];
-    // Its block may since be replaced: the refusal was public all the same, and so was what the third party landed.
-    const frontRun = (x: Refusal) => x.reason === "BadSeq" && chain.thirdLanded.some((b) => b.root === x.root && b.seal <= x.seal);
-    const unattended = (x: Refusal, i: number) => x.reason === "Expired" && silent(x.key < MAIN_KEYS ? "main" : "standby", cancelPoint(x.deadline), i);
+    const sideOf = (x: Refusal): SetName => (x.key < MAIN_KEYS ? "main" : "standby");
     const refused: Refusal[] = [];
-    chain.refused.forEach((x, i) => {
+    /** Refusals of ours outside normal running: their payloads are public by it, and judged apart below. */
+    const outside = new Set<Refusal>();
+    chain.refused.forEach((x) => {
       if (x.nonce === null) return;
-      if (frontRun(x)) stats.frontRunRefusals++;
-      else if (unattended(x, i)) stats.downRefusals++;
-      else refused.push(x);
+      if (chain.putBack.some((p) => p.key === x.key && p.nonce === x.nonce && p.root === x.root)) stats.putBackRefusals++;
+      const tight = frontRunExcused(chain, x);
+      if (frontRunExcusedByRoot(chain, x) && !tight) stats.frontRunByRootOnly++;
+      if (tight) stats.frontRunRefusals++;
+      else if (unattended(ticks, sideOf(x), x, margin)) {
+        stats.downRefusals++;
+        outside.add(x);
+      } else {
+        if (unattendedByAnyLoss(ticks, sideOf(x), x, margin)) stats.downByAnyLossOnly++;
+        const late = putBackLate(chain, ticks, sideOf(x), x, margin);
+        if (late) stats.putBackLate++;
+        if (late && (opts.excusePutBacks ?? true)) outside.add(x);
+        else refused.push(x);
+      }
     });
+
+    // Public payloads, across both sets and in either order: any two different ones that share a till's entry show
+    // which of their places were entries. Public: landed, by us or a third party with our signed Post, or our own post
+    // mined and refused; in a block kept or since replaced. A payload public only by refusals outside normal running
+    // is that case's (SPEC 5.1), counted apart. A third party's refused landing is not ours: whoever saw a payload can
+    // show it, and the take-apart rule shows it only to them.
+    const publicRoots = [...chain.inBlockAt.keys()].filter((root) => chain.everLanded.has(root) || chain.refused.some((x) => x.root === root && x.nonce !== null));
+    const onlyOutside = (root: Hex) => !chain.everLanded.has(root) && chain.refused.filter((x) => x.root === root && x.nonce !== null).every((x) => outside.has(x));
+    const entriesOf = new Map(publicRoots.map((root) => [root, new Set(payloadIds(chain.shown.get(root)!.payload).filter((id) => handed.has(id)))]));
+    const standing = new Set(chain.landed.map((b) => toHex(b.root) as Hex));
+    /** How a payload is public, for the report: landed and standing, landed only in blocks since replaced, refused. */
+    const setOfRoot = (root: Hex) => setOf.get(chain.addresses[chain.shown.get(root)!.key]!)!;
+    const how = (root: Hex) => (standing.has(root) ? "landed" : chain.everLanded.has(root) ? "landed in a replaced block" : "refused");
+    // Judged by the set that made the later payload (SPEC 9). It never places an entry a read of it showed in a block in
+    // other bytes; a payload of its own still out when a read shows another carrying one of its entries is cancelled
+    // at that read, while only its operator holds its bytes. Excused, and counted apart: no read of that set ever
+    // showed the earlier one in a block; the later one was already in a block when one did; or its cancel went out by
+    // then and a third party landed it all the same (the cancel lost the race).
+    type Verdict = "placed" | "uncancelled" | "unseen" | "landedFirst" | "lostRace";
+    const judge = (earlier: Hex, later: Hex): Verdict => {
+      const set = setOfRoot(later);
+      const seen = chain.seenBy.get(earlier)?.get(viewOf(set));
+      if (seen === undefined) return "unseen";
+      if (seen.seal <= chain.firstShownAt.get(later)!) return "placed";
+      if (chain.inBlockAt.get(later)! <= seen.seal) return "landedFirst";
+      const posts = chain.postsOf(later);
+      return cancelsSent.some((c) => c.side === set && c.t <= seen.t && posts.some((p) => p.key === c.key && p.nonce === c.nonce)) ? "lostRace" : "uncancelled";
+    };
+    const worst = (a: Hex, b: Hex): Verdict => {
+      const [sa, sb] = [chain.firstShownAt.get(a)!, chain.firstShownAt.get(b)!];
+      const verdicts = sa === sb ? [judge(a, b), judge(b, a)] : [sa < sb ? judge(a, b) : judge(b, a)];
+      const order: Verdict[] = ["placed", "uncancelled", "lostRace", "landedFirst", "unseen"];
+      return order.find((v) => verdicts.includes(v))!;
+    };
+    // A refusal outside normal running is that case's, but its own set can still find it: a receipt of its own post, in
+    // a block that still stands. A payload of that set first shown after it, sharing an entry, is the set's doing.
+    const ownRefusalFound = (earlier: Hex, later: Hex) =>
+      setOfRoot(earlier) === setOfRoot(later) &&
+      chain.refused.some((x) => x.root === earlier && x.nonce !== null && x.hash !== null && chain.stands(x.hash) && x.seal <= chain.firstShownAt.get(later)!);
+    for (const [i, a] of publicRoots.entries()) {
+      for (const b of publicRoots.slice(i + 1)) {
+        const shared = [...entriesOf.get(a)!].filter((id) => entriesOf.get(b)!.has(id)).length;
+        if (shared === 0) continue;
+        if (onlyOutside(a) || onlyOutside(b)) {
+          const [x, y] = onlyOutside(a) ? [a, b] : [b, a];
+          if (ownRefusalFound(x, y)) problems.push(`seed ${seed}: ${short(y)} (${setOfRoot(y)}) shares an entry (${shared}) with ${short(x)}, refused outside normal running, whose receipt stood when it was first shown`);
+          else stats.publicPairsOutside++;
+        } else {
+          const verdict = worst(a, b);
+          const where = setOfRoot(a) === setOfRoot(b) ? `within the ${setOfRoot(a)} set` : `across the sets (${setOfRoot(a)}, ${setOfRoot(b)})`;
+          if (verdict === "unseen") stats.publicPairsUnseen++;
+          else if (verdict === "landedFirst") stats.publicPairsLandedFirst++;
+          else if (verdict === "lostRace") stats.publicPairsLostRace++;
+          else if (verdict === "placed") problems.push(`seed ${seed}: public payloads ${short(a)} (${how(a)}) and ${short(b)} (${how(b)}) ${where} share an entry (${shared})`);
+          else problems.push(`seed ${seed}: public payloads ${short(a)} (${how(a)}) and ${short(b)} (${how(b)}) ${where} share an entry (${shared}): the later still out, never cancelled, when a read of its set showed the other`);
+        }
+      }
+    }
     if (refused.length) problems.push(`seed ${seed}: ${refused.length} posts mined refused (${refused.map((x) => `${x.reason} key ${x.key} nonce ${x.nonce}`).join(", ")})`);
 
     const setBatches = (name: SetName) => chain.landed.filter((b) => setOf.get(toHex(b.poster)) === name);
@@ -487,14 +835,21 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     const standbyWindows = windows("standby");
     const both = [...standbyWindows].filter((w) => mainWindows.has(w));
     if (both.length) problems.push(`seed ${seed}: windows ${both.join(",")} hold a batch of each set`);
-    for (const name of ["main", "standby"] as const) {
-      const ids = setBatches(name).flatMap((b) => payloadIds(b.payload));
-      if (new Set(ids).size !== ids.length) problems.push(`seed ${seed}: a place landed twice in the ${name} set's batches`);
-    }
     // A batch whose bytes were already in a block (landed or refused, in a block kept or replaced) when this Post of it
-    // was first shown goes out again as the same bytes, also when entries of it landed in a batch of the other set
-    // meanwhile: in the stream twice, which readers ignore. Nothing new is shown.
+    // was first shown: the same bytes again, by either set, in the stream twice, which readers take once. Nothing new
+    // is shown. The rest of a set's batches never carry one place twice.
     const publicAgain = (b: (typeof chain.landed)[number]) => (chain.inBlockAt.get(toHex(b.root) as Hex) ?? Infinity) <= chain.shownAt.get(`${toHex(b.root)}:${b.deadline}`)!;
+    for (const name of ["main", "standby"] as const) {
+      const where = new Map<Hex, Hex>();
+      for (const b of setBatches(name).filter((x) => !publicAgain(x))) {
+        const root = toHex(b.root) as Hex;
+        for (const id of payloadIds(b.payload)) {
+          const first = where.get(id);
+          if (first !== undefined) problems.push(`seed ${seed}: a place landed twice in the ${name} set's batches (${short(first)}, ${short(root)})`);
+          where.set(id, root);
+        }
+      }
+    }
     // A filler place handed to the other set's inbox while its batch was still pending can land in both: the other set
     // could not know it for a place of a batch of ours. A till's entry, never, but in a public batch's same bytes.
     const setIds = chain.landed.filter((b) => setOf.has(toHex(b.poster)) && !publicAgain(b)).flatMap((b) => payloadIds(b.payload).filter((id) => !inboxed.has(id)));
@@ -533,6 +888,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       [...side.store.entries.values()].filter((w) => side.name === "main" || !inboxed.has(w.id) || w.state !== "queued" || finalIds.has(w.id)).length;
     for (const side of sides) if (left(side) !== 0) problems.push(`seed ${seed}: ${left(side)} entries still waiting at the ${side.name} after the calm spell`);
 
+    for (const side of sides) stats.batches += side.store.batches.size;
     for (const side of sides) side.store.close();
     stats.shown += shown.length;
     stats.landed += chain.landed.length;
@@ -550,10 +906,42 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
 export const stats = {
   shown: 0,
   landed: 0,
-  /** Our copies refused BadSeq after the third party landed the same root. */
+  /** Our copies refused BadSeq after the third party landed the same signed Post in the refused block's chain. */
   frontRunRefusals: 0,
+  /** Refusals the excuse as it was (the root alone, any chain) let through and this one does not. */
+  frontRunByRootOnly: 0,
+  /** Refused posts a reorg had put back in the pool after they were mined (the reorg record). */
+  putBackRefusals: 0,
+  /** Of those, SPEC 5.1's case: put back past the cancel point and mined before a tick of its set sent for it. */
+  putBackLate: 0,
+  /** Batches frozen by either set; dead batches taken apart (entries back in the queue) and retired (none waiting). */
+  batches: 0,
+  requeued: 0,
+  retired: 0,
+  /** Pairs of one set's shown payloads sharing a place, allowed (the first dead, an entry of it landed elsewhere). */
+  sharedPairs: 0,
+  /** Pairs of public payloads sharing an entry where one is public only by a refusal outside normal running. */
+  publicPairsOutside: 0,
+  /**
+   * The same, judged by the set that made the later payload: no read of it ever showed the earlier one in a block; the
+   * later was in a block before one did; its cancel was out by then and it landed all the same.
+   */
+  publicPairsUnseen: 0,
+  publicPairsLandedFirst: 0,
+  publicPairsLostRace: 0,
+  /** Long spells started. */
+  longSpells: 0,
+  /** Cancels the clock's step signed for a post not past its own margin; of those, for a live post nothing doomed. */
+  laterCancels: 0,
+  laterCancelsUnneeded: 0,
+  /** Cancels, outside the clock's step, of a post before its margin whose batch has an entry a read showed elsewhere. */
+  carriedCancels: 0,
+  /** The safe block's lag behind the head, seconds, after each step. */
+  safeLags: [] as number[],
   /** Posts that expired while their poster sent nothing from their cancel point on. */
   downRefusals: 0,
+  /** Refusals the excuse as it was (a tick silent on any lost broadcast) let through and this one does not. */
+  downByAnyLossOnly: 0,
   /** Posts the third party landed (signed, shown, unexpired; cancelled or not). */
   thirdLandings: 0,
   /** Ticks that reported a failed read; ticks that threw. */
