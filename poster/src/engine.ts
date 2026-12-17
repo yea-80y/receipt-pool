@@ -69,7 +69,12 @@ export interface ChainPort {
    * too. Throws when there is no answer. The operator sees the payload.
    */
   simulate(key: number, call: PostCall, at: BlockRef, gas: bigint): Promise<string | null>;
-  /** Broadcasts; null when taken (or already known), else the refusal. */
+  /**
+   * Broadcasts; null when the operator takes it or already holds it ("already known", "known transaction"), and only
+   * then; else its answer as said. The clock's step reads any answer but null, "nonce too low" included, as the end of
+   * its sending: an operator's wording for a transaction it already holds must come back null, or every lower cancel
+   * of the key would stop going.
+   */
   broadcast(raw: Hex): Promise<string | null>;
   /**
    * Whether either reading operator holds a receipt for any of these transactions, at any block, landed or refused.

@@ -260,6 +260,36 @@ test("our own post landed its batch only when both reading operators hold a rece
   }
 });
 
+// The clock's step stops sending a key's cancels at the first answer that is not null: an operator's word for a
+// transaction it already holds must come back null, or a pooled cancel would stop every lower one.
+test("a broadcast is null when the send operator takes it or already holds it; any other answer comes back as said, \"nonce too low\" included", async () => {
+  const send = await operator(new Map());
+  try {
+    const chain = new RpcChain({ ...CFG, sendUrl: send.url }, { poster: POSTER, gas: GAS });
+    const raw = `0x02${"ab".repeat(40)}` as Hex;
+    const refused = (message: string) => ({ error: { code: -32000, message } });
+    const cases: [object, RegExp | null][] = [
+      [{ result: `0x${"cd".repeat(32)}` }, null],
+      [refused("already known"), null],
+      [refused("ALREADY KNOWN"), null],
+      [refused("known transaction: 0x1234"), null],
+      [refused("nonce too low: next nonce 5, tx nonce 3"), /nonce too low/],
+      [refused("replacement transaction underpriced"), /underpriced/],
+      [refused("transaction pool is full"), /pool is full/],
+      [{}, /no result/],
+    ];
+    for (const [answer, want] of cases) {
+      send.answers.set("eth_sendRawTransaction", answer);
+      const got = await chain.broadcast(raw);
+      if (want === null) assert.equal(got, null, JSON.stringify(answer));
+      else assert.match(got ?? "null", want, JSON.stringify(answer));
+    }
+    assert.deepEqual(send.calls.at(-1), { method: "eth_sendRawTransaction", params: [raw] });
+  } finally {
+    send.close();
+  }
+});
+
 test("a poster set's keys pair one to one, and no key is listed twice in either role", () => {
   assert.throws(() => new RpcChain(CFG, { poster: POSTER, gas: [GAS[0]!] }), /one gas key per poster key/);
   assert.throws(() => new RpcChain(CFG, { poster: [], gas: [] }), /at least one poster key/);
