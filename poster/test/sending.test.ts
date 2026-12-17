@@ -825,6 +825,81 @@ test("with every read failing, the machine's clock alone cancels a post at its m
   assert.deepEqual(p.chain.refused, []);
 });
 
+test("with every read failing past the margin, the clock's step sends the journal's cancel again every tick: a lost request, a pool that dropped it, a restart", async () => {
+  for (const how of ["lost", "dropped", "lost, then a restart"] as const) {
+    const p = await setup(1);
+    p.store.add(entry(), TILL, T0);
+    p.chain.censorPosts = true;
+    await p.engine.tick();
+    const post = p.chain.pooledPosts()[0]!;
+    for (const tag of ["finalized", "safe", "latest"] as const) p.chain.failReads.add(tag);
+    p.at(0, 270);
+    if (how !== "dropped") {
+      let once = true;
+      p.chain.lose = (tx) => (tx.kind === "cancel" && once ? ((once = false), "connection reset") : null);
+    }
+    assert.equal((await p.engine.tick()).cancelled.length, 1, "the clock's cancel is signed");
+    if (how === "dropped") {
+      // A node restart, or an eviction: the cancel is gone and the post (which the sequencer also held) is back.
+      p.chain.forget(p.chain.pooled(0, 0)!.hash);
+      assert.equal(await p.chain.broadcast(post.raw), null);
+    }
+    assert.equal(p.chain.pooled(0, 0)!.kind, "post", how);
+    if (how === "lost, then a restart") await p.restart();
+    p.at(0, 275);
+    const r = await p.engine.tick();
+    assert.deepEqual([r.cancelled, r.failed.length, p.chain.pooled(0, 0)?.kind], [[], 3, "cancel"], `${how}: the journal's cancel, sent again with no read`);
+    for (const s of [280, 285, 290, 295]) {
+      p.at(0, s);
+      await p.engine.tick();
+    }
+    p.chain.censorPosts = false;
+    p.at(0, 300);
+    p.chain.mine();
+    assert.deepEqual(p.chain.refused, [], how);
+  }
+});
+
+test("the clock's step cancels every later post of the key with a due one, the latest first: with no read it cannot tell the due one landed", async () => {
+  for (const latestFails of [true, false]) {
+    const p = await setup(1);
+    p.store.add(entry(), TILL, T0);
+    const [a] = book(p.store, T0S + 2n, 1);
+    const [b] = book(p.store, T0S + 4n, 1);
+    // P0: the window's base batch, landed and made safe later on, so the main holds the window.
+    await p.engine.tick();
+    p.chain.mine();
+    const p0Block = p.chain.latestBlock;
+    // P1: the first deadline (the hold is not at the safe block yet), landed by our own transaction at an unsafe block.
+    p.store.add(entry(), TILL, T0);
+    p.at(0, 3);
+    assert.deepEqual((await p.engine.tick()).posted, [a]);
+    p.chain.mine();
+    p.chain.makeSafe(p0Block);
+    // P2: the key is free at once (our own landing), and the turn now has the second deadline.
+    p.store.add(entry(), TILL, T0);
+    p.at(0, 5);
+    p.chain.censorPosts = true;
+    assert.deepEqual((await p.engine.tick()).posted, [b]);
+    const [, x1, x2] = p.store.openBatches();
+    assert.deepEqual([x1!.attempts[0]!.deadline, x2!.attempts[0]!.deadline, x2!.attempts[0]!.nonce], [T0S + 298n, T0S + 598n, 2]);
+    // The block that carried P1 is replaced, its transaction gone from every pool; P2 is still pooled.
+    p.chain.reorgUnsafe(Number(p.chain.latestBlock - p0Block), false);
+    p.chain.forget(x1!.attempts[0]!.txs[0]!.hash);
+    p.at(0, 270); // P1 past its margin by the clock, P2 not
+    if (latestFails) p.chain.failReads.add("latest");
+    const sentBefore = p.chain.sent.length;
+    const r = await p.engine.tick();
+    p.chain.failReads.clear();
+    const sent = p.chain.sent.slice(sentBefore).map((s) => [s.kind, s.nonce]);
+    assert.deepEqual(sent, [["cancel", 2], ["cancel", 1]], `latest ${latestFails ? "failing" : "answering"}: the later post's cancel first, from the clock's step`);
+    assert.ok(r.cancelled.includes(x1!.root) && r.cancelled.includes(x2!.root));
+    p.chain.censorPosts = false;
+    p.chain.mine();
+    assert.deepEqual(p.chain.refused, [], "no later post is mined behind the cancel that dooms it");
+  }
+});
+
 test("blocks stop with a post pending: the clock cancels it at its margin, so the first block after the halt mines the cancel", async () => {
   const p = await setup(1);
   p.store.add(entry(), TILL, T0);

@@ -291,9 +291,9 @@ export class Engine {
     };
 
     // (0) Before any read that can fail: every post in the journal that may still be mined and has no cancel is
-    // replaced once the machine's clock plus the margin is past its deadline. A read that fails, or blocks that stop
-    // coming, must not keep a post pending into a public refusal; a cancel at a nonce already spent is refused and
-    // harms nothing.
+    // replaced once the machine's clock plus the margin is past its deadline, and every later post of its key with it;
+    // every cancel already journaled goes again. A read that fails, or blocks that stop coming, must not keep a post
+    // pending into a public refusal; a cancel at a nonce already spent is refused and harms nothing.
     await this.clockCancels(report);
 
     // (1) Newly final batches of both sets, each key's in its own order, a key stopping at its first batch whose
@@ -444,19 +444,21 @@ export class Engine {
   }
 
   /**
-   * Each key's posts in the journal that may still be mined (their batch neither final nor taken apart) and have no
-   * cancel, once the clock plus the margin is past their deadline: a cancel each, from the journal alone, at a price
-   * from the replaced transaction alone (the upkeep re-prices it once it knows the base fee). Highest nonce first, the
-   * key's cancels above them sent again first, stopping at the first the operator does not take.
+   * Each key's posts in the journal past their margin by the clock, their batch neither final nor taken apart, with no
+   * cancel yet: a cancel each, from the journal alone, at a price from the replaced transaction alone (the upkeep
+   * re-prices it once it knows the base fee). Every later post of the key gets one too: with no read, this step cannot
+   * tell whether the due one landed, and a later post mined behind its cancel would be refused BadSeq. And every cancel
+   * the journal holds goes again, on every tick, whatever its batch became: a lost request, or a pool that dropped it,
+   * must not leave a post to be mined past its deadline while the reads fail (no read here says which nonces are
+   * spent). Highest nonce first, stopping at the first the operator does not take.
    */
   private async clockCancels(report: TickReport): Promise<void> {
     const t = this.now(null) + BigInt(this.cfg.marginSeconds);
     for (let k = 0; k < this.chain.keyCount; k++) {
-      const lane = this.store.lane(k).filter((a) => this.store.batches.get(a.root)!.outcome === "open");
-      const due = lane.filter((a) => a.cancel === null && t > a.deadline);
-      if (due.length === 0) continue;
-      const lowest = Math.min(...due.map((a) => a.nonce));
-      const go = this.store.lane(k).filter((a) => a.nonce >= lowest && (a.cancel !== null || due.includes(a)));
+      const lane = this.store.lane(k);
+      const due = lane.filter((a) => a.cancel === null && t > a.deadline && this.store.batches.get(a.root)!.outcome === "open");
+      const lowest = due.length ? Math.min(...due.map((a) => a.nonce)) : Infinity;
+      const go = lane.filter((a) => a.cancel !== null || a.nonce >= lowest);
       for (const a of go.sort((x, y) => y.nonce - x.nonce)) {
         if (a.cancel === null) {
           this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.txs[a.txs.length - 1]!, 0n)));
