@@ -1162,8 +1162,9 @@ test("the freshness veto either way: a clock 11 s behind the latest block sends 
 });
 
 // (margin - block) / 2: a clock behind by d leaves the clock's cancel (margin - d) to be taken in, and it needs a
-// block; the alarm sounds at half that slack, long before the clock alone would cancel late.
-test("the clock's distance from the latest block is an alarm past (margin - block time) / 2, either way; it changes nothing sent", async () => {
+// block; the alarm sounds at half that slack, long before the clock alone would cancel late. Never above the
+// freshness limit: a send the clock holds is always an alarm too.
+test("the clock's distance from the latest block is an alarm past the lower of (margin - block time) / 2 and the freshness limit, either way; it changes nothing sent", async () => {
   const offBy = async (s: number, cfg: Partial<EngineConfig> = {}) => {
     const p = await setup(1, cfg);
     p.store.add(entry(), TILL, T0);
@@ -1174,16 +1175,22 @@ test("the clock's distance from the latest block is an alarm past (margin - bloc
     const r = await p.engine.tick();
     return { r, line: alarms(r).find((l) => l.startsWith("clock: ")) ?? null };
   };
-  const at14 = await offBy(14);
-  assert.deepEqual([at14.r.clockOffset, at14.r.clockAlarmAt, at14.line], [14, 14, null], "margin 30, blocks 2 s: 14 s is within");
-  const ahead = await offBy(15);
-  assert.equal(ahead.r.clockOffset, 15);
-  assert.match(ahead.line ?? "", /^clock: the machine's clock is 15 s from the latest block's time \(alarm past 14 s\)/);
-  const behind = await offBy(-15);
-  assert.equal(behind.r.clockOffset, -15);
-  assert.match(behind.line ?? "", /clock is -15 s from/);
-  assert.deepEqual([(await offBy(0)).line, (await offBy(-14)).line], [null, null]);
-  assert.match((await offBy(11, { blockSeconds: 10 })).line ?? "", /alarm past 10 s/, "slower blocks: (30 - 10) / 2");
+  const at10 = await offBy(10);
+  assert.deepEqual([at10.r.clockOffset, at10.r.clockAlarmAt, at10.line, at10.r.vetoed], [10, 10, null, false], "the defaults: 10 s is within, nothing held");
+  // Ahead by 11-14 s: under (30 - 2) / 2, but past the freshness limit, so every send is held: alarmed.
+  for (const s of [11, 14]) {
+    const ahead = await offBy(s);
+    assert.equal(ahead.r.vetoed, true);
+    assert.match(ahead.line ?? "", new RegExp(`^clock: the machine's clock is ${s} s from the latest block's time \\(alarm past 10 s\\)`));
+  }
+  const behind = await offBy(-11);
+  assert.deepEqual([behind.r.clockOffset, behind.r.vetoed], [-11, true]);
+  assert.match(behind.line ?? "", /clock is -11 s from/);
+  assert.deepEqual([(await offBy(0)).line, (await offBy(-10)).line], [null, null]);
+  const roomy = { freshnessSeconds: 20 };
+  assert.deepEqual([(await offBy(14, roomy)).line, (await offBy(14, roomy)).r.clockAlarmAt], [null, 14], "a looser veto: (30 - 2) / 2 is the lower");
+  assert.match((await offBy(15, roomy)).line ?? "", /alarm past 14 s/);
+  assert.match((await offBy(11, { ...roomy, blockSeconds: 10 })).line ?? "", /alarm past 10 s/, "slower blocks: (30 - 10) / 2");
   // Only an alarm: a run offset past it but within the veto sends what one in step would.
   const [near, far] = [await offBy(9, { marginSeconds: 10, freshnessSeconds: 10 }), await offBy(0, { marginSeconds: 10, freshnessSeconds: 10 })];
   assert.match(near.line ?? "", /alarm past 4 s/);

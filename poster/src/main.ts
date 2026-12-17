@@ -54,7 +54,7 @@ interface FileConfig {
   marginSeconds: number;
   /** Nothing sent unless the machine's clock is within this of the latest block's time (default 10). */
   freshnessSeconds?: number;
-  /** The chain's block time (default 2, Base's): the clock's distance from the chain alarms past (margin - this) / 2. */
+  /** The chain's block time (default 2, Base's): the clock's distance from the chain alarms past (margin - this) / 2, or the freshness limit if lower. */
   blockSeconds?: number;
   /** A pending post is raised 25% after this long, twice at most (default 6). */
   stuckSeconds?: number;

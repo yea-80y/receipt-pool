@@ -102,8 +102,8 @@ export interface EngineConfig {
   /** Nothing is sent unless the machine's clock is within this of the agreed latest block's time (SPEC §9, P: 10 s). */
   freshnessSeconds: number;
   /**
-   * The chain's block time (default 2 s, Base's). It sets when the clock's distance from the chain is an alarm: with
-   * the reads failing the clock alone cancels at the margin, and a cancel needs a block to be taken in.
+   * The chain's block time (default 2 s, Base's). With the margin it sets when the clock's distance from the chain is
+   * an alarm: with the reads failing the clock alone cancels at the margin, and a cancel needs a block to be taken in.
    */
   blockSeconds?: number;
   /** A post pending this long (block time) since its current price was sent is raised 25% on both fees; twice at most. */
@@ -195,8 +195,9 @@ export interface TickReport {
   clockOffset: number | null;
   /**
    * Past this either way the offset is an alarm: half of what the margin leaves once a cancel has had one block to be
-   * taken in. A clock that far behind still cancels in time with the reads failing; a correct clock, at most a block
-   * and a read's latency off, never comes near it; blocks that stop coming trip it too.
+   * taken in, so a clock that far behind still cancels in time with the reads failing; and never above the freshness
+   * limit, so no send is held by the clock without an alarm. A correct clock, at most a block and a read's latency
+   * off, never comes near it; blocks that stop coming trip it too.
    */
   clockAlarmAt: number;
 }
@@ -275,7 +276,7 @@ export class Engine {
     if (!whole(cfg.stuckSeconds, 1) || !whole(cfg.resendSeconds, 1)) throw new Error("stuckSeconds, resendSeconds: whole numbers of seconds above 0");
     const block = cfg.blockSeconds ?? SEND_DEFAULTS.blockSeconds;
     if (!whole(block, 1)) throw new Error("blockSeconds: a whole number of seconds above 0");
-    this.clockAlarmAt = (cfg.marginSeconds - block) / 2;
+    this.clockAlarmAt = Math.min((cfg.marginSeconds - block) / 2, cfg.freshnessSeconds);
   }
 
   /**
