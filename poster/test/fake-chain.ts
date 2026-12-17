@@ -504,12 +504,13 @@ export class FakeChain implements ChainPort {
     const lost = this.lose?.(tx) ?? null;
     if (lost !== null) return lost;
     if (this.minedTx.has(tx.hash)) return null;
-    if (tx.nonce < this.nonces[tx.key]!) return "nonce too low";
+    // In a public Base Sepolia send operator's own words, as a test-network run recorded them.
+    if (tx.nonce < this.nonces[tx.key]!) return `nonce too low: next nonce ${this.nonces[tx.key]}, tx nonce ${tx.nonce}`;
     const rival = this.mempool.get(slotOf(tx.key, tx.nonce));
     if (rival) {
       if (rival.hash === tx.hash) return null;
       const enough = (a: bigint, b: bigint) => a * 10n >= b * 11n;
-      if (!enough(tx.fees.maxFeePerGas, rival.fees.maxFeePerGas) || !enough(tx.fees.maxPriorityFeePerGas, rival.fees.maxPriorityFeePerGas)) return "replacement underpriced";
+      if (!enough(tx.fees.maxFeePerGas, rival.fees.maxFeePerGas) || !enough(tx.fees.maxPriorityFeePerGas, rival.fees.maxPriorityFeePerGas)) return "replacement transaction underpriced";
     }
     this.mempool.set(slotOf(tx.key, tx.nonce), tx);
     this.sent.push({

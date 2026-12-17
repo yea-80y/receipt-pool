@@ -1424,9 +1424,10 @@ test("a reorg of the unsafe head unlands a post with a later one of its key behi
 });
 
 test("cancels go highest nonce first and stop at the first broadcast not taken: a lower cancel only once every cancel above it is in the pool", async () => {
-  // The higher cancel's request fails once ("connection reset"), or its nonce is already spent ("nonce too low",
-  // which counts as taken: the cancel below it goes on).
-  for (const answer of ["connection reset", "nonce too low"]) {
+  // The higher cancel's request fails once ("connection reset"), or its nonce is already spent ("nonce too low", in
+  // the words a public Base Sepolia send operator used, which counts as taken: the cancel below it goes on).
+  const spent = "nonce too low: next nonce 17, tx nonce 16";
+  for (const answer of ["connection reset", spent]) {
     const p = await setup(1);
     p.store.add(entry(), TILL, T0);
     const [item] = book(p.store, T0S + 2n, 1);
@@ -1446,7 +1447,7 @@ test("cancels go highest nonce first and stop at the first broadcast not taken: 
     const r = await p.engine.tick();
     p.chain.lose = null;
     p.chain.simulateFails = false;
-    if (answer === "nonce too low") {
+    if (answer === spent) {
       assert.deepEqual(r.cancelled, [x2!.root, x1!.root]);
       assert.equal(p.chain.pooled(0, 0)?.kind, "cancel");
       continue;

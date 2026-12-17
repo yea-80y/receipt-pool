@@ -284,6 +284,17 @@ test("a broadcast is null when the send operator takes it or already holds it; a
       if (want === null) assert.equal(got, null, JSON.stringify(answer));
       else assert.match(got ?? "null", want, JSON.stringify(answer));
     }
+    // A public Base Sepolia send operator's own words, as a test-network run recorded them: a duplicate, an
+    // underpriced replacement, a spent nonce. Every word but the first comes back as said, after the method's name.
+    const recorded: [string, string | null][] = [
+      ["already known", null],
+      ["replacement transaction underpriced", "eth_sendRawTransaction: replacement transaction underpriced"],
+      ["nonce too low: next nonce 17, tx nonce 16", "eth_sendRawTransaction: nonce too low: next nonce 17, tx nonce 16"],
+    ];
+    for (const [message, want] of recorded) {
+      send.answers.set("eth_sendRawTransaction", refused(message));
+      assert.equal(await chain.broadcast(raw), want, message);
+    }
     assert.deepEqual(send.calls.at(-1), { method: "eth_sendRawTransaction", params: [raw] });
   } finally {
     send.close();
