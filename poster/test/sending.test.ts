@@ -90,6 +90,8 @@ test("the settings are refused unless whole seconds, a margin under half a windo
   assert.throws(make({ freshnessSeconds: -1 }), /freshnessSeconds/);
   assert.throws(make({ stuckSeconds: 0 }), /stuckSeconds/);
   assert.throws(make({ resendSeconds: 0 }), /resendSeconds/);
+  assert.throws(make({ blockSeconds: 0 }), /blockSeconds/);
+  assert.throws(make({ blockSeconds: 1.5 }), /blockSeconds/);
   assert.throws(make({ role: "backup" as "main" }), /role backup/);
   assert.throws(make({ role: "standby" }), /a standby takes its turns from the main's batches/);
   assert.doesNotThrow(make({ role: "standby", otherKeys: [OTHER_HEX] }));
@@ -1157,6 +1159,39 @@ test("the freshness veto either way: a clock 11 s behind the latest block sends 
   assert.equal(r.vetoed, true);
   assert.deepEqual(r.skipped, ["w:1000"]);
   assert.equal(p.chain.shown.size, 0);
+});
+
+// (margin - block) / 2: a clock behind by d leaves the clock's cancel (margin - d) to be taken in, and it needs a
+// block; the alarm sounds at half that slack, long before the clock alone would cancel late.
+test("the clock's distance from the latest block is an alarm past (margin - block time) / 2, either way; it changes nothing sent", async () => {
+  const offBy = async (s: number, cfg: Partial<EngineConfig> = {}) => {
+    const p = await setup(1, cfg);
+    p.store.add(entry(), TILL, T0);
+    p.advance(60);
+    p.chain.mineEmpty(1);
+    p.chain.heartbeat = false;
+    p.advance(s);
+    const r = await p.engine.tick();
+    return { r, line: alarms(r).find((l) => l.startsWith("clock: ")) ?? null };
+  };
+  const at14 = await offBy(14);
+  assert.deepEqual([at14.r.clockOffset, at14.r.clockAlarmAt, at14.line], [14, 14, null], "margin 30, blocks 2 s: 14 s is within");
+  const ahead = await offBy(15);
+  assert.equal(ahead.r.clockOffset, 15);
+  assert.match(ahead.line ?? "", /^clock: the machine's clock is 15 s from the latest block's time \(alarm past 14 s\)/);
+  const behind = await offBy(-15);
+  assert.equal(behind.r.clockOffset, -15);
+  assert.match(behind.line ?? "", /clock is -15 s from/);
+  assert.deepEqual([(await offBy(0)).line, (await offBy(-14)).line], [null, null]);
+  assert.match((await offBy(11, { blockSeconds: 10 })).line ?? "", /alarm past 10 s/, "slower blocks: (30 - 10) / 2");
+  // Only an alarm: a run offset past it but within the veto sends what one in step would.
+  const [near, far] = [await offBy(9, { marginSeconds: 10, freshnessSeconds: 10 }), await offBy(0, { marginSeconds: 10, freshnessSeconds: 10 })];
+  assert.match(near.line ?? "", /alarm past 4 s/);
+  assert.deepEqual([near.r.vetoed, near.r.posted], [far.r.vetoed, far.r.posted]);
+  const p = await setup(1);
+  p.chain.failReads.add("latest");
+  const failed = await p.engine.tick();
+  assert.deepEqual([failed.clockOffset, alarms(failed).some((l) => l.startsWith("clock: "))], [null, false], "no latest read, no offset");
 });
 
 test("under the freshness veto nothing is raised, sent again or signed again; a cancel at the margin still goes", async () => {

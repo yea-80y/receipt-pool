@@ -101,6 +101,11 @@ export interface EngineConfig {
   marginSeconds: number;
   /** Nothing is sent unless the machine's clock is within this of the agreed latest block's time (SPEC §9, P: 10 s). */
   freshnessSeconds: number;
+  /**
+   * The chain's block time (default 2 s, Base's). It sets when the clock's distance from the chain is an alarm: with
+   * the reads failing the clock alone cancels at the margin, and a cancel needs a block to be taken in.
+   */
+  blockSeconds?: number;
   /** A post pending this long (block time) since its current price was sent is raised 25% on both fees; twice at most. */
   stuckSeconds: number;
   /**
@@ -131,7 +136,7 @@ export interface EngineConfig {
 export const ROLE_DEFAULTS = { role: "main", otherKeys: [] } as const satisfies Pick<EngineConfig, "role" | "otherKeys">;
 
 /** Sending defaults the decisions give (P); the margin has none and must be set. */
-export const SEND_DEFAULTS = { freshnessSeconds: 10, stuckSeconds: 6, resendSeconds: 30 } as const;
+export const SEND_DEFAULTS = { freshnessSeconds: 10, stuckSeconds: 6, resendSeconds: 30, blockSeconds: 2 } as const;
 
 /** Fee raises a post may have at one nonce; a third failure is a cancel at the margin (D11). */
 export const MAX_RAISES = 2;
@@ -186,6 +191,14 @@ export interface TickReport {
   filler: boolean;
   /** The turn this tick could sign under (its window and deadline), or null: no new Post this tick. */
   turn: Turn | null;
+  /** The machine's clock less the agreed latest block's time, in whole seconds; null when the latest read failed. */
+  clockOffset: number | null;
+  /**
+   * Past this either way the offset is an alarm: half of what the margin leaves once a cancel has had one block to be
+   * taken in. A clock that far behind still cancels in time with the reads failing; a correct clock, at most a block
+   * and a read's latency off, never comes near it; blocks that stop coming trip it too.
+   */
+  clockAlarmAt: number;
 }
 
 /**
@@ -197,6 +210,9 @@ export function alarms(r: TickReport): string[] {
     ...r.failed.map((f) => `read failed: ${f.slice(0, 200)}`),
     ...r.unspent.map((root) => `dead, not taken apart: ${root} has a transaction not yet spent at the safe block`),
     ...r.public.map((root) => `public: ${root} was mined and has not landed; it goes out again as the same bytes, never apart`),
+    ...(r.clockOffset !== null && Math.abs(r.clockOffset) > r.clockAlarmAt
+      ? [`clock: the machine's clock is ${r.clockOffset} s from the latest block's time (alarm past ${r.clockAlarmAt} s): with the reads failing it alone cancels at the margin; check its time source, or whether blocks have stopped`]
+      : []),
   ];
 }
 
@@ -231,6 +247,7 @@ export class Engine {
   private readonly keys: readonly Hex[];
   private readonly own: ReadonlySet<Hex>;
   private readonly other: ReadonlySet<Hex>;
+  private readonly clockAlarmAt: number;
   protected readonly rule: TurnRule;
 
   constructor(
@@ -256,6 +273,9 @@ export class Engine {
     if (cfg.role === "standby" && cfg.otherKeys.length === 0) throw new Error("a standby takes its turns from the main's batches: give the main's keys (otherKeys)");
     if (!whole(cfg.freshnessSeconds, 0)) throw new Error("freshnessSeconds: a whole number of seconds");
     if (!whole(cfg.stuckSeconds, 1) || !whole(cfg.resendSeconds, 1)) throw new Error("stuckSeconds, resendSeconds: whole numbers of seconds above 0");
+    const block = cfg.blockSeconds ?? SEND_DEFAULTS.blockSeconds;
+    if (!whole(block, 1)) throw new Error("blockSeconds: a whole number of seconds above 0");
+    this.clockAlarmAt = (cfg.marginSeconds - block) / 2;
   }
 
   /**
@@ -293,6 +313,8 @@ export class Engine {
       failed: [],
       filler: false,
       turn: null,
+      clockOffset: null,
+      clockAlarmAt: this.clockAlarmAt,
     };
 
     // (0) Before any read that can fail: every post in the journal that may still be mined and has no cancel is
@@ -340,6 +362,7 @@ export class Engine {
     for (const b of batchesOf(lat)) latestRoots.set(toHex(b.root) as Hex, b.index);
     const fresh = Math.abs(this.clock() - Number(lat.block.time) * 1000) <= this.cfg.freshnessSeconds * 1000;
     report.vetoed = !fresh;
+    report.clockOffset = Math.floor(this.clock() / 1000) - Number(lat.block.time);
     const baseFee = await this.chain.baseFee();
 
     // D19: an entry whose own bytes a batch of either set carries, final but not yet taken in, safe or latest, is not
