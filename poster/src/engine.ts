@@ -77,8 +77,8 @@ export interface ChainPort {
    */
   mined(hashes: readonly Hex[]): Promise<boolean>;
   /**
-   * Whether either reading operator holds a successful receipt for any of these posts: our own transaction landed the
-   * batch. Throws when one gives no answer and the other shows none.
+   * Whether both reading operators hold a successful receipt for the same one of these posts: our own transaction
+   * landed the batch. Throws when either gives no answer.
    */
   landedOwn(hashes: readonly Hex[]): Promise<boolean>;
 }
@@ -632,10 +632,11 @@ export class Engine {
       this.sentAt.set(send, { at: T, version, since: s && s.version === version ? s.since : T });
     }
 
-    // A landing at the latest block frees the key only when our own post made it: the next post's nonce then follows
-    // it, so a reorg that drops the one holds the other back. Another sender's transaction is tied to none of our
-    // nonces, and the next post could be mined where that landing no longer is, refused BadSeq: the key waits until
-    // the landing is at the safe block. So does one whose receipts give no answer.
+    // A landing at the latest block frees the key only when our own post made it, by both reading operators' receipts:
+    // the next post's nonce then follows it, so a reorg that drops the one holds the other back. Another sender's
+    // transaction is tied to none of our nonces, and the next post could be mined where that landing no longer is,
+    // refused BadSeq: the key waits until the landing is at the safe block. So does one whose receipts disagree or give
+    // no answer.
     const settled = new Set<Hex>();
     if (spent === next) {
       for (const x of this.store.openBatches()) {

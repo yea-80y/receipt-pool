@@ -176,21 +176,26 @@ export class RpcChain implements ChainPort {
    * "mined": one operator's receipt is enough, and no answer from one while the other shows none is no verdict.
    */
   async mined(hashes: readonly Hex[]): Promise<boolean> {
-    return this.receipt(hashes, (r) => r !== null);
-  }
-
-  /** A receipt with status 1 from either reader for any of the posts: it landed its batch. The same answers as `mined`. */
-  async landedOwn(hashes: readonly Hex[]): Promise<boolean> {
-    return this.receipt(hashes, (r) => (r as { status?: unknown } | null)?.status === "0x1");
-  }
-
-  private async receipt(hashes: readonly Hex[], fits: (r: unknown) => boolean): Promise<boolean> {
-    const asked = await Promise.allSettled(
-      this.ops.map(async (op) => (await batch(op.transport, hashes.map((h) => ({ method: "eth_getTransactionReceipt", params: [h] })))).some(fits)),
-    );
-    if (asked.some((a) => a.status === "fulfilled" && a.value)) return true;
+    const asked = await Promise.allSettled(this.ops.map((op) => this.receipts(op, hashes)));
+    if (asked.some((a) => a.status === "fulfilled" && a.value.some((r) => r !== null))) return true;
     for (const a of asked) if (a.status === "rejected") throw a.reason;
     return false;
+  }
+
+  /**
+   * Both readers hold a receipt with status 1 for the same post: it landed its batch. This frees a key at an unsafe
+   * block, the dangerous direction, so it takes both, as every read that lets the poster act does; any other pair of
+   * answers is false and the key waits for the safe block. An operator with no answer throws, so the tick reports it.
+   */
+  async landedOwn(hashes: readonly Hex[]): Promise<boolean> {
+    const [a, b] = await Promise.all(this.ops.map((op) => this.receipts(op, hashes)));
+    const ok = (r: unknown) => (r as { status?: unknown } | null)?.status === "0x1";
+    return hashes.some((_, i) => ok(a![i]) && ok(b![i]));
+  }
+
+  /** One reader's receipt for each hash, in order (null where it holds none). */
+  private async receipts(op: Operator, hashes: readonly Hex[]): Promise<unknown[]> {
+    return batch(op.transport, hashes.map((h) => ({ method: "eth_getTransactionReceipt", params: [h] })));
   }
 
   async broadcast(raw: Hex): Promise<string | null> {
