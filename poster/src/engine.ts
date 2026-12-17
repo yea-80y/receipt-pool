@@ -450,7 +450,10 @@ export class Engine {
    * tell whether the due one landed, and a later post mined behind its cancel would be refused BadSeq. And every cancel
    * the journal holds goes again, on every tick, whatever its batch became: a lost request, or a pool that dropped it,
    * must not leave a post to be mined past its deadline while the reads fail (no read here says which nonces are
-   * spent). Highest nonce first, stopping at the first the operator does not take.
+   * spent). Highest nonce first. The first the operator does not take stops the walk: nothing below it is signed or
+   * sent while a cancel above it is not in the pool. The first it answers as spent stops the sending: nonces are spent
+   * in order, so every one below is spent too, and the walk never runs down the whole journal; a post below it that is
+   * due a cancel still has one journaled, or it would stay due and doom every later post of its key on later ticks.
    */
   private async clockCancels(report: TickReport): Promise<void> {
     const t = this.now(null) + BigInt(this.cfg.marginSeconds);
@@ -459,12 +462,16 @@ export class Engine {
       const due = lane.filter((a) => a.cancel === null && t > a.deadline && this.store.batches.get(a.root)!.outcome === "open");
       const lowest = due.length ? Math.min(...due.map((a) => a.nonce)) : Infinity;
       const go = lane.filter((a) => a.cancel !== null || a.nonce >= lowest);
+      let spent = false;
       for (const a of go.sort((x, y) => y.nonce - x.nonce)) {
         if (a.cancel === null) {
           this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.txs[a.txs.length - 1]!, 0n)));
           report.cancelled.push(a.root);
         }
-        if (!taken(await this.chain.broadcast(a.cancel!.raw))) break;
+        if (spent) continue;
+        const answer = await this.chain.broadcast(a.cancel!.raw);
+        if (!taken(answer)) break;
+        spent = answer !== null;
       }
     }
   }

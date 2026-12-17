@@ -900,6 +900,78 @@ test("the clock's step cancels every later post of the key with a due one, the l
   }
 });
 
+test("the clock's step walks the journal's cancels down to the first spent nonce: one request a key a tick in normal running, however long the journal", async () => {
+  const p = await setup(1);
+  for (let w = 0; w < 3; w++) {
+    p.at(w, 1);
+    p.chain.makeSafe();
+    p.store.add(entry(), TILL, p.clock.t);
+    assert.deepEqual((await p.engine.tick()).posted, [`w:${1000 + w}`]);
+    p.chain.mine(); // landed
+    p.at(w, 270);
+    assert.equal((await p.engine.tick()).cancelled.length, 1, "a landed post's cancel at its margin, answered nonce too low");
+    p.chain.finalise();
+  }
+  assert.deepEqual(p.store.lane(0).map((a) => a.cancel !== null), [true, true, true]);
+  const asked: number[] = [];
+  p.chain.lose = (tx) => {
+    if (tx.kind === "cancel") asked.push(tx.nonce);
+    return null;
+  };
+  for (const how of ["reads answering", "reads failing", "after a restart, reads failing"] as const) {
+    if (how === "reads failing") for (const tag of ["finalized", "safe", "latest"] as const) p.chain.failReads.add(tag);
+    if (how !== "reads answering" && how !== "reads failing") await p.restart();
+    p.advance(5);
+    asked.length = 0;
+    await p.engine.tick();
+    assert.deepEqual(asked, [2], `${how}: the newest cancel only, answered nonce too low`);
+  }
+  // A post pending past its margin: its cancel in the pool goes twice a tick (the clock's step, then the upkeep's every
+  // tick until mined), and the walk stops at the spent nonce below it.
+  p.chain.failReads.clear();
+  p.at(3, 1);
+  p.chain.makeSafe();
+  p.chain.censorPosts = true;
+  assert.deepEqual((await p.engine.tick()).posted, ["w:1003"]);
+  p.at(3, 270);
+  await p.engine.tick();
+  assert.equal(p.chain.pooled(0, 3)!.kind, "cancel");
+  for (const [reads, want] of [["answering", [3, 2, 3]], ["failing", [3, 2]]] as const) {
+    if (reads === "failing") p.chain.failReads.add("latest");
+    p.advance(5);
+    asked.length = 0;
+    await p.engine.tick();
+    assert.deepEqual(asked, want, `reads ${reads}`);
+  }
+});
+
+test("two landed posts at their margin in one tick: the higher cancel is sent and answered spent, the lower journaled unsent, so neither dooms a later post", async () => {
+  const p = await setup(1);
+  p.store.add(entry(), TILL, T0);
+  const [first, second] = book(p.store, T0S + 2n, 13);
+  await p.engine.tick();
+  p.chain.mine(); // the base batch lands in the first half: the main holds the window
+  p.store.add(entry(), TILL, T0);
+  p.at(0, 3);
+  assert.deepEqual((await p.engine.tick()).posted, [first]);
+  p.chain.makeSafe();
+  p.chain.mine(); // landed by our own post, at an unsafe block
+  const asked: number[] = [];
+  p.chain.lose = (tx) => {
+    if (tx.kind === "cancel") asked.push(tx.nonce);
+    return null;
+  };
+  p.at(0, 270);
+  const r = await p.engine.tick();
+  assert.deepEqual([r.cancelled.length, asked], [2, [1]], "both journaled; the lower not sent, its nonce below a spent one");
+  p.at(0, 280);
+  p.chain.censorPosts = true;
+  assert.deepEqual((await p.engine.tick()).posted, [second]);
+  p.at(0, 285);
+  const later = await p.engine.tick();
+  assert.deepEqual([later.cancelled, p.chain.pooled(0, 2)?.kind], [[], "post"], "the later post is live: nothing due below it dooms it");
+});
+
 test("blocks stop with a post pending: the clock cancels it at its margin, so the first block after the halt mines the cancel", async () => {
   const p = await setup(1);
   p.store.add(entry(), TILL, T0);
