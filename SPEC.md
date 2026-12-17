@@ -403,8 +403,9 @@ for readers and relayers that follow from the contract:
   a batch that did not land goes out again as the same bytes (§9). One case it cannot close: a third party that
   holds a signed post lands it first while the poster's own copy is on its way; that copy is refused BadSeq with
   the same payload as the batch that landed, which shows nothing more. Outside normal running: a poster stopped, or
-  unable to reach its send operator, for longer than the margin while a post is pending. That post can be mined
-  after its deadline; its payload is then public, and with it which of its entries the other set has also posted.
+  unable to reach its send operator, for longer than the margin while a post is pending, or a reorg of the unsafe
+  head puts a landed post back past its deadline before the poster's next tick. That post can be mined after its
+  deadline; its payload is then public, and with it which of its entries the other set has also posted.
 - A relayer simulates every send and re-send just before it, on the operator it sends to, at the latest block both
   operators show (pinned by its hash): a refused simulation's nonce goes to a transaction that posts nothing, and
   one with no answer sends nothing. It never sends two copies, and sends only while the later of the latest block's
@@ -1244,11 +1245,13 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
     it shows only to whoever saw the dead batch. A batch is dead when a safe block (Turns) is timed past every
     deadline it was signed with and its root is in no batch of either poster set as of that block (a batch of any
     other key keeps none alive). A dead batch is taken apart only once its key's nonce at the safe block has passed
-    every transaction it was sent in, and only if none of them carried it on chain. A batch whose bytes were once in
-    a block, its own post mined and refused or landed in a block since replaced, is public for good: it is never
-    taken apart, and goes out again as the same 4,000 bytes, also when entries of it have landed in a batch of the
-    other set meanwhile. Signing the same batch again with the same seq needs no such wait: of two posts with one
-    seq only one can land.
+    every transaction it was sent in, and only if none of them carried it on chain. A batch is public for good once
+    the poster has seen its bytes in a block, its own post mined and refused or landed in a block since replaced: it
+    is never taken apart, and goes out again as the same 4,000 bytes, also when entries of it have landed in a batch
+    of the other set meanwhile. The poster sees only what its reads show. A post mined in a block that was replaced
+    before any read showed it, refused or landed, leaves nothing to find: the poster takes its batch apart like any
+    other dead one, and whoever kept the replaced block can set it beside the batch its entries land in. Signing the
+    same batch again with the same seq needs no such wait: of two posts with one seq only one can land.
   - **One unlanded post a poster key.** No `Post` is signed for a key while an earlier one of that key has neither
     landed (its root in a batch of either poster set at the latest block both operators show) nor died, or while a
     transaction of its gas key is unmined. A key whose previous batch was landed by someone else's transaction
@@ -1259,10 +1262,15 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
     transfer to its sender once the later of the latest agreed block's time and the poster's own clock, plus the
     margin, is past its deadline, so it cannot land late as a public refusal. The clock can replace a post or hold a
     send; it never gives a turn or a deadline. This step needs no read of the stream and is taken first in every
-    tick, from the poster's own record (a replacement for a post already mined only fails). So, at once, is a post
-    behind a replaced one that did not land (it would be refused BadSeq) and the poster's own copy of a post a third
-    party landed first. Replacements go out highest nonce first, none below one the operator did not take, so no
-    later post is mined behind the one that dooms it, and again until mined.
+    tick, from the poster's own record and its clock alone (a replacement for a post already mined only fails). With
+    no read it cannot tell whether the post it replaces landed, so every later post of the same key is replaced with
+    it: a later post mined behind the replacement would be refused BadSeq. The price is a later post replaced that
+    would have landed. Every replacement already in the record goes out again in this step on every tick, whatever
+    its batch became since, so a lost request or a pool that dropped it cannot leave a post to be mined past its
+    deadline while the reads fail. Replacements go out highest nonce first: none below one the operator did not
+    take, so no later post is mined behind the one that dooms it, and none below one it answers as already spent,
+    since nonces are spent in order. Once the reads answer, the same tick also replaces a post behind a replaced one
+    that did not land (it would be refused BadSeq) and the poster's own copy of a post a third party landed first.
   - **Sent to one operator, never one that shows its pool** (serves `txpool_*` to the public). The poster asks it
     `txpool_status`, `txpool_content` and `txpool_inspect`, each on its own, and does not start on any answer
     unless the operator is the poster's own.

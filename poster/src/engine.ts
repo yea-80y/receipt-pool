@@ -345,8 +345,8 @@ export class Engine {
     // D19: an entry whose own bytes a batch of either set carries, final but not yet taken in, safe or latest, is not
     // placed again (a tag under other bytes may be junk, and settles nothing); once that batch is final it leaves for
     // good, and if the batch is gone it is placed again. Before any batch carries entries, every batch of both sets
-    // up to the safe block has been read with its payload: while one is unknown, or the safe read is missing,
-    // filler only.
+    // up to the latest block both operators show has been read with its payload: while one is unknown, or the safe
+    // read is missing, filler only.
     const held = new Set<Hex>();
     let unknown = safe === null;
     for (const b of [...unread, ...(safe ? batchesOf(safe) : []), ...batchesOf(lat)]) {
