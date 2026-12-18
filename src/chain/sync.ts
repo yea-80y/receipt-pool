@@ -108,12 +108,12 @@ export type SyncFailure =
   | "not-this-event"
   /**
    * The stream (or a poster) shows fewer batches than the checkpoint already read; or a seat book fewer sales. A
-   * starting point given alone (syncStream's `from`, syncPosters' points without `fromBlock`, syncSeatSales' head)
+   * starting point given alone (syncStream's `from` or syncPosters' points without `fromBlock`, syncSeatSales' head)
    * carries no block, so this is also what an honest operator lagging below the block the point was read at gives
    * (the sync reads at the lower of the two operators' blocks): the same point carries on once both are past it.
    * Such a caller should try again before treating it as a contradiction. syncDoorV2 compares its checkpoint's block
-   * first, and syncPosters the block given as `fromBlock`: each answers a lag with "behind-checkpoint" instead, so
-   * from them this is a contradiction.
+   * first, and syncStream and syncPosters the block given as `fromBlock`: each answers a lag with "behind-checkpoint"
+   * instead, so from them this is a contradiction.
    */
   | "head-below-checkpoint"
   /** No source gave records that continue from the starting pair to the head. */
@@ -420,6 +420,17 @@ export interface StreamSyncOptions extends SyncOptions {
   recordsOnly?: boolean;
   /** No budget: every payload no source gave is asked for. */
   payloadBudget?: PayloadBudget;
+  /**
+   * The block `from` was read at. A read at a block below it throws "behind-checkpoint" before asking anything more;
+   * at or past it, a stream shorter than `from` is a contradiction.
+   */
+  fromBlock?: bigint;
+}
+
+/** A starting point's block, checked; undefined when the caller gave none. */
+function blockOk(b: bigint | undefined): bigint | undefined {
+  if (b !== undefined && (typeof b !== "bigint" || b < 0n)) throw new Error("fromBlock must be a block number");
+  return b;
 }
 
 /**
@@ -434,8 +445,13 @@ export async function syncStream(
 ): Promise<StreamSync> {
   const from = opts.from ?? STREAM_START;
   const budget = budgetOk(opts.payloadBudget);
+  const fromBlock = blockOk(opts.fromBlock);
   const { ops: o, sources } = stoppable(ops, opts.payloadSources ?? [], opts.signal);
-  const ab = await agreedBlock(o, target.chainId, opts.blockTag ?? "finalized");
+  const tag = opts.blockTag ?? "finalized";
+  const ab = await agreedBlock(o, target.chainId, tag);
+  if (fromBlock !== undefined && ab.at.number < fromBlock) {
+    throw new SyncError("behind-checkpoint", `the ${tag} block both operators show is ${ab.at.number}, the point was read at ${fromBlock}`);
+  }
   const [h] = await agreed(o, [ab.call(target.stream, CALLS.head())], () => "head()");
   const head = decoded(() => DECODE.head(h!));
   const records = await recordsToHead(o, ab.call, target.stream, from, head, opts.recordsPerCall ?? 512);
@@ -704,8 +720,7 @@ export async function syncPosters(
     return { count: f.count, fingerprint: f.fingerprint.slice() };
   });
   const limits = ownLimits(opts);
-  const fromBlock = opts.fromBlock;
-  if (fromBlock !== undefined && (typeof fromBlock !== "bigint" || fromBlock < 0n)) throw new Error("fromBlock must be a block number");
+  const fromBlock = blockOk(opts.fromBlock);
 
   const budget = budgetOk(opts.payloadBudget);
   const { ops: o, sources } = stoppable(ops, opts.payloadSources ?? [], opts.signal);
