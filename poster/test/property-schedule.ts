@@ -38,8 +38,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildBatch, chunkAddress, entryAt, toHex, type Bytes } from "../../src/index.ts";
-import { RpcError, SyncError, type PostersSync } from "../../src/chain/index.ts";
-import { Engine, payloadIds, type ChainPort, type EngineConfig, type LaneState, type PostCall, type TickReport } from "../src/engine.ts";
+import { RpcError, SyncError, type BlockTag, type PostersSync } from "../../src/chain/index.ts";
+import { Engine, alarms, noAnswer, payloadIds, type ChainPort, type EngineConfig, type LaneState, type PostCall, type TickReport } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, TILL_PLACES, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store, entryId } from "../src/store.ts";
 import { mainHeldTurn, windowOf, type Turn } from "../src/turn.ts";
@@ -164,6 +164,8 @@ export interface Scene {
   standby: Side;
   limits: RateLimits;
   tick: (s: Side) => Promise<void>;
+  /** Stops the set's program and starts it again from its journal. */
+  restart: (s: Side) => Promise<void>;
   /** Hands a till's entry to both sets. */
   hand: (e: Bytes) => Hex;
   /** Ticks run so far: the index the next tick gets. */
@@ -183,7 +185,9 @@ export interface Scene {
  * (rule 3); "step0-once", the clock's step as it was before it sent its cancels again (each cancel sent once, at its
  * margin); "no-clock-cancel", no clock's step at all; "bare-dropped", a batch of the other set a read shows without its
  * bytes left out of what the tick judges, as if not there (filler only while one is shown so; run in its own scene,
- * the seeded schedules seldom reach it). A take-apart without its gates is no control here: with entries
+ * the seeded schedules seldom reach it); "unread-in-memory", the note of a batch shown without its bytes kept in memory
+ * only, lost at a restart; "unread-quiet-when-gone", its alarm said only while a read still shows the batch (both in
+ * the same scene). A take-apart without its gates is no control here: with entries
  * bound to every batch a read shows, no schedule reached a pair it would make (the unit tests hold those gates).
  */
 export type Control =
@@ -197,7 +201,9 @@ export type Control =
   | "free-when-spent"
   | "step0-once"
   | "no-clock-cancel"
-  | "bare-dropped";
+  | "bare-dropped"
+  | "unread-in-memory"
+  | "unread-quiet-when-gone";
 
 /** The clock's step before it sent its cancels again: a key's journaled cancels go only beside a newly due one. */
 class StepZeroOnce extends Engine {
@@ -291,19 +297,19 @@ export interface RateLimits {
 
 /**
  * A set's operators under rate limits, as the transport leaves them after its re-tries run out. A refused read,
- * nonce, receipt, base fee or simulation fails as the library fails it; a refused send is answered "HTTP 429", not
- * taken. A read that is answered can still lack some payloads: the requests for them were refused, the records'
+ * nonce, receipt, base fee or simulation fails as the library fails it; a refused send is not taken, and has no
+ * answer, as RpcChain says it. A read that is answered can still lack some payloads: the requests for them were refused, the records'
  * were not. A payload once given is kept, as RpcChain keeps it. A simulation or a send refused for the rate still
  * reached the operator, so its payload counts as shown. `seen` hears of every batch a read answered, with its bytes
  * or without; `refusedSend` of every send refused, for the record of what the schedule failed.
  */
-function rateLimited(
+export function rateLimited(
   port: ChainPort,
   chain: FakeChain,
   offset: number,
   limits: RateLimits,
   draw: () => number,
-  hooks: { seen: (root: Hex, bytes: boolean) => void; refusedSend: (tx: { key: number; nonce: number }) => void; isOwn: (root: Hex) => boolean },
+  hooks: { seen: (root: Hex, bytes: boolean, tag: BlockTag) => void; refusedSend: (tx: { key: number; nonce: number }) => void; isOwn: (root: Hex) => boolean },
   control: Control,
 ): ChainPort {
   const refused = (chance = limits.some) => {
@@ -315,17 +321,18 @@ function rateLimited(
   const kept = new Set<Hex>();
   return {
     ...port,
-    baseFee: async () => {
+    baseFee: async (...a) => {
       if (refused()) throw no("eth_getBlockByNumber");
-      return port.baseFee();
+      return port.baseFee(...a);
     },
-    nonce: async (k, at) => {
+    nonce: async (...a) => {
       if (refused()) throw no("eth_getTransactionCount");
-      return port.nonce(k, at);
+      return port.nonce(...a);
     },
-    posters: async (tag, keys, from, fromBlock) => {
+    posters: async (...a) => {
+      const tag = a[0];
       if (refused()) throw new SyncError("rpc", `operator a: HTTP 429 at ${tag}`);
-      const sync = await port.posters(tag, keys, from, fromBlock);
+      const sync = await port.posters(...a);
       const posters = sync.posters.map((p) => ({
         ...p,
         batches: p.batches.flatMap((b) => {
@@ -333,7 +340,7 @@ function rateLimited(
           const bare = b.payload === null || (!kept.has(root) && refused(Math.max(limits.some, limits.payloads)));
           if (!bare) kept.add(root);
           if (bare) stats.barePayloads++;
-          hooks.seen(root, !bare);
+          hooks.seen(root, !bare, tag);
           if (!bare) return [b];
           // The control: a batch shown without its bytes left out of what the tick judges (its final read aside, which
           // folds every record), as if it were not there.
@@ -343,33 +350,44 @@ function rateLimited(
       }));
       return { ...sync, posters };
     },
-    simulate: async (k, call, at, gas) => {
-      if (!refused()) return port.simulate(k, call, at, gas);
+    simulate: async (...a) => {
+      if (!refused()) return port.simulate(...a);
+      const [k, call] = a;
       chain["show"](offset + k, call);
       throw no("eth_call");
     },
-    broadcast: async (raw) => {
-      if (!refused()) return port.broadcast(raw);
-      const tx = chain["byRaw"].get(raw);
+    broadcast: async (...a) => {
+      if (!refused()) return port.broadcast(...a);
+      const tx = chain["byRaw"].get(a[0]);
       if (tx?.call) chain["show"](tx.key, tx.call);
       if (tx) hooks.refusedSend(tx);
-      return "HTTP 429: too many requests";
+      // As RpcChain says a send refused for the rate: no answer, so nothing known of what the operator did.
+      return noAnswer(no("eth_sendRawTransaction").message);
     },
-    mined: async (hashes) => {
+    mined: async (...a) => {
       if (refused()) throw no("eth_getTransactionReceipt");
-      return port.mined(hashes);
+      return port.mined(...a);
     },
-    landedOwn: async (hashes) => {
+    landedOwn: async (...a) => {
       if (refused()) throw no("eth_getTransactionReceipt");
-      return port.landedOwn(hashes);
+      return port.landedOwn(...a);
     },
   };
+}
+
+/** After one tick of a set: the batches its store holds noted unread; whether its alarms said so (null: the tick threw). */
+interface Evidence {
+  tick: number;
+  unread: Set<Hex>;
+  alarmed: boolean | null;
 }
 
 /** One sighting of a batch by a set's read: the tick it was in (a restart's read between two: halfway), with its bytes or not. */
 export interface Sighting {
   tick: number;
   bytes: boolean;
+  /** The read's block tag: a batch the finalised read shows is final, and needs no note when shown without bytes. */
+  tag?: BlockTag;
 }
 
 /**
@@ -521,6 +539,11 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       ["standby", new Map()],
     ]);
     const frozenIn = new Map<Hex, number>();
+    /** Per set, after each of its ticks: the batches its store holds noted unread, and whether its alarms said so. */
+    const evidence = new Map<SetName, Evidence[]>([
+      ["main", []],
+      ["standby", []],
+    ]);
     const madeBy = (root: Hex): SetName | null => {
       const s = chain.shown.get(root);
       return s === undefined ? null : (setOf.get(chain.addresses[s.key]!) ?? null);
@@ -533,9 +556,9 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         limits,
         rl.next,
         {
-          seen: (root, bytes) => {
+          seen: (root, bytes, tag) => {
             const of = sightings.get(name)!;
-            of.set(root, [...(of.get(root) ?? []), { tick: now.tick, bytes }]);
+            of.set(root, [...(of.get(root) ?? []), { tick: now.tick, bytes, tag }]);
           },
           refusedSend: (tx) => now.lost?.add(`${tx.key}:${tx.nonce}`),
           isOwn: (root) => madeBy(root) === name,
@@ -633,6 +656,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     const restart = async (s: Side) => {
       s.store.close();
       s.store = Store.open(s.dir);
+      if (control === "unread-in-memory") s.store.unread.clear();
       s.engine = engineFor(s.name, s.store, s.port, s.cfg);
       await startUp(s);
     };
@@ -695,8 +719,11 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       now.tick = ticks.length - 1;
       now.lost = ticking.lost;
       inStep0.add(s.name);
+      const kept: Evidence = { tick: now.tick, unread: new Set(), alarmed: null };
       try {
         const rep: TickReport = await s.engine.tick();
+        const said = control === "unread-quiet-when-gone" && rep.unread.gone === rep.unread.count ? alarms(rep).filter((l) => !l.startsWith("unread:")) : alarms(rep);
+        kept.alarmed = said.some((l) => l.startsWith("unread:"));
         if (rep.turn) stats.turns[s.name]++;
         if (rep.failed.length) stats.readFailures++;
         stats.requeued += rep.requeued.length;
@@ -717,6 +744,9 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         stats.threw++;
         log(`  ${s.name} tick threw ${(e as Error).message}`);
       } finally {
+        // The store on every tick, the alarm only where the tick gave a report.
+        kept.unread = new Set(s.store.unread);
+        evidence.get(s.name)!.push(kept);
         ticking = null;
         now.tick = ticks.length - 0.5;
         now.lost = null;
@@ -745,7 +775,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       standby.store.add(e, TILL, clock.t);
       return id;
     };
-    if (opts.scene) await opts.scene({ chain, clock, main, standby, limits, tick, hand, ticks: () => ticks.length, frozenIn, madeBy, log });
+    if (opts.scene) await opts.scene({ chain, clock, main, standby, limits, tick, restart, hand, ticks: () => ticks.length, frozenIn, madeBy, log });
     else for (let s = 0; s < steps && problems.length === 0; s++) {
       clock.t += (1 + r.int(4)) * 1000;
       if (trace) {
@@ -1061,8 +1091,23 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     // A batch of the other set that every read of the set up to the tick that froze the later payload showed without
     // its bytes, and none of that tick's reads showed at all, bound nothing (SPEC 9): counted apart as "bare". The SPEC
     // has the poster keep that root and alarm on every tick from the first such read to the end, so the excuse holds
-    // only with that record; this says what of it is missing (nothing is checked while the poster keeps no record).
-    const bareUnalarmed = (_set: SetName, _root: Hex, _frozenAt: number): string | null => null;
+    // only with that record; this says what of it is missing. The record starts at the first tick whose safe or latest
+    // read showed it without bytes and whose finalised read did not show it (a final batch needs no note), and runs
+    // through every later tick of the set up to N, restarts included: the store's note on each, and the alarm on each
+    // that gave a report.
+    const bareUnalarmed = (set: SetName, root: Hex, frozenAt: number): string | null => {
+      const seen = sightings.get(set)!.get(root) ?? [];
+      const finalAt = new Set(seen.filter((x) => x.tag === "finalized").map((x) => x.tick));
+      const from = seen.find((x) => x.tick <= frozenAt && x.tag !== "finalized" && !x.bytes && !finalAt.has(x.tick))?.tick;
+      if (from === undefined) return null;
+      const window = evidence.get(set)!.filter((e) => e.tick >= from && e.tick <= frozenAt);
+      stats.bareChecked++;
+      const gaps = window.flatMap((e) => [
+        ...(e.unread.has(root) ? [] : [`tick ${e.tick}: not noted unread`]),
+        ...(e.alarmed === false ? [`tick ${e.tick}: no unread alarm`] : []),
+      ]);
+      return gaps.length === 0 ? null : `ticks ${from}..${frozenAt}: ${gaps.slice(0, 4).join("; ")}${gaps.length > 4 ? ` (and ${gaps.length - 4} more)` : ""}`;
+    };
     const { worst } = judging({
       setOfRoot,
       frozenIn,
@@ -1206,6 +1251,8 @@ export const stats = {
   publicPairsLostRace: 0,
   /** The same, where every read of that set up to the tick that froze the later one showed the earlier without bytes. */
   publicPairsBare: 0,
+  /** Bare verdicts whose record (the store's note, the alarm) was checked over a window of the set's ticks. */
+  bareChecked: 0,
   /** Rate-limit spells started; calls refused for the rate; batches a read answered without bytes. */
   rateLimitSpells: 0,
   rateLimited: 0,

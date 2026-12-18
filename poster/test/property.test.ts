@@ -9,7 +9,9 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildBatch, chunkAddress, toHex } from "../../src/index.ts";
+import { buildBatch, chunkAddress, keccakString, toHex } from "../../src/index.ts";
+import { RpcError } from "../../src/chain/index.ts";
+import { RpcChain } from "../src/chain.ts";
 import { payloadIds } from "../src/engine.ts";
 import { FakeChain } from "./fake-chain.ts";
 import {
@@ -18,6 +20,7 @@ import {
   frontRunExcusedByRoot,
   judging,
   putBackLate,
+  rateLimited,
   rateScale,
   runSchedule,
   stats,
@@ -304,6 +307,25 @@ test("the judge: the boundary first, an own batch never bare, then when the set 
   assert.equal(apart.worst(laterToo, later), "bare", "first shown apart: only the later payload's set is judged");
 });
 
+// The model answers as RpcChain does: a send refused for the rate may have reached the operator, so the engine must
+// read it as no answer (watched, its cancel sent again), never as the operator's refusal.
+test("a send the wrapper refuses for the rate has no answer, as RpcChain's own; a read refused so throws", async () => {
+  const keyOf = (label: string) => toHex(keccakString(`receipt-pool poster test: ${label}`)) as `0x${string}`;
+  const real = new RpcChain(
+    { chainId: 31337n, stream: `0x${"22".repeat(20)}`, operators: [{ name: "a", url: "http://127.0.0.1:9" }, { name: "b", url: "http://127.0.0.1:9" }], sendUrl: "http://127.0.0.1:9" },
+    { poster: [keyOf("poster 0")], gas: [keyOf("gas 0")] },
+  );
+  (real as unknown as { one: () => Promise<never> }).one = async () => {
+    throw new RpcError("eth_sendRawTransaction: HTTP 429", { rateLimited: true });
+  };
+  const chain = new FakeChain(1, () => 1_700_000_000_000);
+  const hooks = { seen: () => {}, refusedSend: () => {}, isOwn: () => false };
+  const port = rateLimited(chain.view(0, 1), chain, 0, { some: 0, all: true, payloads: 0 }, () => 0, hooks, "none");
+  assert.equal(await port.broadcast("0x01"), await real.broadcast("0x01"));
+  assert.match((await port.broadcast("0x01")) ?? "", /^no answer: /);
+  await assert.rejects(port.nonce(0, "pending"), (e: unknown) => e instanceof RpcError && e.rateLimited);
+});
+
 test("the worse verdict of a pair judged both ways, by precedence", () => {
   const order: Verdict[] = ["placed", "uncancelled", "lostRace", "landedFirst", "bare", "unseen"];
   for (const [i, a] of order.entries()) {
@@ -342,6 +364,8 @@ test("a batch of the other set shown without its bytes: bare before the tick tha
       await s.tick(s.main);
       s.limits.payloads = 0;
       s.chain.reorgUnsafe(Number(s.chain.latestBlock - s.chain.safeBlock), false);
+      // The main's note of it outlives a restart: from its journal.
+      await s.restart(s.main);
     }
     const before = new Set(s.frozenIn.keys());
     for (let i = 0; i < 80 && seen.placedAt === undefined; i++) {
@@ -359,11 +383,21 @@ test("a batch of the other set shown without its bytes: bare before the tick tha
     s.chain.mine();
   };
 
-  const bare = stats.publicPairsBare;
+  const [bare, checked] = [stats.publicPairsBare, stats.bareChecked];
   const reorged: Seen = { signedWhileBare: [] };
   assert.deepEqual(await runSchedule(1, 0, null, "none", { scene: scene("reorged", reorged) }), []);
   assert.ok(reorged.batch !== undefined && reorged.bareAt !== undefined && reorged.placedAt! > reorged.bareAt, JSON.stringify(reorged));
   assert.equal(stats.publicPairsBare - bare, 1, "the standby's batch and the main's, judged bare");
+  assert.equal(stats.bareChecked - checked, 1, "and the main's record of it checked, from the tick it was shown bare to the tick that placed");
+  // The record broken two ways: the note lost at the restart; the alarm quiet once no read shows the batch.
+  for (const [control, gap] of [
+    ["unread-in-memory", /: ticks \d+\.\.\d+: tick \d+: not noted unread/],
+    ["unread-quiet-when-gone", /: ticks \d+\.\.\d+: tick \d+: no unread alarm/],
+  ] as const) {
+    const broken: Seen = { signedWhileBare: [] };
+    const problems = await runSchedule(1, 0, null, control, { scene: scene("reorged", broken) });
+    assert.ok(problems.some((p) => /main placed an entry of .*, shown it without bytes, in /.test(p) && gap.test(p)), `${control}: ${problems.join("\n")}`);
+  }
 
   const atN: Seen = { signedWhileBare: [] };
   assert.deepEqual(await runSchedule(1, 0, null, "none", { scene: scene("at N", atN) }), []);
