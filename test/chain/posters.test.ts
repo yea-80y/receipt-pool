@@ -417,6 +417,9 @@ test("syncPosters from points read at a block: an operator below it is behind, a
   // At the block itself the points carry on, and past it.
   const same = await syncPosters(ops(lagTo(readAt)), TARGET, [A, B], points, { fromBlock: readAt });
   assert.deepEqual([same.block.number, same.posters.map((p) => p.batches.length)], [readAt, [0, 0]]);
+  // The whole stream's read keeps the same line: one block below it is behind, the block itself carries on.
+  await assert.rejects(syncStream(ops(lagTo(readAt - 1n)), TARGET, { fromBlock: readAt, recordsOnly: true }), failsWith("behind-checkpoint"));
+  assert.equal((await syncStream(ops(lagTo(readAt)), TARGET, { fromBlock: readAt, recordsOnly: true })).block.number, readAt);
   await post(a, A, payload("from-block/3"));
   await a.finalise();
   const on = await syncPosters(ops(), TARGET, [A, B], points, { fromBlock: readAt });

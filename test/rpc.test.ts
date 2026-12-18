@@ -222,7 +222,8 @@ test("a request's time limit counts its pace wait: a read waiting for the pace p
   assert.equal(op.seen.length, 1);
 });
 
-test("a caller's stop ends the request at any stage as Stopped, the caller's own reason when it is one", async () => {
+// Its own deadline: a stop that goes unnoticed leaves a post waiting on a signal that will never fire again.
+test("a caller's stop ends the request at any stage as Stopped, the caller's own reason when it is one", { timeout: 10_000 }, async () => {
   class Cut extends Stopped {}
   for (const stage of ["pace", "request", "backoff"] as const) {
     const f = fakeClock();
@@ -274,6 +275,95 @@ test("over HTTP the time limit covers the whole answer: a server silent before i
       const took = performance.now() - start;
       assert.ok(took >= 290 && took < 2000, `${path}: ${took} ms`);
     }
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("an answer naming one call twice fails the whole batch, though it has one answer per call in number", async () => {
+  const t = { send: async (body: unknown) => (body as Req[]).map((r) => ok(r.id === 2 ? { ...r, id: 0 } : r)) };
+  await assert.rejects(batchSettled(t, calls(3)), /bad envelope/);
+});
+
+test("the pace's second: a full one frees exactly a second on, in one wait; a request over the budget goes alone; the budget is filled exactly", async () => {
+  const f = fakeClock();
+  const slept: number[] = [];
+  const clock: Clock = { now: f.clock.now, sleep: (ms, signal) => (slept.push(ms), f.clock.sleep(ms, signal)) };
+  const op = operator(f.now, (reqs) => reqs.map((r) => ok(r)));
+  const t = pacedTransport(op.post, { pace: new Pace(5, clock), timeoutMs: 5000 });
+  await f.run(batch(t, calls(2)));
+  await f.run(batch(t, calls(3)));
+  await f.run(batch(t, calls(1)));
+  assert.deepEqual(op.seen.map((s) => s.at), [0, 0, 1000], "2 + 3 fill a budget of 5 at once; the next call waits for the first second to pass");
+  assert.deepEqual(slept.filter((ms) => ms !== 5000), [1000], "one wait, for the time the second frees");
+  // Idle again, a request of 8 calls against a budget of 5 goes at once rather than never.
+  const g = fakeClock();
+  const big = operator(g.now, (reqs) => reqs.map((r) => ok(r)));
+  assert.deepEqual(await g.run(batch(pacedTransport(big.post, { pace: new Pace(5, g.clock), timeoutMs: 500 }), calls(8))), results(8));
+  assert.deepEqual(big.seen.map((s) => s.at), [0]);
+});
+
+test("sends count in the pace and never wait for it; reads wait behind them", async () => {
+  const f = fakeClock();
+  const op = operator(f.now, (reqs) => reqs.map((r) => ok(r)));
+  const pace = new Pace(5, f.clock);
+  const reads = pacedTransport(op.post, { pace });
+  const sends = pacedTransport(op.post, { pace, passPace: true });
+  await f.run(batch(reads, calls(5)));
+  await f.run(batch(sends, calls(1)));
+  assert.deepEqual(op.seen.map((s) => s.at), [0, 0], "a send passes a full pace at once");
+  const g = fakeClock();
+  const op2 = operator(g.now, (reqs) => reqs.map((r) => ok(r)));
+  const pace2 = new Pace(5, g.clock);
+  await g.run(batch(pacedTransport(op2.post, { pace: pace2, passPace: true }), calls(5)));
+  await g.run(batch(pacedTransport(op2.post, { pace: pace2 }), calls(1)));
+  assert.deepEqual(op2.seen.map((s) => s.at), [0, 1000], "a read waits for the second the sends filled");
+});
+
+test("a request refused for the rate with no code is asked again like any other", async () => {
+  const f = fakeClock();
+  const op = operator(f.now, (reqs, attempt) => (attempt === 0 ? new RpcError("too many requests", { rateLimited: true }) : reqs.map((r) => ok(r))));
+  assert.deepEqual(await f.run(batch(pacedTransport(op.post, { clock: f.clock, callsPerSecond: Infinity }), calls(2))), results(2));
+  assert.deepEqual(op.seen.map((s) => s.at), [0, 1000]);
+});
+
+test("a send whose signal has already aborted asks nothing and ends as Stopped", { timeout: 10_000 }, async () => {
+  const f = fakeClock();
+  const op = operator(f.now, (reqs) => reqs.map((r) => ok(r)));
+  const ctl = new AbortController();
+  ctl.abort(new Stopped("gone"));
+  await assert.rejects(f.run(batch(pacedTransport(op.post, { clock: f.clock, callsPerSecond: Infinity }), calls(1), ctl.signal)), Stopped);
+  assert.equal(op.seen.length, 0);
+});
+
+test("by default a batch goes 20 calls to a request", async () => {
+  const f = fakeClock();
+  const op = operator(f.now, (reqs) => reqs.map((r) => ok(r)));
+  assert.deepEqual(await f.run(batch(pacedTransport(op.post, { clock: f.clock, callsPerSecond: Infinity }), calls(45))), results(45));
+  assert.deepEqual(op.seen.map((s) => s.ids.length), [20, 20, 5]);
+});
+
+test("over HTTP a 429 is a refusal for the rate limit, asked again", async () => {
+  let n = 0;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      if (n++ === 0) {
+        res.writeHead(429);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify((JSON.parse(body) as Req[]).map((r) => ok(r))));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    assert.deepEqual(await batch(httpTransport(url, { timeoutMs: 5000 }), calls(2)), results(2));
+    assert.equal(n, 2);
   } finally {
     server.closeAllConnections();
     server.close();

@@ -12,7 +12,25 @@ import assert from "node:assert/strict";
 import { buildBatch, chunkAddress, toHex } from "../../src/index.ts";
 import { payloadIds } from "../src/engine.ts";
 import { FakeChain } from "./fake-chain.ts";
-import { boundary, frontRunExcused, frontRunExcusedByRoot, putBackLate, rateScale, runSchedule, stats, unattended, type Control, type Scene, type SetName, type Sighting, type TickRecord } from "./property-schedule.ts";
+import {
+  boundary,
+  frontRunExcused,
+  frontRunExcusedByRoot,
+  judging,
+  putBackLate,
+  rateScale,
+  runSchedule,
+  stats,
+  unattended,
+  worstOf,
+  type Control,
+  type JudgeInputs,
+  type Scene,
+  type SetName,
+  type Sighting,
+  type TickRecord,
+  type Verdict,
+} from "./property-schedule.ts";
 
 const RUNS = Number(process.env.PROP_RUNS ?? 20);
 const STEPS = Number(process.env.PROP_STEPS ?? 600);
@@ -205,6 +223,98 @@ test("the put-back and unattended excuses: in event order, and silent only for t
   }
 });
 
+// The judge of two public payloads sharing an entry, from inputs written by hand: the paths no engine of ours takes
+// today are the ones the oracle must still call right.
+test("the judge: the boundary first, an own batch never bare, then when the set first saw it", () => {
+  type H = `0x${string}`;
+  const other: H = "0xa1";
+  const own: H = "0xb1";
+  const later: H = "0xb2";
+  const laterToo: H = "0xb3";
+  const base = (over: Partial<JudgeInputs> = {}) => {
+    const bares: string[] = [];
+    const inputs: JudgeInputs = {
+      setOfRoot: (root) => (root === other ? "standby" : "main"),
+      frozenIn: new Map([[later, 10]]),
+      sightings: new Map(),
+      seenBy: () => undefined,
+      firstShownAt: () => 100,
+      inBlockAt: () => 200,
+      postsOf: () => [{ key: 0, nonce: 7 }],
+      cancelsSent: [],
+      bare: (set, earlier, l, frozenAt) => bares.push(`${set} ${earlier} ${l} ${frozenAt}`),
+      ...over,
+    };
+    return { ...judging(inputs), bares };
+  };
+  const shown = (root: H, ...s: Sighting[]) => new Map([["main" as SetName, new Map([[root, s]])]]);
+  const cases: [string, Partial<JudgeInputs>, H, Verdict, number][] = [
+    ["the other set's, shown bare before N only", { sightings: shown(other, { tick: 9, bytes: false }) }, other, "bare", 1],
+    ["the other set's, shown bare at N", { sightings: shown(other, { tick: 10, bytes: false }) }, other, "placed", 0],
+    ["the set's own, shown bare before N only", { sightings: shown(own, { tick: 9, bytes: false }) }, own, "placed", 0],
+    ["not shown up to N, never seen in a block", { sightings: shown(other, { tick: 11, bytes: true }) }, other, "unseen", 0],
+    ["no tick froze it, seen before it was shown", { frozenIn: new Map(), seenBy: () => ({ seal: 100, t: 5 }) }, other, "placed", 0],
+    ["no tick froze it, in a block before it was seen", { frozenIn: new Map(), seenBy: () => ({ seal: 250, t: 5 }) }, other, "landedFirst", 0],
+    ["no tick froze it, seen in the same event it went into a block", { frozenIn: new Map(), seenBy: () => ({ seal: 200, t: 5 }) }, other, "landedFirst", 0],
+    ["seen while it was out, never cancelled", { frozenIn: new Map(), seenBy: () => ({ seal: 150, t: 5 }) }, other, "uncancelled", 0],
+    [
+      "seen while it was out, its cancel sent by then",
+      { frozenIn: new Map(), seenBy: () => ({ seal: 150, t: 5 }), cancelsSent: [{ side: "main", key: 0, nonce: 7, t: 5 }] },
+      other,
+      "lostRace",
+      0,
+    ],
+    [
+      "seen while it was out, the other set's cancel",
+      { frozenIn: new Map(), seenBy: () => ({ seal: 150, t: 5 }), cancelsSent: [{ side: "standby", key: 0, nonce: 7, t: 5 }] },
+      other,
+      "uncancelled",
+      0,
+    ],
+  ];
+  for (const [what, over, earlier, verdict, bares] of cases) {
+    const j = base(over);
+    assert.equal(j.judge(earlier, later), verdict, what);
+    assert.equal(j.bares.length, bares, `${what}: told of the bare verdict`);
+  }
+  assert.deepEqual(base({ sightings: shown(other, { tick: 9, bytes: false }) }).bares, [], "told only when judged");
+
+  // Both ways when first shown together, the worse verdict; else only the later one is judged.
+  const both = base({
+    frozenIn: new Map([[later, 10], [laterToo, 10]]),
+    setOfRoot: (root) => (root === laterToo ? "standby" : "main"),
+    sightings: new Map([
+      ["main", new Map([[laterToo, [{ tick: 9, bytes: false }]]])],
+      ["standby", new Map([[later, [{ tick: 10, bytes: false }]]])],
+    ]),
+  });
+  assert.equal(both.judge(laterToo, later), "bare");
+  assert.equal(both.judge(later, laterToo), "placed");
+  assert.equal(both.worst(laterToo, later), "placed", "judged both ways: placed over bare");
+  assert.equal(both.worst(later, laterToo), "placed", "judged both ways, whichever is named first");
+  const apart = base({
+    frozenIn: new Map([[later, 10], [laterToo, 10]]),
+    firstShownAt: (root) => (root === laterToo ? 90 : 100),
+    setOfRoot: (root) => (root === laterToo ? "standby" : "main"),
+    sightings: new Map([
+      ["main", new Map([[laterToo, [{ tick: 9, bytes: false }]]])],
+      ["standby", new Map([[later, [{ tick: 10, bytes: false }]]])],
+    ]),
+  });
+  assert.equal(apart.worst(laterToo, later), "bare", "first shown apart: only the later payload's set is judged");
+});
+
+test("the worse verdict of a pair judged both ways, by precedence", () => {
+  const order: Verdict[] = ["placed", "uncancelled", "lostRace", "landedFirst", "bare", "unseen"];
+  for (const [i, a] of order.entries()) {
+    assert.equal(worstOf([a]), a);
+    for (const b of order.slice(i + 1)) {
+      assert.equal(worstOf([a, b]), a, `${a} over ${b}`);
+      assert.equal(worstOf([b, a]), a, `${a} over ${b}, either way round`);
+    }
+  }
+});
+
 // A batch of the other set shown without its bytes, on the real Engine, driven by hand: the seeded schedules seldom
 // line up a standby batch, a read of it with no bytes and the main's own turn. Shown so at N - 1 and taken out by a
 // reorg before the main places its entries at N: "bare", which SPEC 9 allows only with the poster's record of it.
@@ -270,7 +380,8 @@ test("a batch of the other set shown without its bytes: bare before the tick tha
 // answers and posts are left out of blocks holds it past its margin and its deadline. The clock's step cancels it at
 // its margin without a read; with no clock's step (the control), it is mined once posts are back, past its deadline.
 test("the clock's cancel: a post held past its margin while no read answers is cancelled, never mined late", async () => {
-  const scene = (spell: { held: boolean }) => async (s: Scene) => {
+  type Spell = { held: boolean; before?: Map<`0x${string}`, number>; frozenIn?: ReadonlyMap<`0x${string}`, number>; chain?: FakeChain };
+  const scene = (spell: Spell) => async (s: Scene) => {
     for (let k = 0; k < 5; k++) s.hand(new Uint8Array(160).map((_, i) => (i * 11 + k * 37 + 3) & 255));
     const pending = () => s.chain.pooledAll().some((x) => x.kind === "post" && s.main.port.addresses.includes(s.chain.addresses[x.key]!));
     for (let i = 0; i < 300 && !pending(); i++) {
@@ -280,6 +391,7 @@ test("the clock's cancel: a post held past its margin while no read answers is c
       await s.tick(s.main);
     }
     spell.held = pending();
+    [spell.before, spell.frozenIn, spell.chain] = [new Map(s.frozenIn), s.frozenIn, s.chain];
     for (const tag of ["finalized", "safe", "latest"] as const) s.chain.failReads.add(tag);
     s.chain.censorPosts = true;
     // Two windows: past any deadline the post can have.
@@ -292,10 +404,14 @@ test("the clock's cancel: a post held past its margin while no read answers is c
     s.chain.censorPosts = false;
     s.chain.mine();
   };
-  const clock = { held: false };
+  const clock: Spell = { held: false };
   assert.deepEqual(await runSchedule(1, 0, null, "none", { scene: scene(clock) }), []);
   assert.ok(clock.held, "a post of the main was out when the spell began");
-  const none = { held: false };
+  // What a payload binds was decided where it was first signed: one sent again under a new deadline keeps that tick.
+  const again = [...clock.before!.keys()].filter((r) => new Set(clock.chain!.postsOf(r).map((p) => p.nonce)).size > 1);
+  assert.ok(again.length > 0, "a payload signed before the spell went out again after it");
+  for (const [r, t] of clock.before!) assert.equal(clock.frozenIn!.get(r), t, `${r}: frozen at its first signing`);
+  const none: Spell = { held: false };
   const problems = await runSchedule(1, 0, null, "no-clock-cancel", { scene: scene(none) });
   assert.ok(none.held && problems.some((p) => /posts mined refused \(Expired/.test(p)), problems.join("\n"));
 });

@@ -97,3 +97,78 @@ test("a payload source still working is not waited for once the read is stopped"
   plain.abort();
   assert.ok((await settle(syncStream(ops, { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { signal: plain.signal }))) instanceof Stopped);
 });
+
+test("no payload source is asked once the read is stopped, wherever between two calls the stop comes", async () => {
+  for (let i = 0; i < 3; i++) await post(a, POSTERS[0]!, buildBatch(Array.from({ length: 25 }, () => new Uint8Array(randomBytes(160)))));
+  await a.finalise();
+  const t = httpTransport(a.url, LOCAL);
+  const ops: [Operator, Operator] = [
+    { name: "a", transport: t },
+    { name: "b", transport: t },
+  ];
+  let between = 0;
+  for (let hops = 0; hops < 30; hops++) {
+    const ctl = new AbortController();
+    const stop = new Stopped(`after ${hops}`);
+    const askedStopped: boolean[] = [];
+    const source = async () => {
+      askedStopped.push(ctl.signal.aborted);
+      if (askedStopped.length === 1) {
+        let p = Promise.resolve();
+        for (let i = 0; i < hops; i++) p = p.then(() => {});
+        void p.then(() => ctl.abort(stop));
+      }
+      return null;
+    };
+    const got = await settle(syncStream(ops, { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { signal: ctl.signal, payloadSources: [source] }));
+    assert.deepEqual(askedStopped.filter((x) => x), [], `stopped after ${hops} turns: a source asked once stopped`);
+    assert.equal(got, stop, `after ${hops} turns`);
+    if (askedStopped.length === 1) between++;
+  }
+  assert.ok(between > 0, "some stop fell between two calls of the source");
+});
+
+test("a Stopped thrown by a transport or a source itself ends the read with it, at whichever request, with no signal given", async () => {
+  for (let i = 0; i < 6; i++) await post(a, POSTERS[i % 2]!, buildBatch(Array.from({ length: 25 }, () => new Uint8Array(randomBytes(160)))));
+  await a.finalise();
+  /** Two operators over one anvil; the k-th request of the read (either operator) throws `cut`. */
+  const throwingAt = (k: number, cut: Stopped, noLogs: boolean) => {
+    const seen = { n: 0 };
+    const inner = httpTransport(a.url, LOCAL);
+    const t: Transport = {
+      send(body, signal) {
+        if (seen.n++ === k) return Promise.reject(cut);
+        return inner.send(body, signal);
+      },
+    };
+    const ops: [Operator, Operator] = [
+      { name: "a", transport: t, noLogs },
+      { name: "b", transport: t, noLogs },
+    ];
+    return { ops, seen };
+  };
+  const cases = {
+    "syncStream, payloads from logs": (ops: [Operator, Operator]) => syncStream(ops, { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { recordsPerCall: 4 }),
+    "syncStream, payloads from blocks": (ops: [Operator, Operator]) => syncStream(ops, { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { recordsPerCall: 4 }),
+    syncPosters: (ops: [Operator, Operator]) => syncPosters(ops, { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, POSTERS, [], { ownRecordsPerCall: 4 }),
+  };
+  for (const [name, read] of Object.entries(cases)) {
+    const noLogs = name.endsWith("from blocks");
+    const whole = throwingAt(Infinity, new Stopped(), noLogs);
+    await read(whole.ops);
+    assert.ok(whole.seen.n > 6, `${name}: ${whole.seen.n} requests`);
+    for (let k = 0; k < whole.seen.n; k++) {
+      const cut = new Stopped(`thrown at ${k}`);
+      const got = await settle(read(throwingAt(k, cut, noLogs).ops));
+      assert.equal(got, cut, `${name}, thrown at request ${k}: ${got instanceof Error ? got.message : JSON.stringify(got)?.slice(0, 80)}`);
+    }
+  }
+  const own = new Stopped("the source's own");
+  const t = httpTransport(a.url, LOCAL);
+  const ops: [Operator, Operator] = [
+    { name: "a", transport: t },
+    { name: "b", transport: t },
+  ];
+  const got = await settle(syncStream(ops, { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { payloadSources: [async () => Promise.reject(own)] }));
+  assert.equal(got, own);
+});

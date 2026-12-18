@@ -100,6 +100,55 @@ export interface Options {
   scene?: (s: Scene) => Promise<void>;
 }
 
+export type Verdict = "placed" | "uncancelled" | "unseen" | "landedFirst" | "lostRace" | "bare";
+
+/** A pair judged both ways (first shown together) takes the worse verdict: an entry placed, first. */
+export function worstOf(verdicts: readonly Verdict[]): Verdict {
+  const order: Verdict[] = ["placed", "uncancelled", "lostRace", "landedFirst", "bare", "unseen"];
+  return order.find((v) => verdicts.includes(v))!;
+}
+
+/** What the judge of two public payloads sharing an entry reads: the schedule's chain and its own record. */
+export interface JudgeInputs {
+  setOfRoot: (root: Hex) => SetName;
+  /** The tick that first signed each payload. */
+  frozenIn: ReadonlyMap<Hex, number>;
+  sightings: ReadonlyMap<SetName, ReadonlyMap<Hex, readonly Sighting[]>>;
+  /** When a read of the set first showed the root in a block: its place in the chain's events, and the clock. */
+  seenBy: (root: Hex, set: SetName) => { seal: number; t: number } | undefined;
+  firstShownAt: (root: Hex) => number;
+  inBlockAt: (root: Hex) => number;
+  postsOf: (root: Hex) => readonly { key: number; nonce: number }[];
+  cancelsSent: readonly { side: SetName; key: number; nonce: number; t: number }[];
+  /** Told of every "bare" verdict, to check the poster's record of it. */
+  bare: (set: SetName, earlier: Hex, later: Hex, frozenAt: number) => void;
+}
+
+/**
+ * Judged by the set that made the later payload (SPEC 9): from what it was shown, by the boundary first, else by when
+ * its reads first showed the earlier one in a block.
+ */
+export function judging(x: JudgeInputs): { judge: (earlier: Hex, later: Hex) => Verdict; worst: (a: Hex, b: Hex) => Verdict } {
+  const judge = (earlier: Hex, later: Hex): Verdict => {
+    const set = x.setOfRoot(later);
+    const frozenAt = x.frozenIn.get(later);
+    const bound = frozenAt === undefined ? null : boundary(x.setOfRoot(earlier) === set, x.sightings.get(set)?.get(earlier) ?? [], frozenAt);
+    if (bound === "bare") x.bare(set, earlier, later, frozenAt!);
+    if (bound !== null) return bound;
+    const seen = x.seenBy(earlier, set);
+    if (seen === undefined) return "unseen";
+    if (seen.seal <= x.firstShownAt(later)) return "placed";
+    if (x.inBlockAt(later) <= seen.seal) return "landedFirst";
+    const posts = x.postsOf(later);
+    return x.cancelsSent.some((c) => c.side === set && c.t <= seen.t && posts.some((p) => p.key === c.key && p.nonce === c.nonce)) ? "lostRace" : "uncancelled";
+  };
+  const worst = (a: Hex, b: Hex): Verdict => {
+    const [sa, sb] = [x.firstShownAt(a), x.firstShownAt(b)];
+    return worstOf(sa === sb ? [judge(a, b), judge(b, a)] : [sa < sb ? judge(a, b) : judge(b, a)]);
+  };
+  return { judge, worst };
+}
+
 /**
  * The scale of the rate-limit spells a seed runs at, in turn by seed: none (the schedules as they were without them,
  * so every control keeps its full power); 0.3, a stress still far above what was measured (two refusals an hour); 1, a
@@ -1014,29 +1063,20 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     // has the poster keep that root and alarm on every tick from the first such read to the end, so the excuse holds
     // only with that record; this says what of it is missing (nothing is checked while the poster keeps no record).
     const bareUnalarmed = (_set: SetName, _root: Hex, _frozenAt: number): string | null => null;
-    type Verdict = "placed" | "uncancelled" | "unseen" | "landedFirst" | "lostRace" | "bare";
-    const judge = (earlier: Hex, later: Hex): Verdict => {
-      const set = setOfRoot(later);
-      const frozenAt = frozenIn.get(later);
-      const bound = frozenAt === undefined ? null : boundary(setOfRoot(earlier) === set, sightings.get(set)!.get(earlier) ?? [], frozenAt);
-      if (bound === "bare") {
-        const gap = bareUnalarmed(set, earlier, frozenAt!);
+    const { worst } = judging({
+      setOfRoot,
+      frozenIn,
+      sightings,
+      seenBy: (root, set) => chain.seenBy.get(root)?.get(viewOf(set)),
+      firstShownAt: (root) => chain.firstShownAt.get(root)!,
+      inBlockAt: (root) => chain.inBlockAt.get(root)!,
+      postsOf: (root) => chain.postsOf(root),
+      cancelsSent,
+      bare: (set, earlier, later, frozenAt) => {
+        const gap = bareUnalarmed(set, earlier, frozenAt);
         if (gap) problems.push(`seed ${seed}: ${set} placed an entry of ${short(earlier)}, shown it without bytes, in ${short(later)}: ${gap}`);
-      }
-      if (bound !== null) return bound;
-      const seen = chain.seenBy.get(earlier)?.get(viewOf(set));
-      if (seen === undefined) return "unseen";
-      if (seen.seal <= chain.firstShownAt.get(later)!) return "placed";
-      if (chain.inBlockAt.get(later)! <= seen.seal) return "landedFirst";
-      const posts = chain.postsOf(later);
-      return cancelsSent.some((c) => c.side === set && c.t <= seen.t && posts.some((p) => p.key === c.key && p.nonce === c.nonce)) ? "lostRace" : "uncancelled";
-    };
-    const worst = (a: Hex, b: Hex): Verdict => {
-      const [sa, sb] = [chain.firstShownAt.get(a)!, chain.firstShownAt.get(b)!];
-      const verdicts = sa === sb ? [judge(a, b), judge(b, a)] : [sa < sb ? judge(a, b) : judge(b, a)];
-      const order: Verdict[] = ["placed", "uncancelled", "lostRace", "landedFirst", "bare", "unseen"];
-      return order.find((v) => verdicts.includes(v))!;
-    };
+      },
+    });
     // A refusal outside normal running is that case's, but its own set can still find it: a receipt of its own post, in
     // a block that still stands. A payload of that set first shown after it, sharing an entry, is the set's doing.
     const ownRefusalFound = (earlier: Hex, later: Hex) =>

@@ -533,6 +533,25 @@ test("mirror: how long since a read returned, counted from the open; only a read
   assert.equal(Mirror.open(d, chain, new FakeSwarm(), { maxPerTick: 50 }, () => t).noReadForMs, 0);
 });
 
+test("mirror: a page read that returns is hearing from the chain, though the batch read after it does not", async () => {
+  const d = mkdtempSync(join(tmpdir(), "rp-mirror-"));
+  dirs.push(d);
+  const chain = new FakeChain(1, () => 1_700_000_000_000);
+  let t = 50_000;
+  const mirror = Mirror.open(d, chain, new FakeSwarm(), { maxPerTick: 500 }, () => t);
+  landBatches(chain, 70);
+  chain.finalise();
+  await mirror.tick();
+  const real = chain.stream.bind(chain);
+  chain.stream = async (tag, from, opts) => {
+    if (!opts?.recordsOnly) throw new SyncError("block-unavailable", "a: eth_call: block not found");
+    return real(tag, from, opts);
+  };
+  t += 7_000;
+  const r = await mirror.tick();
+  assert.deepEqual([r.paged, r.noRead, r.noReadForMs], [1, "block-unavailable", 0]);
+});
+
 test("mirror: at or past the block its points were read at, a finalised stream shorter than them is refused", async () => {
   const { chain, mirror } = setup(500);
   landBatches(chain, 70);
@@ -545,6 +564,12 @@ test("mirror: at or past the block its points were read at, a finalised stream s
     return opts?.recordsOnly ? { ...r, head: { count: 63, acc: new Uint8Array(32) }, batches: r.batches.slice(0, 63) } : r;
   };
   await assert.rejects(mirror.tick(), (e) => e instanceof MirrorError && /shows 63 batches, the mirror stored 70 by block/.test(e.message));
+  // One batch short is as short.
+  chain.stream = async (tag, from, opts) => {
+    const r = await real(tag, from, opts);
+    return opts?.recordsOnly ? { ...r, head: { count: 69, acc: new Uint8Array(32) }, batches: r.batches.slice(0, 69) } : r;
+  };
+  await assert.rejects(mirror.tick(), (e) => e instanceof MirrorError && /shows 69 batches, the mirror stored 70 by block/.test(e.message));
   chain.stream = async () => {
     throw new SyncError("head-below-checkpoint", "the stream shows 3 batches, the checkpoint read 70");
   };
@@ -558,6 +583,9 @@ test("mirror: a point file from before blocks were kept opens; the next read tha
   landBatches(chain, 3);
   chain.finalise();
   await mirror.tick();
+  // A point file with its block: opened again, the mirror reads from that block.
+  await setup(500, dir, chain).mirror.tick();
+  assert.equal(chain.streamReads.at(-1)!.fromBlock, BigInt(pointFile(dir).block), "the block the file keeps, given");
   const { block: _, ...old } = pointFile(dir);
   writeFileSync(join(dir, "mirror-point.json"), JSON.stringify(old));
   const reopened = setup(500, dir, chain).mirror;

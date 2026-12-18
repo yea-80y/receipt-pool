@@ -48,6 +48,7 @@ import { readResultV2ToJson, readerStateV2ToJson } from "../../scripts/lib/json-
 import { resumeDiffers } from "../../scripts/lib/cut-v2.ts";
 import {
   SOLD_TOPIC,
+  Stopped,
   SyncError,
   httpTransport,
   syncDoorV2,
@@ -719,6 +720,82 @@ test("sales sources: tried before each operator's logs; one that fails or gives 
     assert.deepEqual(given[1], blocks);
     assert.notDeepEqual(given[0], blocks);
     assert.equal(logRequests(w4.b()).length, 0);
+  }
+});
+
+/** A read's outcome within 2 s: its value, its error, or "hung". */
+async function settle(p: Promise<unknown>): Promise<unknown> {
+  return Promise.race([p.then((v) => ({ value: v }), (e: unknown) => e), new Promise((r) => setTimeout(() => r("hung"), 2_000))]);
+}
+
+test("a stop and the sales sources: one still working is not waited for, none is asked once stopped, and a source's own Stopped ends the read", async () => {
+  const { ev, sales } = await standardSales();
+  const ctl = new AbortController();
+  const cut = new Stopped("cut in a source");
+  const hanging: SalesSource = () => {
+    setTimeout(() => ctl.abort(cut), 10);
+    return new Promise(() => {});
+  };
+  assert.equal(await settle(syncSeatSales(ops(), target(ev), SALES_START, { salesSources: [hanging], signal: ctl.signal })), cut);
+
+  // Stopped between one source and the next, at whichever turn of the work: the next is never asked.
+  let between = 0;
+  for (let hops = 0; hops < 30; hops++) {
+    const c = new AbortController();
+    const stop = new Stopped(`after ${hops}`);
+    const askedStopped: boolean[] = [];
+    const first: SalesSource = async () => {
+      askedStopped.push(c.signal.aborted);
+      let p = Promise.resolve();
+      for (let i = 0; i < hops; i++) p = p.then(() => {});
+      void p.then(() => c.abort(stop));
+      return null;
+    };
+    const second: SalesSource = async () => {
+      askedStopped.push(c.signal.aborted);
+      return null;
+    };
+    const got = await settle(syncSeatSales(ops(), target(ev), SALES_START, { salesSources: [first, second], signal: c.signal }));
+    assert.deepEqual(askedStopped.filter((x) => x), [], `stopped after ${hops} turns: a source asked once stopped`);
+    if (got === stop && askedStopped.length === 1) between++;
+    else assert.ok(got === stop || (got as { value?: { sales: unknown } }).value?.sales !== undefined, `after ${hops} turns: ${String(got)}`);
+  }
+  assert.ok(between > 0, "some stop fell between the two sources");
+
+  // A source that throws a Stopped of its own, with no signal given to the read: that ends the read.
+  const own = new Stopped("the source's own");
+  const stopping: SalesSource = async () => {
+    throw own;
+  };
+  assert.equal(await settle(syncSeatSales(ops(), target(ev), SALES_START, { salesSources: [stopping] })), own);
+  assert.deepEqual((await syncSeatSales(ops(), target(ev), SALES_START, { salesSources: [async () => null] })).sales, sales);
+});
+
+test("a door's read of an event cut at any request ends with the caller's Stopped", async () => {
+  const { ev } = await standardSales();
+  const tgt = { chainId: TEST_CHAIN_ID, stream: TEST_POOL, registry: TEST_REGISTRY, eventKey: ev.eventKey, account: ACCOUNT.addr };
+  const cutAt = (k: number, ctl: AbortController, cut: Stopped) => {
+    const seen = { n: 0 };
+    const inner = httpTransport(a.url, LOCAL);
+    const t: Transport = {
+      send(body, signal) {
+        if (seen.n++ === k) {
+          ctl.abort(cut);
+          return new Promise(() => {});
+        }
+        return inner.send(body, signal);
+      },
+    };
+    return { ops: ops(t, t), seen };
+  };
+  const whole = cutAt(Infinity, new AbortController(), new Stopped());
+  await syncEvent(whole.ops, tgt, 0n);
+  assert.ok(whole.seen.n > 3, `${whole.seen.n} requests`);
+  for (let k = 0; k < whole.seen.n; k++) {
+    const ctl = new AbortController();
+    const cut = new Stopped(`cut at ${k}`);
+    const got = await settle(syncEvent(cutAt(k, ctl, cut).ops, tgt, 0n, { signal: ctl.signal }));
+    assert.equal(got, cut, `cut at request ${k}: ${got instanceof Error ? got.message : String(got)}`);
   }
 });
 
