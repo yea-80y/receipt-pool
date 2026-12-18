@@ -241,6 +241,13 @@ export interface AgreedBlock {
   latest: [bigint, bigint];
   /** An eth_call at that block, by hash, canonical only. */
   call: (to: Bytes, input: Bytes) => Call;
+  /** When both operators' first answers had arrived, on the monotonic clock (performance.now). */
+  seenAt: number;
+}
+
+/** Milliseconds since the agreed block's answers arrived, for a read's `headsAgeMs`. */
+function ageOf(ab: AgreedBlock): number {
+  return Math.max(0, performance.now() - ab.seenAt);
 }
 
 /**
@@ -257,6 +264,7 @@ export async function agreedBlock(ops: [Operator, Operator], chainId: bigint, ta
       ]),
     ),
   );
+  const seenAt = performance.now();
   const fin: Block[] = [];
   const latest: bigint[] = [];
   for (let k = 0; k < 2; k++) {
@@ -292,6 +300,7 @@ export async function agreedBlock(ops: [Operator, Operator], chainId: bigint, ta
     at,
     latest: [latest[0]!, latest[1]!],
     call: (to, input) => ({ method: "eth_call", params: [{ to: hex(to), data: hex(input) }, tag] }),
+    seenAt,
   };
 }
 
@@ -411,6 +420,8 @@ export interface StreamSync {
   /** Batches whose payloads were asked of the operators, and batches left without one by the payload budget. */
   payloadsAsked: number;
   payloadsLeft: number;
+  /** As PostersSync's. */
+  headsAgeMs?: number;
 }
 
 export interface StreamSyncOptions extends SyncOptions {
@@ -465,6 +476,7 @@ export async function syncStream(
     latestBlockTimes: ab.latest,
     payloadsAsked: got.asked,
     payloadsLeft: got.left,
+    headsAgeMs: ageOf(ab),
   };
 }
 
@@ -570,6 +582,12 @@ export interface PostersSync {
   /** Batches whose payloads were asked of the operators, and batches left without one by the payload budget. */
   payloadsAsked: number;
   payloadsLeft: number;
+  /**
+   * How old the block's answers were when the read returned: milliseconds, on a monotonic clock, from the moment both
+   * operators' first answers naming it (and the latest blocks' times) had arrived. A duration, not a time, so the
+   * caller places it on its own clock: those answers arrived at (its now) - headsAgeMs. Absent: 0.
+   */
+  headsAgeMs?: number;
 }
 
 export interface PostersSyncOptions extends Stoppable {
@@ -678,18 +696,53 @@ export async function postersAt(
     }
   });
 
-  const out: PosterSync[] = [];
-  for (const [k, p] of posters.entries()) {
+  const out = await inOrder(posters.length, OWN_READS_AT_ONCE, async (k) => {
+    const p = posters[k]!;
     const records = await ownRecordsToHead(ops, call, stream, p, starts[k]!, heads[k]!, head.count, limits.perCall);
-    out.push({
+    return {
       poster: p.slice(),
       from: starts[k]!,
       count: heads[k]!.count,
       fingerprint: heads[k]!.fingerprint,
       batches: records.map((r) => ({ ...r, payload: null })),
-    });
-  }
+    };
+  });
   return { head, posters: out };
+}
+
+/**
+ * Posters whose records are read at the same time. Each poster's read is its own, as before; reading them together
+ * saves a round trip per poster. A few at a time, not all: every request waits for its operator's pace inside its own
+ * time limit, so hundreds at once would time out waiting.
+ */
+const OWN_READS_AT_ONCE = 8;
+
+/**
+ * f(0) .. f(n - 1), at most `width` at a time, started in order and none started after one has failed; it returns or
+ * throws only once every one started has settled. Results in order. A failure is a caller's stop if any is one, else
+ * the lowest k's: the one a read of them one after another would have met first, since every k below it was started
+ * before it and succeeded.
+ */
+async function inOrder<T>(n: number, width: number, f: (k: number) => Promise<T>): Promise<T[]> {
+  const out: T[] = new Array(n);
+  const failed: { k: number; e: unknown }[] = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < n && failed.length === 0) {
+      const k = next++;
+      try {
+        out[k] = await f(k);
+      } catch (e) {
+        failed.push({ k, e });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(width, n) }, worker));
+  if (failed.length > 0) {
+    failed.sort((x, y) => x.k - y.k);
+    throw (failed.find((x) => x.e instanceof Stopped) ?? failed[0]!).e;
+  }
+  return out;
 }
 
 /**
@@ -744,6 +797,7 @@ export async function syncPosters(
     latestBlockTimes: ab.latest,
     payloadsAsked: got.asked,
     payloadsLeft: got.left,
+    headsAgeMs: ageOf(ab),
   };
 }
 
