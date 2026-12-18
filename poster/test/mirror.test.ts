@@ -61,8 +61,10 @@ function setup(maxPerTick = 50, dir?: string, chain?: FakeChain, swarm?: FakeSwa
   if (!dir) dirs.push(d);
   const c = chain ?? new FakeChain(1, () => 1_700_000_000_000);
   const s = swarm ?? new FakeSwarm();
-  return { dir: d, chain: c, swarm: s, mirror: Mirror.open(d, c, s, { maxPerTick }) };
+  return { dir: d, chain: c, swarm: s, mirror: Mirror.open(d, c, s, { maxPerTick }, STILL) };
 }
+/** A clock that never moves: every report's noReadForMs is 0 unless a test moves its own. */
+const STILL = () => 0;
 
 test("mirror: every final batch, junk included, stored as span || payload at its root", async () => {
   const { chain, swarm, mirror } = setup();
@@ -70,7 +72,7 @@ test("mirror: every final batch, junk included, stored as span || payload at its
   for (const p of payloads) chain.external(p);
   chain.finalise();
   const r = await mirror.tick();
-  assert.deepEqual(r, { stored: 3, count: 3, head: 3, waitingFor: null, paged: 0, page: 0, noRead: null });
+  assert.deepEqual(r, { stored: 3, count: 3, head: 3, waitingFor: null, paged: 0, page: 0, noRead: null, noReadForMs: 0 });
   for (const p of payloads) {
     const got = swarm.chunks.get(toHex(chunkAddress(p)));
     assert.ok(got && equal(got, concat(spanLE(4000), p)));
@@ -87,7 +89,7 @@ test("mirror: only final batches, in order", async () => {
   assert.equal((await mirror.tick()).stored, 1);
   assert.equal((await mirror.tick()).stored, 0);
   chain.finalise();
-  assert.deepEqual(await mirror.tick(), { stored: 1, count: 2, head: 2, waitingFor: null, paged: 0, page: 0, noRead: null });
+  assert.deepEqual(await mirror.tick(), { stored: 1, count: 2, head: 2, waitingFor: null, paged: 0, page: 0, noRead: null, noReadForMs: 0 });
 });
 
 test("mirror: a restart goes on from the saved point and stores nothing twice", async () => {
@@ -100,7 +102,7 @@ test("mirror: a restart goes on from the saved point and stores nothing twice", 
   assert.equal(again.mirror.mirrored.count, 2);
   first.chain.external(batch());
   first.chain.finalise();
-  assert.deepEqual(await again.mirror.tick(), { stored: 1, count: 3, head: 3, waitingFor: null, paged: 0, page: 0, noRead: null });
+  assert.deepEqual(await again.mirror.tick(), { stored: 1, count: 3, head: 3, waitingFor: null, paged: 0, page: 0, noRead: null, noReadForMs: 0 });
   assert.equal(first.swarm.puts, 3);
 });
 
@@ -109,9 +111,9 @@ test("mirror: waits at a batch with no payload, never skips it", async () => {
   chain.external(batch());
   chain.finalise();
   chain.hidePayloads = true;
-  assert.deepEqual(await mirror.tick(), { stored: 0, count: 0, head: 1, waitingFor: 0, paged: 0, page: 0, noRead: null });
+  assert.deepEqual(await mirror.tick(), { stored: 0, count: 0, head: 1, waitingFor: 0, paged: 0, page: 0, noRead: null, noReadForMs: 0 });
   chain.hidePayloads = false;
-  assert.deepEqual(await mirror.tick(), { stored: 1, count: 1, head: 1, waitingFor: null, paged: 0, page: 0, noRead: null });
+  assert.deepEqual(await mirror.tick(), { stored: 1, count: 1, head: 1, waitingFor: null, paged: 0, page: 0, noRead: null, noReadForMs: 0 });
 });
 
 test("mirror: a missing payload holds back the batches after it too", async () => {
@@ -124,10 +126,10 @@ test("mirror: a missing payload holds back the batches after it too", async () =
     const r = await real(tag, from);
     return { ...r, batches: r.batches.map((b) => (b.index === 1 ? { ...b, payload: null } : b)) };
   };
-  assert.deepEqual(await s.mirror.tick(), { stored: 1, count: 1, head: 3, waitingFor: 1, paged: 0, page: 0, noRead: null });
+  assert.deepEqual(await s.mirror.tick(), { stored: 1, count: 1, head: 3, waitingFor: 1, paged: 0, page: 0, noRead: null, noReadForMs: 0 });
   assert.equal(s.swarm.puts, 1);
   chain.stream = real;
-  assert.deepEqual(await s.mirror.tick(), { stored: 2, count: 3, head: 3, waitingFor: null, paged: 0, page: 0, noRead: null });
+  assert.deepEqual(await s.mirror.tick(), { stored: 2, count: 3, head: 3, waitingFor: null, paged: 0, page: 0, noRead: null, noReadForMs: 0 });
 });
 
 test("mirror: a Bee that stores at another address stops it where it was", async () => {
@@ -153,7 +155,7 @@ test("mirror: a refused upload (a full postage batch) does not move it on", asyn
   await assert.rejects(mirror.tick(), /402/);
   assert.equal(mirror.mirrored.count, 2);
   swarm.refuse = false;
-  assert.deepEqual(await mirror.tick(), { stored: 1, count: 3, head: 3, waitingFor: null, paged: 0, page: 0, noRead: null });
+  assert.deepEqual(await mirror.tick(), { stored: 1, count: 3, head: 3, waitingFor: null, paged: 0, page: 0, noRead: null, noReadForMs: 0 });
 });
 
 test("mirror: a long catch-up runs over several ticks", async () => {
@@ -273,8 +275,8 @@ test("mirror: the vectors' 64 records give the vectors' page 0, sent through /ch
   dirs.push(d);
   writeFileSync(join(d, "mirror-point.json"), JSON.stringify({ count: 64, acc: v.records[63].acc, page: 0, pageAcc: toHex(new Uint8Array(32)) }));
   const swarm = new FakeSwarm();
-  const mirror = Mirror.open(d, chain, swarm, { maxPerTick: 50 });
-  assert.deepEqual(await mirror.tick(), { stored: 0, count: 64, head: 66, waitingFor: 64, paged: 1, page: 1, noRead: null });
+  const mirror = Mirror.open(d, chain, swarm, { maxPerTick: 50 }, STILL);
+  assert.deepEqual(await mirror.tick(), { stored: 0, count: 64, head: 66, waitingFor: 64, paged: 1, page: 1, noRead: null, noReadForMs: 0 });
   const want = v.pages[0];
   assert.equal(want.index, 0);
   assert.deepEqual(swarm.log.map(toHex), [toHex(concat(spanLE(4096), fromHex(want.bytes, 4096)))]);
@@ -334,9 +336,9 @@ test("mirror: a page is written once across restarts, killed before or after its
   await assert.rejects(setup(500, first.dir, chain, swarm).mirror.tick(), /killed/);
   swarm.dieAfterStore = false;
   assert.equal(pointFile(first.dir).page, 0);
-  assert.deepEqual(await setup(500, first.dir, chain, swarm).mirror.tick(), { stored: 0, count: 64, head: 64, waitingFor: null, paged: 1, page: 1, noRead: null });
+  assert.deepEqual(await setup(500, first.dir, chain, swarm).mirror.tick(), { stored: 0, count: 64, head: 64, waitingFor: null, paged: 1, page: 1, noRead: null, noReadForMs: 0 });
   // After the point file: never again.
-  assert.deepEqual(await setup(500, first.dir, chain, swarm).mirror.tick(), { stored: 0, count: 64, head: 64, waitingFor: null, paged: 0, page: 1, noRead: null });
+  assert.deepEqual(await setup(500, first.dir, chain, swarm).mirror.tick(), { stored: 0, count: 64, head: 64, waitingFor: null, paged: 0, page: 1, noRead: null, noReadForMs: 0 });
   const page = pageOf(chain, 0);
   assert.deepEqual(swarm.pages().map(toHex), [toHex(page), toHex(page)], "the one repeat is the same bytes");
   assert.ok(equal(swarm.chunks.get(toHex(chunkAddress(page)))!, concat(spanLE(4096), page)));
@@ -367,7 +369,7 @@ test("mirror: after downtime it catches up several pages in order, at most maxPe
   const ahead = mkdtempSync(join(tmpdir(), "rp-mirror-ahead-"));
   dirs.push(ahead);
   writeFileSync(join(ahead, "mirror-point.json"), JSON.stringify({ ...pointFile(dir), page: 0, pageAcc: toHex(new Uint8Array(32)) }));
-  const late = Mirror.open(ahead, chain, other, { maxPerTick: 2 });
+  const late = Mirror.open(ahead, chain, other, { maxPerTick: 2 }, STILL);
   const asked = askedFor(chain);
   assert.deepEqual([(await late.tick()).paged, (await late.tick()).paged, (await late.tick()).paged], [2, 1, 0]);
   assert.deepEqual(asked, [true, undefined, true, undefined, undefined]);
@@ -383,7 +385,7 @@ test("mirror: a Bee that stores a page at another address leaves it owed, and a 
   await assert.rejects(mirror.tick(), /record page 0: Swarm stored it at another address/);
   assert.equal(pointFile(dir).page, 0);
   swarm.misplace = false;
-  assert.deepEqual(await mirror.tick(), { stored: 0, count: 64, head: 64, waitingFor: null, paged: 1, page: 1, noRead: null });
+  assert.deepEqual(await mirror.tick(), { stored: 0, count: 64, head: 64, waitingFor: null, paged: 1, page: 1, noRead: null, noReadForMs: 0 });
   assert.equal(swarm.pages().length, 2);
 });
 
@@ -423,7 +425,7 @@ test("mirror: a finalised block that steps back below the one its points were re
   for (const lag of [1, 20, Number(at)]) {
     chain.lag.finalized = Number(chain.finalBlock - at) + lag;
     const puts = swarm.puts;
-    assert.deepEqual(await mirror.tick(), { stored: 0, count: 60, head: 60, waitingFor: null, paged: 0, page: 0, noRead: "behind" });
+    assert.deepEqual(await mirror.tick(), { stored: 0, count: 60, head: 60, waitingFor: null, paged: 0, page: 0, noRead: "behind", noReadForMs: 0 });
     assert.equal(swarm.puts, puts);
     assert.equal(pointFile(dir).block, at.toString(), "the point and its block are kept");
   }
@@ -431,10 +433,10 @@ test("mirror: a finalised block that steps back below the one its points were re
   assert.deepEqual([last.from, last.fromBlock], [60, at]);
   // Behind its own block but not the mirror's: it goes on from there.
   chain.lag.finalized = 1;
-  assert.deepEqual(await mirror.tick(), { stored: 69 - 60, count: 69, head: 69, waitingFor: null, paged: 0, page: 0, noRead: null });
+  assert.deepEqual(await mirror.tick(), { stored: 69 - 60, count: 69, head: 69, waitingFor: null, paged: 0, page: 0, noRead: null, noReadForMs: 0 });
   assert.equal(pointFile(dir).block, (chain.finalBlock - 1n).toString());
   chain.lag.finalized = 0;
-  assert.deepEqual(await mirror.tick(), { stored: 1, count: 70, head: 70, waitingFor: null, paged: 1, page: 1, noRead: null });
+  assert.deepEqual(await mirror.tick(), { stored: 1, count: 70, head: 70, waitingFor: null, paged: 1, page: 1, noRead: null, noReadForMs: 0 });
   assert.equal(pointFile(dir).block, chain.finalBlock.toString());
   // A page due and the operators behind: the page read waits too.
   landBatches(chain, 60);
@@ -442,7 +444,7 @@ test("mirror: a finalised block that steps back below the one its points were re
   await mirror.tick();
   assert.equal(mirror.mirrored.count, 130);
   chain.lag.finalized = 1_000;
-  assert.deepEqual(await mirror.tick(), { stored: 0, count: 130, head: 130, waitingFor: null, paged: 0, page: 1, noRead: "behind" });
+  assert.deepEqual(await mirror.tick(), { stored: 0, count: 130, head: 130, waitingFor: null, paged: 0, page: 1, noRead: "behind", noReadForMs: 0 });
   assert.ok(chain.streamReads.at(-1)!.recordsOnly, "the page read came first and waited");
   chain.lag.finalized = 0;
   assert.equal((await mirror.tick()).paged, 1);
@@ -474,6 +476,61 @@ test("mirror: an operator that cannot find the read's block is waiting, for the 
   chain.stream = real;
   assert.equal((await mirror.tick()).noRead, null);
   assert.equal(pointFile(dir).count, 70);
+});
+
+test("mirror: how long since a read returned, counted from the open; only a read that returns resets it, a failure loud or quiet never does", async () => {
+  const d = mkdtempSync(join(tmpdir(), "rp-mirror-"));
+  dirs.push(d);
+  const chain = new FakeChain(1, () => 1_700_000_000_000);
+  let t = 50_000;
+  const mirror = Mirror.open(d, chain, new FakeSwarm(), { maxPerTick: 50 }, () => t);
+  const real = chain.stream.bind(chain);
+  const fail = (e: Error) => {
+    chain.stream = async () => {
+      throw e;
+    };
+  };
+  const quiet = new SyncError("block-unavailable", "a: eth_call: block not found");
+  const behind = new SyncError("behind-checkpoint", "the finalized block both operators show is 1, the point was read at 2");
+  const loud = new SyncError("rpc", "a: HTTP 503");
+  // An operator that cannot find the block from the very first tick: the count runs from the open.
+  fail(quiet);
+  t += 10_000;
+  assert.deepEqual([(await mirror.tick()).noReadForMs, mirror.noReadForMs], [10_000, 10_000]);
+  t += 10_000;
+  assert.equal((await mirror.tick()).noReadForMs, 20_000);
+  // A read that returns, with nothing to store: back to 0.
+  chain.stream = real;
+  t += 10_000;
+  const good = await mirror.tick();
+  assert.deepEqual([good.stored, good.noRead, good.noReadForMs], [0, null, 0]);
+  // Quiet, loud, quiet: none of them resets it, and a tick that threw still has it to show.
+  const steps: [Error, number][] = [
+    [behind, 5_000],
+    [loud, 10_000],
+    [quiet, 15_000],
+    [loud, 20_000],
+  ];
+  for (const [e, age] of steps) {
+    fail(e);
+    t += 5_000;
+    if (e === loud) {
+      await assert.rejects(mirror.tick(), /HTTP 503/);
+      assert.equal(mirror.noReadForMs, age);
+    } else {
+      assert.equal((await mirror.tick()).noReadForMs, age);
+    }
+  }
+  chain.stream = real;
+  landBatches(chain, 2);
+  chain.finalise();
+  t += 5_000;
+  assert.deepEqual([(await mirror.tick()).stored, mirror.noReadForMs], [2, 0]);
+  t += 1_000;
+  assert.equal(mirror.noReadForMs, 1_000);
+  // A mirror opened again counts from its own open, not from the file's last read.
+  t += 60_000;
+  assert.equal(Mirror.open(d, chain, new FakeSwarm(), { maxPerTick: 50 }, () => t).noReadForMs, 0);
 });
 
 test("mirror: at or past the block its points were read at, a finalised stream shorter than them is refused", async () => {

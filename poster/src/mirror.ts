@@ -62,6 +62,11 @@ export interface MirrorReport {
    * step back); "block-unavailable", an operator could not find the block the read was made at. Else null.
    */
   noRead: "behind" | "block-unavailable" | null;
+  /**
+   * Milliseconds since a stream read last returned, or since the mirror opened if none has: a mirror waiting on
+   * operators that never catch up, or that keep losing its block, would otherwise wait in silence for good.
+   */
+  noReadForMs: number;
 }
 
 export class MirrorError extends Error {
@@ -74,6 +79,9 @@ export class MirrorError extends Error {
 const POINT_FILE = "mirror-point.json";
 
 export class Mirror {
+  /** When a stream read last returned: from the open, so a mirror that never reads is not silent. */
+  private lastRead: number;
+
   private constructor(
     private readonly dir: string,
     private point: StreamPoint,
@@ -84,9 +92,13 @@ export class Mirror {
     private readonly chain: MirrorChain,
     private readonly swarm: SwarmPort,
     private readonly cfg: MirrorConfig,
-  ) {}
+    private readonly now: () => number,
+  ) {
+    this.lastRead = now();
+  }
 
-  static open(dir: string, chain: MirrorChain, swarm: SwarmPort, cfg: MirrorConfig): Mirror {
+  /** `now`: a monotonic clock in milliseconds, for how long since a read returned. */
+  static open(dir: string, chain: MirrorChain, swarm: SwarmPort, cfg: MirrorConfig, now: () => number = () => performance.now()): Mirror {
     if (!Number.isInteger(cfg.maxPerTick) || cfg.maxPerTick < 1) throw new Error("maxPerTick must be a positive integer");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const path = join(dir, POINT_FILE);
@@ -107,15 +119,27 @@ export class Mirror {
       pagePoint = { count: page * RECORDS_PER_PAGE, acc: fromHex(p.pageAcc, 32) };
       block = p.block === undefined ? null : BigInt(p.block as string);
     }
-    return new Mirror(dir, point, pagePoint, block, chain, swarm, cfg);
+    return new Mirror(dir, point, pagePoint, block, chain, swarm, cfg, now);
   }
 
   get mirrored(): StreamPoint {
     return { count: this.point.count, acc: this.point.acc };
   }
 
+  /** As in the report, also after a tick that threw. */
+  get noReadForMs(): number {
+    return Math.max(0, this.now() - this.lastRead);
+  }
+
+  /** Every stream read goes through here: one that returns is the mirror hearing from the chain. */
+  private async read(from: StreamPoint, opts: Parameters<MirrorChain["stream"]>[2]): Promise<StreamSync> {
+    const s = await this.chain.stream("finalized", from, opts);
+    this.lastRead = this.now();
+    return s;
+  }
+
   async tick(): Promise<MirrorReport> {
-    const waiting = (paged: number, noRead: MirrorReport["noRead"]): MirrorReport => ({ stored: 0, count: this.point.count, head: this.point.count, waitingFor: null, paged, page: this.pagePoint.count / RECORDS_PER_PAGE, noRead });
+    const waiting = (paged: number, noRead: MirrorReport["noRead"]): MirrorReport => ({ stored: 0, count: this.point.count, head: this.point.count, waitingFor: null, paged, page: this.pagePoint.count / RECORDS_PER_PAGE, noRead, noReadForMs: this.noReadForMs });
     // Pages first, from batches already stored: a page that is due never waits behind a batch not storable yet.
     let paged: number;
     try {
@@ -128,7 +152,7 @@ export class Mirror {
     let s: StreamSync;
     try {
       // Payloads only for the batches this tick can store: a long catch-up asks for each once, as it gets to it.
-      s = await this.chain.stream("finalized", this.point, { ...this.since(), payloadBudget: { max: this.cfg.maxPerTick } });
+      s = await this.read(this.point, { ...this.since(), payloadBudget: { max: this.cfg.maxPerTick } });
     } catch (e) {
       const on = waitingOn(e);
       if (on) return waiting(paged, on);
@@ -149,7 +173,7 @@ export class Mirror {
       this.save({ count: b.index + 1, acc: accNext(this.point.acc, b) }, this.pagePoint, s.block.number);
       stored++;
     }
-    return { stored, count: this.point.count, head: s.head.count, waitingFor, paged, page: this.pagePoint.count / RECORDS_PER_PAGE, noRead: null };
+    return { stored, count: this.point.count, head: s.head.count, waitingFor, paged, page: this.pagePoint.count / RECORDS_PER_PAGE, noRead: null, noReadForMs: this.noReadForMs };
   }
 
   /** The block the points were read at, for a read to compare its own with. */
@@ -164,7 +188,7 @@ export class Mirror {
    */
   private async writePages(): Promise<number> {
     if (this.point.count < this.pagePoint.count + RECORDS_PER_PAGE) return 0;
-    const s = await this.chain.stream("finalized", this.pagePoint, { recordsOnly: true, ...this.since() });
+    const s = await this.read(this.pagePoint, { recordsOnly: true, ...this.since() });
     const held = this.point.count - this.pagePoint.count;
     if (s.batches.length < held) {
       // At or past the block the batch point was read at, the finalised stream cannot be shorter than it.
