@@ -337,11 +337,10 @@ export async function agreedBlock(ops: [Operator, Operator], chainId: bigint, ta
     }
     if (got !== chainId) throw new SyncError("chain", `${ops[k]!.name} is on chain ${got}`);
   }
-  const lo = fin[0]!.number <= fin[1]!.number ? 0 : 1;
-  const hi = 1 - lo;
-  const at = fin[lo]!;
+  const hi = higher(fin);
+  const at = fin[1 - hi]!;
   if (fin[hi]!.number !== at.number) {
-    const [b] = await ask(ops[hi]!, [{ method: "eth_getBlockByNumber", params: [hexQuantity(at.number), false] }]);
+    const [b] = await ask(ops[hi]!, [byNumber(at.number)]);
     let other: Block;
     try {
       other = block(b, "block");
@@ -350,16 +349,168 @@ export async function agreedBlock(ops: [Operator, Operator], chainId: bigint, ta
     }
     fin[hi] = other;
   }
-  if (!equal(fin[hi]!.hash, at.hash) || fin[hi]!.time !== at.time || fin[hi]!.number !== at.number) {
-    throw new SyncError("operators-disagree", `${tagName === "finalized" ? "finalised" : tagName} block ${at.number}`);
-  }
+  if (!sameBlock(fin[hi]!, at)) throw disagree(tagName, at);
+  return agreedAt(at, [latest[0]!, latest[1]!], seenAt);
+}
+
+// The rule of (2), shared by a read that asks for its own block and by one request for every tag's.
+
+/** The operator that named the higher block for a tag (1 when they named the same): it must show the other's too. */
+const higher = (shown: readonly Block[]): 0 | 1 => (shown[0]!.number <= shown[1]!.number ? 1 : 0);
+const byNumber = (n: bigint): Call => ({ method: "eth_getBlockByNumber", params: [hexQuantity(n), false] });
+const sameBlock = (x: Block, y: Block) => equal(x.hash, y.hash) && x.time === y.time && x.number === y.number;
+const disagree = (tagName: BlockTag, at: Block) => new SyncError("operators-disagree", `${tagName === "finalized" ? "finalised" : tagName} block ${at.number}`);
+
+function agreedAt(at: Block, latest: [bigint, bigint], seenAt: number): AgreedBlock {
   const tag = { blockHash: hex(at.hash), requireCanonical: true };
-  return {
-    at,
-    latest: [latest[0]!, latest[1]!],
-    call: (to, input) => ({ method: "eth_call", params: [{ to: hex(to), data: hex(input) }, tag] }),
-    seenAt,
-  };
+  return { at, latest, call: (to, input) => ({ method: "eth_call", params: [{ to: hex(to), data: hex(input) }, tag] }), seenAt };
+}
+
+const HEAD_TAGS = ["finalized", "safe", "latest"] as const satisfies readonly BlockTag[];
+
+/**
+ * One block per tag that both operators show, from one request to each: what three reads in a row would each ask for
+ * themselves. Made by `agreedHeads`, given to `syncPosters` as `heads`. How long it may be used is the caller's to
+ * decide: `seenAt` says when it was seen, and nothing here grows old by itself.
+ */
+export interface AgreedHeads {
+  /** When both operators' first answers had arrived, on the monotonic clock (performance.now). */
+  readonly seenAt: number;
+  /**
+   * A tag the two operators did not agree a block for, with the failure its own read would have had ("rpc",
+   * "operators-disagree"). The other tags' blocks stand.
+   */
+  readonly failed: Readonly<Partial<Record<BlockTag, SyncError>>>;
+  /**
+   * The base fee per gas of the agreed latest block, as both operators' headers of it show it. Null when they show
+   * different ones, either shows none, or no latest block was agreed.
+   */
+  readonly baseFee: bigint | null;
+  /** Internal: who agreed, on which chain, and each tag's block. */
+  readonly ops: [Operator, Operator];
+  readonly chainId: bigint;
+  readonly blocks: Readonly<Partial<Record<BlockTag, AgreedBlock>>>;
+}
+
+/** One batch of calls to an operator, each call's outcome its own; a request that fails as a whole is an "rpc" sync failure. */
+async function askEach(op: Operator, calls: Call[]): Promise<Outcome[]> {
+  try {
+    return await batchSettled(op.transport, calls);
+  } catch (e) {
+    if (e instanceof Stopped) throw e;
+    throw new SyncError("rpc", `${op.name}: ${(e as Error).message}`);
+  }
+}
+
+/** A call's result through a parser, or the "rpc" failure of the operator that gave it. */
+function parsed<T>(op: Operator, o: Outcome, parse: (v: unknown) => T): T | SyncError {
+  try {
+    if (!o.ok) throw o.error;
+    return parse(o.result);
+  } catch (e) {
+    return new SyncError("rpc", `${op.name}: ${(e as Error).message}`);
+  }
+}
+
+/**
+ * (1) + (2) for the three tags at once: the chain id and the finalised, safe and latest blocks from each operator in
+ * one request; then, per tag, the rule of `agreedBlock`: the lower of the two blocks named, which the other operator
+ * must show with the same hash and time, every such question to one operator in one more request. What fails every
+ * tag alike (no answer, another chain, no latest block) throws, as each tag's own read would have; what fails one
+ * tag is that tag's failure (`failed`) and leaves the others' blocks standing.
+ */
+export async function agreedHeads(ops: [Operator, Operator], chainId: bigint, opts: Stoppable = {}): Promise<AgreedHeads> {
+  const { ops: o } = stoppable(ops, [], opts.signal);
+  const first: Call[] = [{ method: "eth_chainId", params: [] }, ...HEAD_TAGS.map((t) => ({ method: "eth_getBlockByNumber", params: [t, false] }))];
+  const tops = await Promise.all(o.map((op) => askEach(op, first)));
+  const seenAt = performance.now();
+  const shown = (k: number, what: string, v: Outcome): Shown | SyncError => parsed(o[k]!, v, (header) => ({ block: block(header, what), header }));
+  const named: Record<BlockTag, (Shown | SyncError)[]> = { finalized: [], safe: [], latest: [] };
+  const latestTimes: bigint[] = [];
+  for (let k = 0; k < 2; k++) {
+    const id = parsed(o[k]!, tops[k]![0]!, (v) => quantity(v, "chainId"));
+    if (id instanceof SyncError) throw id;
+    HEAD_TAGS.forEach((t, i) => named[t].push(shown(k, `${t} block`, tops[k]![1 + i]!)));
+    // Every read asks for the latest block beside its own tag's: without it none of them would have gone on.
+    const latest = named.latest[k]!;
+    if (latest instanceof SyncError) throw latest;
+    latestTimes.push(latest.block.time);
+    if (id !== chainId) throw new SyncError("chain", `${o[k]!.name} is on chain ${id}`);
+  }
+
+  // Per tag: the operator that named the higher block is asked for the lower one, all of an operator's in one request.
+  const failed: Partial<Record<BlockTag, SyncError>> = {};
+  const pairs: Partial<Record<BlockTag, { low: Shown; other: Shown | null }>> = {};
+  const more: [BlockTag[], BlockTag[]] = [[], []];
+  for (const t of HEAD_TAGS) {
+    const [x, y] = named[t] as [Shown | SyncError, Shown | SyncError];
+    if (x instanceof SyncError || y instanceof SyncError) {
+      failed[t] = x instanceof SyncError ? x : (y as SyncError);
+      continue;
+    }
+    const hi = higher([x.block, y.block]);
+    const [low, high] = hi === 1 ? [x, y] : [y, x];
+    const same = high.block.number === low.block.number;
+    pairs[t] = { low, other: same ? high : null };
+    if (!same) more[hi].push(t);
+  }
+  await Promise.all(
+    more.map(async (tags, k) => {
+      if (tags.length === 0) return;
+      let got: Outcome[] | SyncError;
+      try {
+        got = await askEach(o[k]!, tags.map((t) => byNumber(pairs[t]!.low.block.number)));
+      } catch (e) {
+        if (!(e instanceof SyncError)) throw e;
+        got = e;
+      }
+      tags.forEach((t, i) => {
+        const other = got instanceof SyncError ? got : shown(k, "block", got[i]!);
+        if (other instanceof SyncError) failed[t] = other;
+        else pairs[t]!.other = other;
+      });
+    }),
+  );
+
+  const blocks: Partial<Record<BlockTag, AgreedBlock>> = {};
+  let baseFee: bigint | null = null;
+  for (const t of HEAD_TAGS) {
+    const p = pairs[t];
+    if (!p?.other) continue;
+    if (!sameBlock(p.other.block, p.low.block)) {
+      failed[t] = disagree(t, p.low.block);
+      continue;
+    }
+    blocks[t] = agreedAt(p.low.block, [latestTimes[0]!, latestTimes[1]!], seenAt);
+    if (t === "latest") {
+      const [f, g] = [feeOf(p.low.header), feeOf(p.other.header)];
+      baseFee = f !== null && f === g ? f : null;
+    }
+  }
+  return { seenAt, failed, baseFee, ops, chainId, blocks };
+}
+
+/** A block as an operator named it, and the header it was read from (for its base fee). */
+interface Shown {
+  block: Block;
+  header: unknown;
+}
+
+/** A header's base fee per gas; null when it shows none that reads as a quantity. */
+function feeOf(header: unknown): bigint | null {
+  try {
+    return quantity((header as { baseFeePerGas?: unknown }).baseFeePerGas, "baseFeePerGas");
+  } catch {
+    return null;
+  }
+}
+
+/** The block the heads hold for a read's tag, or that tag's failure; heads of other operators or another chain are misuse. */
+function heldBlock(heads: AgreedHeads, ops: [Operator, Operator], chainId: bigint, tag: BlockTag): AgreedBlock {
+  if (heads.ops !== ops || heads.chainId !== chainId) throw new Error("the heads were agreed by other operators or for another chain");
+  const at = heads.blocks[tag];
+  if (!at) throw heads.failed[tag] ?? new Error(`the heads hold no ${tag} block`);
+  return at;
 }
 
 /** (4) Records from the starting pair to the head, from whichever operator gives ones that reach it. */
@@ -672,6 +823,12 @@ export interface PostersSyncOptions extends Stoppable {
    * anything more; at or past it, a poster with fewer batches than its point is a contradiction.
    */
   fromBlock?: bigint;
+  /**
+   * Blocks already agreed by these operators for this chain (`agreedHeads`): the read is made at the one they hold
+   * for its tag and asks for none, or fails as that tag's agreement failed. `headsAgeMs` then counts from when they
+   * were seen.
+   */
+  heads?: AgreedHeads;
 }
 
 /**
@@ -844,7 +1001,7 @@ export async function syncPosters(
   const { ops: o, sources } = stoppable(ops, opts.payloadSources ?? [], opts.signal);
 
   const tag = opts.blockTag ?? "finalized";
-  const ab = await agreedBlock(o, target.chainId, tag);
+  const ab = opts.heads ? heldBlock(opts.heads, ops, target.chainId, tag) : await agreedBlock(o, target.chainId, tag);
   if (fromBlock !== undefined && ab.at.number < fromBlock) {
     throw new SyncError("behind-checkpoint", `the ${tag} block both operators show is ${ab.at.number}, the points were read at ${fromBlock}`);
   }
