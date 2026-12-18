@@ -31,7 +31,19 @@ export {
   type SyncOptions,
   type SyncTarget,
 } from "./sync.ts";
-export { RpcError, httpTransport, type Transport } from "./rpc.ts";
+export {
+  Pace,
+  RpcError,
+  Stopped,
+  httpPost,
+  httpTransport,
+  pacedTransport,
+  systemClock,
+  type Clock,
+  type PacedOptions,
+  type Post,
+  type Transport,
+} from "./rpc.ts";
 export {
   AbiError,
   OWN_FINGERPRINT_SIZE,

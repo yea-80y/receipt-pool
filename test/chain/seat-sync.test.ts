@@ -80,7 +80,7 @@ import {
   type SeatEvent,
   type SeatPurchase,
 } from "../../scripts/lib/anvil.ts";
-import { flipLast, isCall, lying, sel, type Req } from "./operators.ts";
+import { LOCAL, flipLast, isCall, lying, sel, type Req } from "./operators.ts";
 
 // A fresh chain per test: the contracts, the seat book, and the account's key set before anything else.
 let a: Anvil;
@@ -111,7 +111,7 @@ const ZERO20 = new Uint8Array(20);
 
 /** A transport that writes down each JSON-RPC batch it passes on, as sent. */
 function recording(sends: Req[][], through?: Transport): Transport {
-  const inner = through ?? httpTransport(a.url);
+  const inner = through ?? httpTransport(a.url, LOCAL);
   return {
     async send(body) {
       sends.push(structuredClone(body) as Req[]);
@@ -124,8 +124,8 @@ const lie = (change: Change): Transport => lying(a.url, (req, result) => change(
 
 function ops(x?: Transport, y?: Transport, noLogs: [boolean, boolean] = [false, false]): [Operator, Operator] {
   return [
-    { name: "a", transport: x ?? httpTransport(a.url), noLogs: noLogs[0] },
-    { name: "b", transport: y ?? httpTransport(a.url), noLogs: noLogs[1] },
+    { name: "a", transport: x ?? httpTransport(a.url, LOCAL), noLogs: noLogs[0] },
+    { name: "b", transport: y ?? httpTransport(a.url, LOCAL), noLogs: noLogs[1] },
   ];
 }
 /** Two operators that write down their requests. */
@@ -633,7 +633,7 @@ test("lying operators: a wrong answer from one costs a request, never another li
   const down: Transport = {
     async send(body) {
       if ((body as Req[]).some((q) => q.method === "eth_getLogs")) throw new TypeError("fetch failed");
-      return httpTransport(a.url).send(body);
+      return httpTransport(a.url, LOCAL).send(body);
     },
   };
   assert.deepEqual((await syncSeatSales(ops(down), target(ev))).sales, sales);

@@ -17,7 +17,7 @@ import type { BatchRecord } from "../stream.ts";
 import type { Checkpoint } from "../checkpoint.ts";
 import type { SlotOpening } from "../slots.ts";
 import { CALLS, DECODE, AbiError, OWN_FINGERPRINT_SIZE, PAYLOAD_SIZE, POSTED_TOPIC, payloadOfCalldata } from "./abi.ts";
-import { RpcError, batch, data, hex, hexQuantity, quantity, type Call, type Transport } from "./rpc.ts";
+import { RpcError, batch, batchSettled, data, hex, hexQuantity, quantity, type Call, type Outcome, type Transport } from "./rpc.ts";
 
 export interface Operator {
   name: string;
@@ -786,9 +786,9 @@ async function payloadsFrom(op: Operator, stream: Bytes, want: Want[]): Promise<
   const step = 20;
   for (let s = 0; s < blocks.length; s += step) {
     const part = blocks.slice(s, s + step);
-    let got: unknown[];
+    let got: Outcome[];
     try {
-      got = await batch(
+      got = await batchSettled(
         op.transport,
         part.map((n) => ({ method: "eth_getBlockByNumber", params: [hexQuantity(n), true] })),
       );
@@ -796,7 +796,10 @@ async function payloadsFrom(op: Operator, stream: Bytes, want: Want[]): Promise<
       continue;
     }
     part.forEach((n, k) => {
-      const txs = (got[k] as { transactions?: unknown } | null)?.transactions;
+      // A call the operator failed (its rate limit, say) is this source giving nothing for that block only.
+      const o = got[k]!;
+      if (!o.ok) return;
+      const txs = (o.result as { transactions?: unknown } | null)?.transactions;
       if (!Array.isArray(txs)) return;
       const here = open.filter((w) => w.record.blockNumber === n);
       for (const tx of txs) {
@@ -817,9 +820,9 @@ async function payloadsByLogs(op: Operator, stream: Bytes, want: Want[]): Promis
   const step = 100;
   for (let s = 0; s < want.length; s += step) {
     const part = want.slice(s, s + step);
-    let logs: unknown[];
+    let logs: Outcome[];
     try {
-      logs = await batch(
+      logs = await batchSettled(
         op.transport,
         part.map((w) => ({
           method: "eth_getLogs",
@@ -838,24 +841,29 @@ async function payloadsByLogs(op: Operator, stream: Bytes, want: Want[]): Promis
     }
     const txs: { want: Want; hash: string }[] = [];
     part.forEach((w, k) => {
-      const l = logs[k];
-      // A log that is not an object is this source giving nothing: the block's transactions, then the other
-      // operator, are asked next.
+      const o = logs[k]!;
+      // A failed call, or a log that is not an object, is this source giving nothing for that batch: the block's
+      // transactions, then the other operator, are asked next.
+      if (!o.ok) return;
+      const l = o.result;
       if (!Array.isArray(l) || l.length !== 1 || typeof l[0] !== "object" || l[0] === null) return;
       const h = (l[0] as { transactionHash?: unknown }).transactionHash;
       if (typeof h === "string" && /^0x[0-9a-fA-F]{64}$/.test(h)) txs.push({ want: w, hash: h });
     });
     if (txs.length === 0) continue;
-    let got: unknown[];
+    let got: Outcome[];
     try {
-      got = await batch(
+      got = await batchSettled(
         op.transport,
         txs.map((t) => ({ method: "eth_getTransactionByHash", params: [t.hash] })),
       );
     } catch {
       continue;
     }
-    txs.forEach((t, k) => payloadFromInput((got[k] as { input?: unknown } | null)?.input, [t.want], out));
+    txs.forEach((t, k) => {
+      const o = got[k]!;
+      if (o.ok) payloadFromInput((o.result as { input?: unknown } | null)?.input, [t.want], out);
+    });
   }
   return out;
 }

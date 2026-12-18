@@ -12,7 +12,7 @@ import { GIFT, baseTerms, claim, move, standard } from "../../scripts/lib/build.
 import { pinsOf, ticket } from "../../scripts/lib/door-cases.ts";
 import { readResultToJson } from "../../scripts/lib/json.ts";
 import { installContracts, replay, startAnvil, type Anvil } from "../../scripts/lib/anvil.ts";
-import { flipLast, isCall, lying, operators, type Req, type Res } from "./operators.ts";
+import { LOCAL, flipLast, isCall, lying, operators, type Req, type Res } from "./operators.ts";
 
 // A fresh chain per test: every scenario starts at the same fixture time.
 let a: Anvil;
@@ -141,7 +141,7 @@ test("records and payloads: from either operator or another source, checked; wha
   const one = await syncEvent(ops(badRecords), target, now);
   assert.deepEqual(strip(buildDoorView(pins, one, sc.openings).read), strip(full.read));
   // An operator that answers everything but the records with an error: the other's are used.
-  const inner = httpTransport(a.url);
+  const inner = httpTransport(a.url, LOCAL);
   const noRecords: Transport = {
     send: async (body) =>
       (body as Req[]).some((q) => isCall(q, "records(uint256,uint256)"))
@@ -308,8 +308,8 @@ test("a stream that shows fewer batches than the checkpoint read is refused", as
     await replay(b, sc);
     await b.finalise();
     const opsB: [Operator, Operator] = [
-      { name: "a", transport: httpTransport(b.url) },
-      { name: "b", transport: httpTransport(b.url) },
+      { name: "a", transport: httpTransport(b.url, LOCAL) },
+      { name: "b", transport: httpTransport(b.url, LOCAL) },
     ];
     const r = await syncDoor(opsB, pinsOf(sc), sc.openings, (await b.time()) + 5n);
     assert.equal(r.checkpoint!.pinned.count, 3);

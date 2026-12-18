@@ -11,7 +11,7 @@ import { OWN_START, SyncError, foldOwn, httpTransport, syncPosters, syncStream, 
 import { CALLS } from "../../src/chain/abi.ts";
 import { TEST_CHAIN_ID, TEST_POOL, testAddress, testKey } from "../../scripts/lib/fixtures.ts";
 import { headOf, installContracts, post, postCalldata, postFor, signedPostCalldata, startAnvil, type Anvil } from "../../scripts/lib/anvil.ts";
-import { counting, flipLast, isCall, lying, operators, type Req } from "./operators.ts";
+import { LOCAL, counting, flipLast, isCall, lying, operators, type Req } from "./operators.ts";
 
 let a: Anvil;
 beforeEach(async () => {
@@ -302,7 +302,7 @@ test("syncPosters: an operator's records that break a rule or do not fold to the
   }), "own-records-do-not-reach-head");
 
   // A transport that itself fails on the records (a network error, not an RPC error): that operator is passed over.
-  const inner = httpTransport(a.url);
+  const inner = httpTransport(a.url, LOCAL);
   const offline: Transport = {
     send: async (body) => {
       if ((body as Req[]).some((q) => isCall(q, OWN))) throw new TypeError("fetch failed");
