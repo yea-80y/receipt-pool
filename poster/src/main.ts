@@ -9,7 +9,7 @@ import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, TickCut, alarms, type EngineConfi
 import { inbox } from "./inbox.ts";
 import { readPosterSet } from "./keys.ts";
 import { Range, checkTiming, pause, runTick } from "./loop.ts";
-import { HttpSwarm, Mirror } from "./mirror.ts";
+import { HttpSwarm, Mirror, noReadAlarm } from "./mirror.ts";
 import { DEFAULT_SCHEDULE, type ScheduleConfig } from "./schedule.ts";
 import { Store } from "./store.ts";
 
@@ -240,6 +240,8 @@ async function runMirror(c: FileConfig): Promise<void> {
         if (r.stored || r.paged) console.log(`${new Date().toISOString()} stored ${r.stored}, mirrored ${r.count} of ${r.head}; pages ${r.paged}, next ${r.page}`);
         if (r.waitingFor !== lastWait && r.waitingFor !== null) console.log(`${new Date().toISOString()} waiting for the payload of batch ${r.waitingFor}`);
         lastWait = r.waitingFor;
+        const alarm = noReadAlarm(r);
+        if (alarm) console.log(`${new Date().toISOString()} ${alarm}`);
       } catch (e) {
         console.log(`${new Date().toISOString()} mirror tick failed: ${(e as Error).message.slice(0, 200)}`);
       }

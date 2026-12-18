@@ -23,6 +23,7 @@ import {
 } from "../../src/index.ts";
 import { accNext } from "../../src/stream.ts";
 import { STREAM_START, SyncError, type PayloadBudget, type StreamPoint, type StreamSync } from "../../src/chain/index.ts";
+import { NO_READ_ALARM_SECONDS } from "./engine.ts";
 
 /** Where the mirror reads the finalised stream from (the poster's chain port, or a read-only one). */
 export interface MirrorChain {
@@ -67,6 +68,18 @@ export interface MirrorReport {
    * operators that never catch up, or that keep losing its block, would otherwise wait in silence for good.
    */
   noReadForMs: number;
+}
+
+/**
+ * The alarm for a tick that only waited, once no stream read has returned for longer than a poster's finalised read
+ * may go without one; null otherwise. Every such tick sounds it: a failure that is not waiting is said on its own.
+ */
+export function noReadAlarm(r: Pick<MirrorReport, "noRead" | "noReadForMs">): string | null {
+  const seconds = Math.floor(r.noReadForMs / 1000);
+  const limit = NO_READ_ALARM_SECONDS.finalized;
+  if (r.noRead === null || seconds <= limit) return null;
+  const why = r.noRead === "behind" ? "the operators' finalised block is below the one the mirror's points were read at" : "an operator cannot find the read's block";
+  return `no finalized read for ${seconds} s (alarm past ${limit} s): ${why}`;
 }
 
 export class MirrorError extends Error {

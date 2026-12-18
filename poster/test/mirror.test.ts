@@ -8,7 +8,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { accChain, chunkAddress, concat, encodeRecordPage, equal, fromHex, spanLE, toHex, type BatchRecord, type Bytes } from "../../src/index.ts";
 import { SyncError, type StreamPoint } from "../../src/chain/index.ts";
-import { HttpSwarm, Mirror, MirrorError, type SwarmPort } from "../src/mirror.ts";
+import { HttpSwarm, Mirror, MirrorError, noReadAlarm, type SwarmPort } from "../src/mirror.ts";
 import { FakeChain } from "./fake-chain.ts";
 
 const dirs: string[] = [];
@@ -531,6 +531,39 @@ test("mirror: how long since a read returned, counted from the open; only a read
   // A mirror opened again counts from its own open, not from the file's last read.
   t += 60_000;
   assert.equal(Mirror.open(d, chain, new FakeSwarm(), { maxPerTick: 50 }, () => t).noReadForMs, 0);
+});
+
+test("mirror: past the finalised read's limit with no read returned, every tick that only waits sounds the alarm", async () => {
+  const d = mkdtempSync(join(tmpdir(), "rp-mirror-"));
+  dirs.push(d);
+  const chain = new FakeChain(1, () => 1_700_000_000_000);
+  let t = 0;
+  const mirror = Mirror.open(d, chain, new FakeSwarm(), { maxPerTick: 50 }, () => t);
+  const real = chain.stream.bind(chain);
+  const fail = (e: Error) => {
+    chain.stream = async () => {
+      throw e;
+    };
+  };
+  fail(new SyncError("block-unavailable", "a: eth_call: block not found"));
+  t = 1_800_999;
+  assert.equal(noReadAlarm(await mirror.tick()), null, "1800 s is not past it");
+  t = 1_801_000;
+  assert.equal(noReadAlarm(await mirror.tick()), "no finalized read for 1801 s (alarm past 1800 s): an operator cannot find the read's block");
+  t += 30_000;
+  assert.match(noReadAlarm(await mirror.tick()) ?? "", /^no finalized read for 1831 s /, "every tick, not once");
+  fail(new SyncError("behind-checkpoint", "the finalized block both operators show is 1, the point was read at 2"));
+  t += 30_000;
+  assert.match(noReadAlarm(await mirror.tick()) ?? "", /^no finalized read for 1861 s .*: the operators' finalised block is below the one the mirror's points were read at$/);
+  // A failure that is not waiting is said by the tick that threw; a read that returns ends it.
+  fail(new SyncError("rpc", "a: HTTP 503"));
+  t += 30_000;
+  await assert.rejects(mirror.tick(), /HTTP 503/);
+  chain.stream = real;
+  t += 30_000;
+  const back = await mirror.tick();
+  assert.deepEqual([back.noRead, back.noReadForMs, noReadAlarm(back)], [null, 0, null]);
+  assert.equal(noReadAlarm({ noRead: null, noReadForMs: 3_600_000 }), null, "a tick whose read returned, however long its storing took after it");
 });
 
 test("mirror: a page read that returns is hearing from the chain, though the batch read after it does not", async () => {
