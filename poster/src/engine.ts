@@ -11,7 +11,8 @@
 // depends only on the clock, the chain and the timetable: never on the queue.
 
 import { BATCH_ENTRIES, chunkAddress, encodeRecord, entryAt, fromHex, toHex, type Bytes } from "../../src/index.ts";
-import { SyncError, foldOwn, type BlockTag, type OwnPoint, type PostersSync, type StreamBatchRecord } from "../../src/chain/index.ts";
+import { Stopped, SyncError, foldOwn, type BlockTag, type OwnPoint, type PayloadBudget, type PostersSync, type StreamBatchRecord } from "../../src/chain/index.ts";
+import { checkSignal, untilStopped } from "../../src/chain/rpc.ts";
 import { assemble, checkShares, systemRandom, type Random, type Shares } from "./assemble.ts";
 import { due, slotId, TILL_PLACES, type ScheduleConfig, type Slot } from "./schedule.ts";
 import { entryId, type Attempt, type FinalBatch, type OurBatch, type SignedTx, type Store } from "./store.ts";
@@ -40,23 +41,37 @@ export interface PostCall {
 }
 
 /**
+ * A read as the engine takes it: the library's, and how long ago the answers naming its block arrived (absent: just
+ * now), so the clock is compared with the chain as of then and a slow read is not taken for a slow clock.
+ */
+export type PostersRead = PostersSync & { headsAgeMs?: number };
+
+/** What a read is asked under: the tick's signal, and how many payloads it may ask the operators for. */
+export interface ReadOptions {
+  signal?: AbortSignal;
+  payloadBudget?: PayloadBudget;
+}
+
+/**
  * What the engine needs from the chain; the real one is RpcChain, tests use their own. Key k is a pair: poster key k
  * signs Post and nothing else, gas key k sends that poster key's postFor (and its replacements) and nothing else.
+ * Every request takes the tick's signal: once it aborts, the request ends with a `Stopped` and nothing more is asked.
  */
 export interface ChainPort {
   readonly keyCount: number;
   /** The poster keys' addresses, lowercase, in key order: the batches are theirs. */
   readonly addresses: readonly Hex[];
   /** The latest block's base fee. */
-  baseFee(): Promise<bigint>;
+  baseFee(signal?: AbortSignal): Promise<bigint>;
   /** Gas key k's next nonce, counting the transactions the send operator holds ("pending"), or as of a block. */
-  nonce(key: number, at: "pending" | BlockRef): Promise<number>;
+  nonce(key: number, at: "pending" | BlockRef, signal?: AbortSignal): Promise<number>;
   /**
    * The batches of the given poster keys and of no one else, each key's past its point, at the agreed block of `tag`
    * (the library's syncPosters). `fromBlock` is the block the points were read at: a read at a block below it throws
-   * SyncError "behind-checkpoint", and at or past it a key with fewer batches than its point is a contradiction.
+   * SyncError "behind-checkpoint", and at or past it a key with fewer batches than its point is a contradiction. A
+   * batch the payload budget left out has no payload, like one no source gave.
    */
-  posters(tag: BlockTag, keys: readonly Hex[], from: readonly OwnPoint[], fromBlock: bigint | null): Promise<PostersSync>;
+  posters(tag: BlockTag, keys: readonly Hex[], from: readonly OwnPoint[], fromBlock: bigint | null, opts?: ReadOptions): Promise<PostersRead>;
   /** Poster key k's signature of Post(root, deadline, seq) (deterministic); nothing is sent. */
   signPost(key: number, root: Bytes, deadline: bigint, seq: number): Promise<Bytes>;
   /** Gas key k's postFor of `call` at `nonce` (deterministic); nothing is sent. */
@@ -68,25 +83,76 @@ export interface ChainPort {
    * stream's refusal (Expired, BadSeq, ...). At the gas the transaction carries, so running out of it is a refusal
    * too. Throws when there is no answer. The operator sees the payload.
    */
-  simulate(key: number, call: PostCall, at: BlockRef, gas: bigint): Promise<string | null>;
+  simulate(key: number, call: PostCall, at: BlockRef, gas: bigint, signal?: AbortSignal): Promise<string | null>;
   /**
    * Broadcasts; null when the operator takes it or already holds it ("already known", "known transaction"), and only
    * then; else its answer as said. The clock's step reads any answer but null, "nonce too low" included, as the end of
    * its sending: an operator's wording for a transaction it already holds must come back null, or every lower cancel
-   * of the key would stop going.
+   * of the key would stop going. A send that got no answer (a time limit, a lost connection, a rate limit) comes back
+   * as `noAnswer(why)`, never as the operator's words: nothing is known of what it did.
    */
-  broadcast(raw: Hex): Promise<string | null>;
+  broadcast(raw: Hex, signal?: AbortSignal): Promise<string | null>;
   /**
    * Whether either reading operator holds a receipt for any of these transactions, at any block, landed or refused.
    * Throws when one gives no answer and the other shows none.
    */
-  mined(hashes: readonly Hex[]): Promise<boolean>;
+  mined(hashes: readonly Hex[], signal?: AbortSignal): Promise<boolean>;
   /**
    * Whether both reading operators hold a successful receipt for the same one of these posts: our own transaction
    * landed the batch. Throws when either gives no answer.
    */
-  landedOwn(hashes: readonly Hex[]): Promise<boolean>;
+  landedOwn(hashes: readonly Hex[], signal?: AbortSignal): Promise<boolean>;
 }
+
+/** How `broadcast` says a send got no answer; an operator's own words never start so (they follow the method's name). */
+const NO_ANSWER = "no answer";
+export const noAnswer = (why: string): string => `${NO_ANSWER}: ${why}`;
+const unanswered = (answer: string | null): boolean => answer !== null && answer.startsWith(NO_ANSWER);
+
+/**
+ * A tick ended by its signal: its deadline passed with no look at the clock's cancels, or the program is stopping.
+ * From the moment the signal aborts the tick sends nothing and writes nothing, and no step takes this for an
+ * operator's failure. `step` is what it was doing.
+ */
+export class TickCut extends Stopped {
+  constructor(
+    readonly step: string,
+    why: string,
+  ) {
+    super(`cut at ${step}: ${why}`);
+    this.name = "TickCut";
+  }
+}
+
+export interface TickOptions {
+  /** Aborted by the caller at the tick's deadline or at a stop. */
+  signal?: AbortSignal;
+  /**
+   * Called each time the clock's step looks at the journal, first at the tick's start: the caller's deadline runs
+   * from the last call, so the longest the clock's step can go unlooked is the deadline, however long the tick.
+   */
+  onLook?: () => void;
+}
+
+/**
+ * How long a read's block may give nothing, quietly, before it is an alarm (s). A read below the points or one whose
+ * block an operator could not serve says nothing by itself, and a load-balanced operator does both now and then; one
+ * that goes on means no intake (finalized: half an hour, twice its usual distance behind the latest block) or nothing
+ * posted at all (safe, latest: a minute, many ticks in a row).
+ */
+export const NO_READ_ALARM_SECONDS = { finalized: 1800, safe: 60, latest: 60 } as const satisfies Record<BlockTag, number>;
+
+/** The clock this far behind the latest block's time is an alarm (s): a correct clock is never behind it by more than a block. */
+export const CLOCK_BEHIND_ALARM_SECONDS = 3;
+
+/** Payloads a tick asks the operators for at most, over its three reads; half is kept for batches not yet final. */
+export const PAYLOADS_PER_TICK = 10;
+
+/** Reads that end without a verdict and without an alarm of their own: the next tick asks again. */
+const QUIET_READS: ReadonlyMap<string, "behind" | "unavailable"> = new Map([
+  ["behind-checkpoint", "behind"],
+  ["block-unavailable", "unavailable"],
+]);
 
 export interface EngineConfig {
   schedule: ScheduleConfig;
@@ -131,6 +197,8 @@ export interface EngineConfig {
    * filler, so the poster cannot see one till's backlog in another's places (for tills sending at a fixed rate).
    */
   spareToTills?: boolean;
+  /** Payloads a tick asks the operators for at most (default PAYLOADS_PER_TICK); records are never cut. */
+  payloadsPerTick?: number;
 }
 
 export const ROLE_DEFAULTS = { role: "main", otherKeys: [] } as const satisfies Pick<EngineConfig, "role" | "otherKeys">;
@@ -179,6 +247,14 @@ export interface TickReport {
    */
   behind: BlockTag[];
   /**
+   * The reads at these blocks ended because an operator could not serve the block both had shown (its backend lags,
+   * or the block is no longer in the chain): nothing was judged from them this tick, and the next agrees on a block
+   * afresh.
+   */
+  unavailable: BlockTag[];
+  /** Blocks whose read has given nothing, quietly, for longer than its bound, with how long (s) and the last reason. */
+  noRead: { tag: BlockTag; seconds: number; why: string }[];
+  /**
    * Reads that failed this tick, each as "tag: why" (no answer, operators that disagree, a contradiction): every step
    * that needs one was skipped (finalised: intake; safe: death, taking apart and the turn; latest: everything after
    * the clock's cancels).
@@ -191,15 +267,37 @@ export interface TickReport {
   filler: boolean;
   /** The turn this tick could sign under (its window and deadline), or null: no new Post this tick. */
   turn: Turn | null;
-  /** The machine's clock less the agreed latest block's time, in whole seconds; null when the latest read failed. */
+  /**
+   * The machine's clock, as the answers naming the latest block arrived, less that block's time, in whole seconds;
+   * null when the latest read failed.
+   */
   clockOffset: number | null;
   /**
    * Past this either way the offset is an alarm: half of what the margin leaves once a cancel has had one block to be
    * taken in, so a clock that far behind still cancels in time with the reads failing; and never above the freshness
    * limit, so no send is held by the clock without an alarm. A correct clock, at most a block and a read's latency
-   * off, never comes near it; blocks that stop coming trip it too.
+   * off, never comes near it; blocks that stop coming trip it too. Behind the chain the alarm comes sooner
+   * (CLOCK_BEHIND_ALARM_SECONDS): that side is the one the clock's cancels are late on.
    */
   clockAlarmAt: number;
+  /**
+   * Cancels due by the clock that the send operator gave no answer for, tried twice: each post's batch and deadline.
+   * `sendSilentSeconds` is how long that operator has answered no send at all.
+   */
+  silentCancels: { root: Hex; deadline: bigint }[];
+  sendSilentSeconds: number | null;
+  /**
+   * Batches of either set a read showed in a block without their bytes, not yet read with them nor final: an entry
+   * one carries is not known to be bound. `gone` of them stand in no block this tick's reads showed.
+   */
+  unread: { count: number; gone: number | null; first: Hex | null };
+  /**
+   * Entries handed in whose bytes are bound to a batch of ours that was retired and stands in no block: answered as
+   * duplicates and not kept. Each such batch's root, once.
+   */
+  stranded: Hex[];
+  /** The longest this tick went between two looks of the clock's step (or the last and its end), in ms, and what it was doing. */
+  stretch: { ms: number; step: string };
 }
 
 /**
@@ -211,9 +309,17 @@ export function alarms(r: TickReport): string[] {
     ...r.failed.map((f) => `read failed: ${f.slice(0, 200)}`),
     ...r.unspent.map((root) => `dead, not taken apart: ${root} has a transaction not yet spent at the safe block`),
     ...r.public.map((root) => `public: ${root} was mined and has not landed; it goes out again as the same bytes, never apart`),
-    ...(r.clockOffset !== null && Math.abs(r.clockOffset) > r.clockAlarmAt
-      ? [`clock: the machine's clock is ${r.clockOffset} s from the latest block's time (alarm past ${r.clockAlarmAt} s): with the reads failing it alone cancels at the margin; check its time source, or whether blocks have stopped`]
+    ...(r.clockOffset !== null && (r.clockOffset > r.clockAlarmAt || r.clockOffset < -CLOCK_BEHIND_ALARM_SECONDS)
+      ? [`clock: the machine's clock is ${r.clockOffset} s from the latest block's time (alarm past ${r.clockAlarmAt} s ahead, ${CLOCK_BEHIND_ALARM_SECONDS} s behind): with the reads failing it alone cancels at the margin; check its time source, or whether blocks have stopped`]
       : []),
+    ...r.noRead.map((n) => `no ${n.tag} read for ${n.seconds} s (alarm past ${NO_READ_ALARM_SECONDS[n.tag]} s): ${n.why.slice(0, 200)}`),
+    ...r.silentCancels.map(
+      (c) => `cancel not sent: the send operator gave no answer for the cancel of ${c.root} (deadline ${c.deadline}); it has answered no send for ${r.sendSilentSeconds ?? 0} s, and no other operator is asked`,
+    ),
+    ...(r.unread.count > 0
+      ? [`unread: ${r.unread.count} batch(es) a read showed in a block without their bytes${r.unread.gone === null ? "" : `, ${r.unread.gone} of them in no block now`} (first ${r.unread.first}): an entry one carries could go out in another payload`]
+      : []),
+    ...r.stranded.map((root) => `duplicate not kept: an entry handed in is bound to ${root}, a batch of ours retired and in no block; it lands only if the other set posts those bytes`),
   ];
 }
 
@@ -240,6 +346,30 @@ export interface LaneState {
   resign: OurBatch | null;
 }
 
+/** The store's writes a tick makes through its gate. */
+const WRITES = ["freeze", "bump", "cancel", "dead", "elsewhere", "public", "bind", "noteUnread", "apart", "final"] as const;
+type Journal = Pick<Store, (typeof WRITES)[number]>;
+type Net = Pick<ChainPort, "baseFee" | "nonce" | "posters" | "simulate" | "broadcast" | "mined" | "landedOwn">;
+
+/**
+ * Every one of `ps`, once all have ended, so nothing is left running behind an error; then the first error, a stop
+ * before any other.
+ */
+async function all<T>(ps: Promise<T>[]): Promise<T[]> {
+  const done = await Promise.allSettled(ps);
+  const failed = done.flatMap((d) => (d.status === "rejected" ? [d.reason as unknown] : []));
+  if (failed.length > 0) throw failed.find((e) => e instanceof Stopped) ?? failed[0];
+  return done.map((d) => (d as PromiseFulfilledResult<T>).value);
+}
+
+/** What a key's upkeep is told before it sends: its nonce at the latest block, and its batches landed for good. */
+interface Told {
+  spent: number;
+  settled: Set<Hex>;
+}
+
+const READ_NAMES = { finalized: "the finalised read", safe: "the safe read", latest: "the latest read" } as const;
+
 export class Engine {
   private lastTick: number | null = null;
   /** Per attempt, the block time its post was last sent at, and the price it was then. */
@@ -250,6 +380,37 @@ export class Engine {
   private readonly other: ReadonlySet<Hex>;
   private readonly clockAlarmAt: number;
   protected readonly rule: TurnRule;
+  /** The tick's signal while one runs. */
+  private signal: AbortSignal | undefined;
+  private onLook: (() => void) | undefined;
+  /** What the tick is doing, for the line a cut tick leaves. */
+  private stepName = "idle";
+  private stepSince = 0;
+  private lookedAt = 0;
+  /** The step that took longest since the last look: a stretch is named by where its time went, not where it ended. */
+  private longest = { ms: 0, step: "" };
+  private get step(): string {
+    return this.stepName;
+  }
+  private set step(name: string) {
+    this.endStep();
+    this.stepName = name;
+  }
+  /** Keys whose last walk of cancels this tick ended on one the operator did not take: the next look walks them again. */
+  private readonly unsettled = new Set<number>();
+  /** Per key, the cancel its last walk this tick got no answer for. */
+  private readonly silent = new Map<number, { root: Hex; deadline: bigint }>();
+  /** Since when the send operator has answered no send, by the clock (ms); null once one is answered. */
+  private silentSince: number | null = null;
+  /** Per tag, the clock (ms) at its last read that returned, or at its first try. */
+  private readonly lastRead = new Map<BlockTag, number>();
+  /**
+   * Every journal write of a tick but one goes through here, and every request through `net`: each first checks the
+   * tick's signal, so a cut tick writes nothing and sends nothing from the moment it is cut. The one write that does
+   * not is a post's attempt, which follows its batch's freeze with only local signing between (see `sign`).
+   */
+  private readonly journal: Journal;
+  private readonly net: Net;
 
   constructor(
     private readonly store: Store,
@@ -258,6 +419,46 @@ export class Engine {
     private readonly clock: () => number = () => Date.now(),
     private readonly rnd: Random = systemRandom,
   ) {
+    const gate = () => checkSignal(this.signal);
+    const journal: Partial<Record<(typeof WRITES)[number], unknown>> = {};
+    for (const m of WRITES) {
+      journal[m] = (...args: unknown[]) => {
+        gate();
+        return (store[m] as (...a: unknown[]) => unknown)(...args);
+      };
+    }
+    this.journal = journal as Journal;
+    // A request ends at the cut whether or not the chain behind the port watches the signal.
+    const ask = <T>(f: (signal: AbortSignal | undefined) => Promise<T>): Promise<T> => {
+      gate();
+      return untilStopped(f(this.signal), this.signal);
+    };
+    const heard = (answered: boolean) => {
+      if (answered) this.silentSince = null;
+      else this.silentSince ??= this.clock();
+    };
+    this.net = {
+      baseFee: () => ask((s) => chain.baseFee(s)),
+      nonce: (k, at) => ask((s) => chain.nonce(k, at, s)),
+      posters: (tag, keys, from, fromBlock, opts) => ask((signal) => chain.posters(tag, keys, from, fromBlock, { ...opts, ...(signal ? { signal } : {}) })),
+      mined: (hashes) => ask((s) => chain.mined(hashes, s)),
+      landedOwn: (hashes) => ask((s) => chain.landedOwn(hashes, s)),
+      simulate: async (k, call, at, gas) => {
+        try {
+          const verdict = await ask((s) => chain.simulate(k, call, at, gas, s));
+          heard(true);
+          return verdict;
+        } catch (e) {
+          if (!(e instanceof Stopped)) heard(false);
+          throw e;
+        }
+      },
+      broadcast: async (raw) => {
+        const answer = await ask((s) => chain.broadcast(raw, s));
+        heard(!unanswered(answer));
+        return answer;
+      },
+    };
     checkShares(cfg.tills);
     for (const k of cfg.otherKeys) if (!/^0x[0-9a-fA-F]{40}$/.test(k)) throw new Error(`otherKeys: ${k} is not an address`);
     this.own = new Set(chain.addresses.map(lower));
@@ -284,17 +485,26 @@ export class Engine {
    * journal is lost or another process sends with it), or the journal holds batches of a key the configuration lacks.
    * Sends nothing: the first tick sends again what is in flight, through the same checks as any send.
    */
-  async init(): Promise<void> {
+  async init(signal?: AbortSignal): Promise<void> {
     for (const b of this.store.batches.values()) {
       if (b.key >= this.chain.keyCount) throw new Error(`the journal holds batches of poster key ${b.key}; the configuration has ${this.chain.keyCount}`);
     }
-    for (let k = 0; k < this.chain.keyCount; k++) {
-      const sent = await this.chain.nonce(k, "pending");
-      if (sent > this.store.nextNonce(k)) throw new Error(`gas key ${k} has sent ${sent} transactions, the journal holds ${this.store.nextNonce(k)}`);
+    this.signal = signal;
+    try {
+      for (let k = 0; k < this.chain.keyCount; k++) {
+        const sent = await this.net.nonce(k, "pending");
+        if (sent > this.store.nextNonce(k)) throw new Error(`gas key ${k} has sent ${sent} transactions, the journal holds ${this.store.nextNonce(k)}`);
+      }
+    } finally {
+      this.signal = undefined;
     }
   }
 
-  async tick(): Promise<TickReport> {
+  /**
+   * One tick. With a signal, the tick ends with a TickCut as soon as it aborts, having written and sent nothing since;
+   * the caller starts the next only once this one has ended, so two never run at once.
+   */
+  async tick(opts: TickOptions = {}): Promise<TickReport> {
     const report: TickReport = {
       finalised: 0,
       posted: [],
@@ -311,49 +521,117 @@ export class Engine {
       vetoed: false,
       unsimulated: 0,
       behind: [],
+      unavailable: [],
+      noRead: [],
       failed: [],
       filler: false,
       turn: null,
       clockOffset: null,
       clockAlarmAt: this.clockAlarmAt,
+      silentCancels: [],
+      sendSilentSeconds: null,
+      unread: { count: 0, gone: null, first: null },
+      stranded: [],
+      stretch: { ms: 0, step: "" },
     };
+    this.signal = opts.signal;
+    this.onLook = opts.onLook;
+    this.unsettled.clear();
+    this.silent.clear();
+    this.lookedAt = this.stepSince = this.clock();
+    this.longest = { ms: 0, step: "" };
+    this.stepName = "the start";
+    try {
+      await this.run(report);
+      this.endStretch(report);
+      return report;
+    } catch (e) {
+      if (e instanceof Stopped && !(e instanceof TickCut)) throw new TickCut(this.step, e.message);
+      throw e;
+    } finally {
+      this.signal = undefined;
+      this.onLook = undefined;
+    }
+  }
 
+  private endStep(): void {
+    const now = this.clock();
+    if (now - this.stepSince >= this.longest.ms) this.longest = { ms: now - this.stepSince, step: this.stepName };
+    this.stepSince = now;
+  }
+
+  private endStretch(report: TickReport): void {
+    this.endStep();
+    const now = this.clock();
+    if (now - this.lookedAt >= report.stretch.ms) report.stretch = { ms: now - this.lookedAt, step: this.longest.step };
+    this.lookedAt = now;
+    this.longest = { ms: 0, step: "" };
+  }
+
+  /**
+   * The clock's step, looked at again: at the tick's start in full, and before each read and before the upkeep for
+   * what has come due since. The caller's deadline runs from each look (`onLook`), so however long a tick's reads
+   * take, no post waits for its cancel longer than the deadline plus the cancel's own sends. Always in the tick's
+   * one flow, between its steps: nothing decided before a look is sent after it.
+   */
+  private async look(report: TickReport, again: boolean): Promise<void> {
+    this.endStretch(report);
+    this.step = "the clock's cancels";
+    checkSignal(this.signal);
+    this.onLook?.();
+    await this.clockCancels(report, again);
+  }
+
+  private async run(report: TickReport): Promise<void> {
     // (0) Before any read that can fail: every post in the journal that may still be mined and has no cancel is
     // replaced once the machine's clock plus the margin is past its deadline, and every later post of its key with it;
     // every cancel already journaled goes again. A read that fails, or blocks that stop coming, must not keep a post
     // pending into a public refusal; a cancel at a nonce already spent is refused and harms nothing.
-    await this.clockCancels(report);
+    await this.look(report, false);
+
+    // One budget of payloads asked of the operators for the tick's three reads, so a long read after downtime takes
+    // several ticks and never one without end. Half is kept for batches not yet final, newest first, and what the
+    // finalised read leaves is theirs too: while one of those stands unread, an entry it carries could be placed again.
+    // Records are never cut, so no judgement changes: a batch left without its payload is one no source gave.
+    const budget = this.cfg.payloadsPerTick ?? PAYLOADS_PER_TICK;
+    let payloads = budget;
 
     // (1) Newly final batches of both sets, each key's in its own order, a key stopping at its first batch whose
     // payload no source gave (its places are unknown); taken in by stream index. Every batch a read shows in a block,
     // here and below, binds its bytes before anything else is judged, and names each batch of ours still out that
     // shares a real entry with it.
     const carried = new Set<Hex>();
-    const fin = await this.read("finalized", report);
+    const fin = await this.read("finalized", report, { max: budget - Math.floor(budget / 2), first: "oldest" });
+    payloads -= fin?.payloadsAsked ?? 0;
     const unread = fin ? this.takeIn(fin, report, carried) : [];
-    this.bindSeen(unread, carried);
+    // Final in the stream, only not taken in yet: these cannot leave the chain, so one without its bytes needs no note.
+    const finalNow = new Set(unread.map((b) => toHex(b.root) as Hex));
+    this.bindSeen(unread, carried, null);
 
     // (2) At the agreed safe block: a batch whose every post is past its deadline there, its root not among its
     // key's batches as of it, is dead (SPEC §9). A dead batch is taken apart only once one of its entries has landed
     // in another batch of either poster set; before that its entries could still show beside it, so it goes out
     // again whole. A read below the points' block judges nothing this tick.
-    const safe = await this.read("safe", report);
+    await this.look(report, true);
+    const safe = await this.read("safe", report, { max: Math.ceil(payloads / 2), first: "newest" });
+    payloads -= safe?.payloadsAsked ?? 0;
     const safeRoots = new Set(safe ? batchesOf(safe).map((b) => toHex(b.root) as Hex) : []);
     if (safe) {
-      this.bindSeen(batchesOf(safe), carried);
+      this.bindSeen(batchesOf(safe), carried, finalNow);
+      this.step = "judging the dead";
       for (const x of this.store.openBatches()) {
         if (safeRoots.has(x.root)) continue;
         const n = x.attempts.length;
         if (x.dead < n && x.attempts.every((a) => a.deadline < safe.block.time)) {
-          this.store.dead(x.root, n, safe.block);
+          this.journal.dead(x.root, n, safe.block);
           report.dead.push(x.root);
         }
         if (x.dead < n) continue;
         if (this.waiting(x).length === 0) {
-          this.store.apart(x.root);
+          this.journal.apart(x.root);
           report.retired.push(x.root);
         } else if (x.elsewhere !== null && (await this.mayTakeApart(x, safe, report))) {
-          this.store.apart(x.root);
+          this.journal.apart(x.root);
           report.requeued.push(x.root);
         }
       }
@@ -362,16 +640,26 @@ export class Engine {
     // (3) The agreed latest block: what has landed, and whether the machine's clock agrees with the chain's. Without
     // it nothing can be judged in time or sent, but a post of ours a read showed another batch sharing an entry with
     // is cancelled all the same.
-    const lat = await this.read("latest", report);
-    if (lat) this.bindSeen(batchesOf(lat), carried);
+    await this.look(report, true);
+    const lat = await this.read("latest", report, { max: payloads, first: "newest" });
+    // The clock as the latest block was named to us: taken after the read's records and payloads, a slow read would
+    // show as a clock ahead and hide one that is behind.
+    const namedAt = this.clock() - (lat?.headsAgeMs ?? 0);
+    if (lat) this.bindSeen(batchesOf(lat), carried, finalNow);
+    this.step = "cancelling at the read";
     await this.cancelCarried(carried, report);
-    if (!lat) return report;
     const latestRoots = new Map<Hex, number>();
-    for (const b of batchesOf(lat)) latestRoots.set(toHex(b.root) as Hex, b.index);
+    for (const b of lat ? batchesOf(lat) : []) latestRoots.set(toHex(b.root) as Hex, b.index);
+    this.noteUnread(report, lat ? new Set([...latestRoots.keys(), ...safeRoots, ...finalNow]) : null);
+    if (!lat) return;
     const fresh = Math.abs(this.clock() - Number(lat.block.time) * 1000) <= this.cfg.freshnessSeconds * 1000;
     report.vetoed = !fresh;
-    report.clockOffset = Math.floor(this.clock() / 1000) - Number(lat.block.time);
-    const baseFee = await this.chain.baseFee();
+    report.clockOffset = Math.floor(namedAt / 1000) - Number(lat.block.time);
+    for (const root of this.store.retiredDuplicates) {
+      // One standing in a block lands with it; the other is not kept by anyone here.
+      if (!latestRoots.has(root)) report.stranded.push(root);
+    }
+    this.store.retiredDuplicates.clear();
 
     // D19: an entry whose own bytes a batch of either set carries, final but not yet taken in, safe or latest, is not
     // placed again (a tag under other bytes may be junk, and settles nothing); once that batch is final it leaves for
@@ -388,9 +676,25 @@ export class Engine {
     const free = () => this.store.queued().filter((x) => !held.has(x.id) && this.store.boundRoot(x.id) === null);
     report.held = this.store.queued().length - free().length;
 
-    // (4) Each key's posts in flight, whatever the turn: what is pending is sent again, raised or cancelled.
+    // (4) Each key's posts in flight, whatever the turn: what is pending is sent again, raised or cancelled. What
+    // every key's upkeep must first be told (the base fee, its nonce at the latest block, its receipts) is asked for
+    // all keys at once, one answer never waiting for another key's; the sending then goes key by key. A question
+    // with no answer costs only what needed it: without the base fee nothing can be priced, so nothing more is sent
+    // this tick; without a key's nonce that key is left as it is, and takes no new post.
+    await this.look(report, true);
+    this.step = "the keys' nonces and receipts";
+    const [fee, ...told] = await all<bigint | Told | null>([
+      this.net.baseFee().catch((e: unknown) => this.unasked("the base fee", e, report)),
+      ...Array.from({ length: this.chain.keyCount }, (_, k) => this.survey(k, lat, latestRoots, safeRoots, report)),
+    ]);
+    if (fee === null) return;
+    const baseFee = fee as bigint;
+    this.step = "the upkeep";
     const lanes: LaneState[] = [];
-    for (let k = 0; k < this.chain.keyCount; k++) lanes.push(await this.upkeep(k, lat, latestRoots, safeRoots, fresh, baseFee, report));
+    for (let k = 0; k < this.chain.keyCount; k++) {
+      const known = told[k] as Told | null;
+      lanes.push(known === null ? { free: false, resign: null } : await this.upkeep(k, known, lat, latestRoots, fresh, baseFee, report));
+    }
 
     // (5) The turn (SPEC §9, Turns): the right to post for a window from the safe read (its block time and the main
     // set's batches as of that same block), the time left from the latest. No turn: no new Post this tick, so a
@@ -403,7 +707,7 @@ export class Engine {
     report.filler = filler;
     const turn = safe ? this.turnFor(safe, lat) : null;
     report.turn = turn;
-    if (turn === null) return report;
+    if (turn === null) return;
     // The clock never gives a turn, but it holds a send its next tick would cancel at once: before anything is signed
     // or frozen, so a held batch stays queued for the next turn.
     const sendable = fresh && this.now(T) + BigInt(this.cfg.marginSeconds) <= turn.deadline;
@@ -412,6 +716,7 @@ export class Engine {
     // One still open holds real entries (one without was retired in (2)), so while filler only it waits: a batch of
     // either set whose payload is unknown may carry them.
     if (sendable && !filler) {
+      this.step = "signing a dead batch again";
       for (const [k, lane] of lanes.entries()) {
         if (!lane.free || !lane.resign) continue;
         await this.sign(lane.resign, lat, turn, baseFee, report);
@@ -432,6 +737,7 @@ export class Engine {
       ...(lastOther !== null ? { bookedFrom: Number(lastOther) } : {}),
     };
     const slots = due(Number(T), gas, this.cfg.schedule, posted, this.store.bookings, elapsed);
+    this.step = "the new posts";
     for (const s of slots) {
       const id = slotId(s);
       // While filler only, booked slots wait (never dropped): their capacity is for real entries. Nothing is sent
@@ -459,29 +765,49 @@ export class Engine {
       }
       const root = frozen.root;
       // Frozen before any operator sees it: a simulation shows it as much as a broadcast does.
-      this.store.freeze({ root, slot: id, payload: frozen.payload, entries: frozen.entries, key, at: this.clock() });
+      this.journal.freeze({ root, slot: id, payload: frozen.payload, entries: frozen.entries, key, at: this.clock() });
       await this.sign(this.store.batches.get(root)!, lat, turn, baseFee, report);
       lanes[key] = { free: false, resign: null };
       report.posted.push(id);
     }
-    return report;
   }
 
   /**
    * One read of both sets' keys, past the points taken in. A read below the block the points were read at is an
    * operator's lag: nothing is judged from it, and the next tick tries again. Every stored point carries that block,
-   * so at or past it a key with fewer batches than its point contradicts what was taken in as final. Either way, and
-   * for a read that fails, this tick skips what needs the read and goes on with the rest; a failure is reported
-   * every tick it happens.
+   * so at or past it a key with fewer batches than its point contradicts what was taken in as final. One whose block
+   * an operator could not serve says as little. Either way, and for a read that fails, this tick skips what needs the
+   * read and goes on with the rest. A failure is reported every tick it happens; the two quiet endings only once the
+   * tag has given nothing for longer than its bound, counted from its last read that returned, whatever ended the
+   * ones between.
    */
-  private async read(tag: BlockTag, report: TickReport): Promise<PostersSync | null> {
+  private async read(tag: BlockTag, report: TickReport, payloadBudget: PayloadBudget): Promise<PostersRead | null> {
+    this.step = READ_NAMES[tag];
+    if (!this.lastRead.has(tag)) this.lastRead.set(tag, this.clock());
     try {
-      return await this.chain.posters(tag, this.keys, this.keys.map((k) => this.store.pointOf(k)), this.store.finalAt);
+      const got = await this.net.posters(tag, this.keys, this.keys.map((k) => this.store.pointOf(k)), this.store.finalAt, { payloadBudget });
+      this.lastRead.set(tag, this.clock());
+      return got;
     } catch (e) {
-      if (e instanceof SyncError && e.kind === "behind-checkpoint") report.behind.push(tag);
-      else report.failed.push(`${tag}: ${(e as Error).message}`);
+      if (e instanceof Stopped) throw e;
+      const quiet = e instanceof SyncError ? QUIET_READS.get(e.kind) : undefined;
+      if (quiet === undefined) report.failed.push(`${tag}: ${(e as Error).message}`);
+      else {
+        report[quiet].push(tag);
+        const seconds = Math.floor((this.clock() - this.lastRead.get(tag)!) / 1000);
+        if (seconds > NO_READ_ALARM_SECONDS[tag]) report.noRead.push({ tag, seconds, why: (e as Error).message });
+      }
       return null;
     }
+  }
+
+  /**
+   * How many batches stand noted as shown in a block without their bytes, and how many of them this tick's reads no
+   * longer show (unknown without the latest read).
+   */
+  private noteUnread(report: TickReport, standing: ReadonlySet<Hex> | null): void {
+    const roots = [...this.store.unread];
+    report.unread = { count: roots.length, gone: standing ? roots.filter((r) => !standing.has(r)).length : null, first: roots[0] ?? null };
   }
 
   /** The time a margin is judged by: the later of the latest agreed block's and the machine's clock. */
@@ -503,27 +829,54 @@ export class Engine {
    * due a cancel still has one journaled, or it would stay due and doom every later post of its key on later ticks.
    * The property test overrides it to show its oracle catches a step that does less.
    */
-  protected async clockCancels(report: TickReport): Promise<void> {
+  protected async clockCancels(report: TickReport, again = false): Promise<void> {
     const t = this.now(null) + BigInt(this.cfg.marginSeconds);
+    const walks: Promise<void>[] = [];
     for (let k = 0; k < this.chain.keyCount; k++) {
-      const due = this.store.lane(k).filter((a) => a.cancel === null && t > a.deadline && this.store.batches.get(a.root)!.outcome === "open");
-      await this.cancelFrom(k, due.length ? Math.min(...due.map((a) => a.nonce)) : Infinity, report);
+      // Due too, whatever its deadline: a post whose batch shares a real entry with a batch a read showed in a block,
+      // its own bytes not public. The journal holds that from the read on, so a tick that ended between the read and
+      // its cancel loses nothing.
+      const due = this.store.lane(k).filter((a) => {
+        const x = this.store.batches.get(a.root)!;
+        return a.cancel === null && x.outcome === "open" && (t > a.deadline || (x.elsewhere !== null && !x.public));
+      });
+      // A later look of the same tick sends only where something is owed: a post come due since, or a walk that ended
+      // on a cancel the operator did not take. Every journaled cancel has gone once this tick already.
+      if (again && due.length === 0 && !this.unsettled.has(k)) continue;
+      // The keys' walks run at once, so one key's slow send never holds back another key's cancel. Each touches only
+      // its own key's attempts and nonces, and every journal write is whole before the next begins.
+      walks.push(this.cancelFrom(k, due.length ? Math.min(...due.map((a) => a.nonce)) : Infinity, report));
     }
+    await all(walks);
   }
 
   /** Key k's cancels: one for each post from nonce `lowest` up, and every one the journal holds, by the walk above. */
   private async cancelFrom(k: number, lowest: number, report: TickReport): Promise<void> {
-    const go = this.store.lane(k).filter((a) => a.cancel !== null || a.nonce >= lowest);
-    let spent = false;
-    for (const a of go.sort((x, y) => y.nonce - x.nonce)) {
-      if (a.cancel === null) {
-        this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.txs[a.txs.length - 1]!, 0n)));
-        report.cancelled.push(a.root);
+    this.unsettled.delete(k);
+    this.silent.delete(k);
+    try {
+      const go = this.store.lane(k).filter((a) => a.cancel !== null || a.nonce >= lowest);
+      let spent = false;
+      for (const a of go.sort((x, y) => y.nonce - x.nonce)) {
+        if (a.cancel === null) {
+          this.journal.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.txs[a.txs.length - 1]!, 0n)));
+          report.cancelled.push(a.root);
+        }
+        if (spent) continue;
+        let answer = await this.net.broadcast(a.cancel!.raw);
+        // A send that got no answer goes once more at once: a lost request must not cost a tick of the margin. What
+        // the operator did answer is never asked again.
+        if (unanswered(answer)) answer = await this.net.broadcast(a.cancel!.raw);
+        if (!taken(answer)) {
+          this.unsettled.add(k);
+          if (unanswered(answer)) this.silent.set(k, { root: a.root, deadline: a.deadline });
+          break;
+        }
+        spent = answer !== null;
       }
-      if (spent) continue;
-      const answer = await this.chain.broadcast(a.cancel!.raw);
-      if (!taken(answer)) break;
-      spent = answer !== null;
+    } finally {
+      report.silentCancels = [...this.silent.values()];
+      report.sendSilentSeconds = this.silentSince === null ? null : Math.floor((this.clock() - this.silentSince) / 1000);
     }
   }
 
@@ -540,7 +893,7 @@ export class Engine {
       if (x.outcome !== "open" || x.public) continue;
       for (const a of x.attempts) if (a.cancel === null) lowest.set(x.key, Math.min(lowest.get(x.key) ?? Infinity, a.nonce));
     }
-    for (const [k, n] of lowest) await this.cancelFrom(k, n, report);
+    await all([...lowest].map(([k, n]) => this.cancelFrom(k, n, report)));
   }
 
   /**
@@ -567,7 +920,7 @@ export class Engine {
     }
     for (const f of next.sort((a, b) => a.index - b.index)) {
       this.noteElsewhere(f.root, f.ids, carried);
-      this.store.final(f);
+      this.journal.final(f);
       report.finalised++;
     }
     return left;
@@ -583,7 +936,7 @@ export class Engine {
       const x = this.store.openBatchOfEntry(id);
       if (!x || x.root === root) continue;
       carried.add(x.root);
-      if (x.elsewhere === null) this.store.elsewhere(x.root, id);
+      if (x.elsewhere === null) this.journal.elsewhere(x.root, id);
     }
   }
 
@@ -598,17 +951,18 @@ export class Engine {
     if (x.public) return false;
     try {
       const last = Math.max(...x.attempts.map((a) => a.nonce));
-      if ((await this.chain.nonce(x.key, safe.block)) <= last) {
+      if ((await this.net.nonce(x.key, safe.block)) <= last) {
         report.unspent.push(x.root);
         return false;
       }
-      if (await this.chain.mined(x.attempts.flatMap((a) => a.txs.map((t) => t.hash)))) {
-        this.store.public(x.root);
+      if (await this.net.mined(x.attempts.flatMap((a) => a.txs.map((t) => t.hash)))) {
+        this.journal.public(x.root);
         report.public.push(x.root);
         return false;
       }
       return true;
     } catch (e) {
+      if (e instanceof Stopped) throw e;
       report.failed.push(`taking ${x.root} apart: ${(e as Error).message}`);
       return false;
     }
@@ -617,16 +971,23 @@ export class Engine {
   /**
    * Batches of either set a read showed in a block: their bytes are bound until final, and one of ours among them is
    * public from here on (recorded without a word, as a landing is), whatever becomes of that block. Each of our open
-   * batches sharing a real entry with one is named in `carried`.
+   * batches sharing a real entry with one is named in `carried`. One shown without its bytes binds nothing, so its
+   * root is noted in the journal: if it leaves the chain before any read gets its bytes, the next tick still knows a
+   * batch stood there whose entries it cannot tell (an alarm while it lasts; nothing is held back for it, or a set
+   * that never returns would stop the other taking over). `finalNow` are roots the finalised read showed this tick,
+   * which need no note; null for that read's own batches.
    */
-  private bindSeen(batches: readonly StreamBatchRecord[], carried: Set<Hex>): void {
+  private bindSeen(batches: readonly StreamBatchRecord[], carried: Set<Hex>, finalNow: ReadonlySet<Hex> | null): void {
     for (const b of batches) {
       const root = toHex(b.root) as Hex;
       const ours = this.store.batches.get(root);
-      if (ours && ours.outcome === "open" && !ours.public) this.store.public(root);
+      if (ours && ours.outcome === "open" && !ours.public) this.journal.public(root);
       const payload = b.payload ? (toHex(b.payload) as Hex) : (ours?.payload ?? null);
-      if (!payload) continue;
-      this.store.bind(root, payload);
+      if (!payload) {
+        if (finalNow !== null && !finalNow.has(root)) this.journal.noteUnread(root);
+        continue;
+      }
+      this.journal.bind(root, payload);
       this.noteElsewhere(root, payloadIds(fromHex(payload)), carried);
     }
   }
@@ -660,27 +1021,10 @@ export class Engine {
    * out highest nonce first, so no later post is ever mined behind the cancel that dooms it. The lowest live post is
    * sent again when due, raised when stuck, each time simulated first; a refused simulation is a cancel.
    */
-  private async upkeep(k: number, lat: PostersSync, landedNow: Map<Hex, number>, safeRoots: ReadonlySet<Hex>, fresh: boolean, baseFee: bigint, report: TickReport): Promise<LaneState> {
-    const spent = await this.chain.nonce(k, lat.block);
+  private async upkeep(k: number, told: Told, lat: PostersSync, landedNow: Map<Hex, number>, fresh: boolean, baseFee: bigint, report: TickReport): Promise<LaneState> {
+    const { spent, settled } = told;
     const next = this.store.nextNonce(k);
-    if (spent > next) throw new Error(`gas key ${k} has sent ${spent} transactions, the journal holds ${next}`);
     const T = lat.block.time;
-    // Public is recorded the first time anything shows the batch's bytes were in a block, and kept: a block replaced
-    // later takes back neither a read that showed it there (recorded as the read comes in) nor a receipt. Receipts are
-    // looked for once the latest block has passed a nonce the batch was sent at, when one of its transactions was mined.
-    for (const x of this.store.openBatches()) {
-      if (x.key !== k || x.public) continue;
-      if (x.attempts.some((a) => a.nonce < spent)) {
-        try {
-          if (await this.chain.mined(x.attempts.flatMap((a) => a.txs.map((t) => t.hash)))) {
-            this.store.public(x.root);
-            report.public.push(x.root);
-          }
-        } catch (e) {
-          report.failed.push(`receipts of ${x.root}: ${(e as Error).message}`);
-        }
-      }
-    }
     const landed = (a: Attempt) => landedNow.has(a.root) || this.store.batches.get(a.root)!.outcome === "final";
     const pending = this.store.lane(k).filter((a) => a.nonce >= spent);
     const cancels: Attempt[] = [];
@@ -704,7 +1048,7 @@ export class Engine {
         const cur = send.txs[send.txs.length - 1]!;
         const call = this.callOf(send);
         const fees = { maxFeePerGas: raise(cur.maxFeePerGas), maxPriorityFeePerGas: raise(cur.maxPriorityFeePerGas), gas: this.cfg.gasLimit };
-        this.store.bump(send, await this.chain.signPostFor(k, send.nonce, call, fees));
+        this.journal.bump(send, await this.chain.signPostFor(k, send.nonce, call, fees));
         report.raised.push(send.root);
       }
       // Sent when raised, when its current price has not gone out yet (a raise with no simulation answer, a restart),
@@ -725,43 +1069,87 @@ export class Engine {
     const withCancel = pending.filter((a) => a.cancel || cancels.includes(a)).sort((a, b) => b.nonce - a.nonce);
     for (const a of withCancel) {
       if (!a.cancel) {
-        this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.txs[a.txs.length - 1]!, baseFee)));
+        this.journal.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.txs[a.txs.length - 1]!, baseFee)));
         report.cancelled.push(a.root);
       } else if (a.cancel.maxFeePerGas < baseFee + this.cfg.priorityFeeWei) {
         // The market passed it: at that price it pays less than the tip, or cannot be mined at all. A re-price posts
         // nothing either.
-        this.store.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.cancel, baseFee)));
+        this.journal.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.cancel, baseFee)));
       }
-      if (!taken(await this.chain.broadcast(a.cancel!.raw))) break;
+      if (!taken(await this.net.broadcast(a.cancel!.raw))) break;
     }
 
     if (send !== null) {
       const version = send.txs.length - 1;
-      await this.chain.broadcast(send.txs[version]!.raw);
-      const s = this.sentAt.get(send);
-      this.sentAt.set(send, { at: T, version, since: s && s.version === version ? s.since : T });
-    }
-
-    // A landing at the latest block frees the key only when our own post made it, by both reading operators' receipts:
-    // the next post's nonce then follows it, so a reorg that drops the one holds the other back. Another sender's
-    // transaction is tied to none of our nonces, and the next post could be mined where that landing no longer is,
-    // refused BadSeq: the key waits until the landing is at the safe block. So does one whose receipts disagree or give
-    // no answer.
-    const settled = new Set<Hex>();
-    if (spent === next) {
-      for (const x of this.store.openBatches()) {
-        if (x.key !== k || x.dead >= x.attempts.length || !landedNow.has(x.root)) continue;
-        if (safeRoots.has(x.root)) settled.add(x.root);
-        else {
-          try {
-            if (await this.chain.landedOwn(x.attempts.flatMap((a) => a.txs.map((t) => t.hash)))) settled.add(x.root);
-          } catch (e) {
-            report.failed.push(`receipts of ${x.root}: ${(e as Error).message}`);
-          }
-        }
+      // Sent only if the operator took it: one refused, or with no answer, goes again on the next tick, never after a
+      // resend period out of the margin.
+      if ((await this.net.broadcast(send.txs[version]!.raw)) === null) {
+        const s = this.sentAt.get(send);
+        this.sentAt.set(send, { at: T, version, since: s && s.version === version ? s.since : T });
       }
     }
     return this.lane(k, spent === next, settled);
+  }
+
+  /** A question that got no answer: said in the report, and null to whoever asked. A stop is never that. */
+  private unasked(what: string, e: unknown, report: TickReport): null {
+    if (e instanceof Stopped) throw e;
+    report.failed.push(`${what}: ${(e as Error).message}`);
+    return null;
+  }
+
+  /**
+   * What key k's upkeep is told before it sends: the key's nonce at the latest block, and from its receipts which of
+   * its batches are public and which landings are its own. Asked for every key at once; nothing here sends.
+   */
+  private async survey(k: number, lat: PostersSync, landedNow: ReadonlyMap<Hex, number>, safeRoots: ReadonlySet<Hex>, report: TickReport): Promise<Told | null> {
+    const spent = await this.net.nonce(k, lat.block).catch((e: unknown) => this.unasked(`the nonce of gas key ${k}`, e, report));
+    if (spent === null) return null;
+    const next = this.store.nextNonce(k);
+    if (spent > next) throw new Error(`gas key ${k} has sent ${spent} transactions, the journal holds ${next}`);
+    const settled = new Set<Hex>();
+    const hashes = (x: OurBatch) => x.attempts.flatMap((a) => a.txs.map((t) => t.hash));
+    const receipts = async (x: OurBatch, f: () => Promise<void>) => {
+      try {
+        await f();
+      } catch (e) {
+        if (e instanceof Stopped) throw e;
+        report.failed.push(`receipts of ${x.root}: ${(e as Error).message}`);
+      }
+    };
+    const asks: Promise<void>[] = [];
+    for (const x of this.store.openBatches()) {
+      if (x.key !== k) continue;
+      // Public is recorded the first time anything shows the batch's bytes were in a block, and kept: a block replaced
+      // later takes back neither a read that showed it there (recorded as the read comes in) nor a receipt. Receipts
+      // are looked for once the latest block has passed a nonce the batch was sent at, when one of its transactions
+      // was mined.
+      if (!x.public && x.attempts.some((a) => a.nonce < spent)) {
+        asks.push(
+          receipts(x, async () => {
+            if (!(await this.net.mined(hashes(x)))) return;
+            this.journal.public(x.root);
+            report.public.push(x.root);
+          }),
+        );
+      }
+      // A landing at the latest block frees the key only when our own post made it, by both reading operators'
+      // receipts: the next post's nonce then follows it, so a reorg that drops the one holds the other back. Another
+      // sender's transaction is tied to none of our nonces, and the next post could be mined where that landing no
+      // longer is, refused BadSeq: the key waits until the landing is at the safe block. So does one whose receipts
+      // disagree or give no answer.
+      if (spent !== next || x.dead >= x.attempts.length || !landedNow.has(x.root)) continue;
+      if (safeRoots.has(x.root)) settled.add(x.root);
+      else {
+        asks.push(
+          receipts(x, async () => {
+            if (await this.net.landedOwn(hashes(x))) settled.add(x.root);
+          }),
+        );
+      }
+    }
+    await all(asks);
+    return { spent, settled };
   }
 
   /**
@@ -790,8 +1178,9 @@ export class Engine {
   /** Simulates an attempt's call at the agreed latest block; a refusal cancels nothing by itself. */
   private async simulate(a: Attempt, lat: PostersSync, report: TickReport): Promise<"ok" | "refused" | "unanswered"> {
     try {
-      return (await this.chain.simulate(a.key, this.callOf(a), lat.block, this.cfg.gasLimit)) === null ? "ok" : "refused";
-    } catch {
+      return (await this.net.simulate(a.key, this.callOf(a), lat.block, this.cfg.gasLimit)) === null ? "ok" : "refused";
+    } catch (e) {
+      if (e instanceof Stopped) throw e;
       report.unsimulated++;
       return "unanswered";
     }
@@ -803,6 +1192,7 @@ export class Engine {
    * one with no answer stays journaled and the next tick's upkeep sends it.
    */
   private async sign(x: OurBatch, lat: PostersSync, turn: Turn, baseFee: bigint, report: TickReport): Promise<void> {
+    checkSignal(this.signal);
     const k = x.key;
     const payload = fromHex(x.payload);
     // The key's own count at the latest block, from both operators.
@@ -811,15 +1201,17 @@ export class Engine {
     const sig = await this.chain.signPost(k, chunkAddress(payload), deadline, seq);
     const nonce = this.store.nextNonce(k);
     const tx = await this.chain.signPostFor(k, nonce, { payload, seq, deadline, sig }, this.fees(baseFee));
+    // The one write past the gate. The signal was checked before this batch was frozen or picked and only local
+    // signing has run since, so writing the attempt keeps a frozen batch from being left without one; nothing of it
+    // is shown to an operator past a cut, and the next tick's upkeep sends it.
     this.store.attempt(x.root, { seq, deadline, sig: toHex(sig) as Hex, nonce }, tx);
     const a = x.attempts[x.attempts.length - 1]!;
     const verdict = await this.simulate(a, lat, report);
     if (verdict === "refused") {
-      this.store.cancel(a, await this.chain.signCancel(k, nonce, this.cancelFees(tx, baseFee)));
+      this.journal.cancel(a, await this.chain.signCancel(k, nonce, this.cancelFees(tx, baseFee)));
       report.cancelled.push(x.root);
-      await this.chain.broadcast(a.cancel!.raw);
-    } else if (verdict === "ok") {
-      await this.chain.broadcast(tx.raw);
+      await this.net.broadcast(a.cancel!.raw);
+    } else if (verdict === "ok" && (await this.net.broadcast(tx.raw)) === null) {
       this.sentAt.set(a, { at: lat.block.time, version: 0, since: lat.block.time });
     }
   }
@@ -903,7 +1295,7 @@ export class Engine {
 const lower = (h: string) => h.toLowerCase() as Hex;
 
 /** A broadcast's answer: in the pool (null, which covers "already known"), or its nonce already spent. */
-const taken = (answer: string | null) => answer === null || /nonce too low/i.test(answer);
+const taken = (answer: string | null) => answer === null || (!unanswered(answer) && /nonce too low/i.test(answer));
 
 /** A read's batches of every key asked, in stream order. */
 function batchesOf(s: PostersSync): StreamBatchRecord[] {

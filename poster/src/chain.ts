@@ -6,9 +6,9 @@
 import { keccak256, type Hex } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { chunkAddress, fromHex, keccakString, signPost, toHex, type Bytes, type StreamContext } from "../../src/index.ts";
-import { Pace, httpTransport, postForCalldata, syncPosters, syncStream, type BlockTag, type Operator, type OwnPoint, type PostersSync } from "../../src/chain/index.ts";
+import { Pace, RpcError, Stopped, httpTransport, postForCalldata, syncPosters, syncStream, type BlockTag, type Operator, type OwnPoint } from "../../src/chain/index.ts";
 import { batch, quantity, type Transport } from "../../src/chain/rpc.ts";
-import type { BlockRef, ChainPort, Fees, PostCall } from "./engine.ts";
+import { noAnswer, type BlockRef, type ChainPort, type Fees, type PostCall, type PostersRead, type ReadOptions } from "./engine.ts";
 import { checkPosterSet, type PosterSetKeys } from "./keys.ts";
 import type { MirrorChain } from "./mirror.ts";
 import type { SignedTx } from "./store.ts";
@@ -142,13 +142,13 @@ export class RpcChain implements ChainPort {
     return this.gas[key]!.address;
   }
 
-  private async one(method: string, params: unknown[]): Promise<unknown> {
-    const [r] = await batch(this.send, [{ method, params }]);
+  private async one(method: string, params: unknown[], signal?: AbortSignal): Promise<unknown> {
+    const [r] = await batch(this.send, [{ method, params }], signal);
     return r;
   }
 
-  async baseFee(): Promise<bigint> {
-    const b = (await this.one("eth_getBlockByNumber", ["latest", false])) as { baseFeePerGas?: unknown };
+  async baseFee(signal?: AbortSignal): Promise<bigint> {
+    const b = (await this.one("eth_getBlockByNumber", ["latest", false], signal)) as { baseFeePerGas?: unknown };
     return quantity(b.baseFeePerGas, "baseFeePerGas");
   }
 
@@ -157,24 +157,30 @@ export class RpcChain implements ChainPort {
    * its hash, the lower taken: one too high would hide a post still pending from its cancel; one too low costs a
    * cancel at a spent nonce. Either giving no answer is no nonce.
    */
-  async nonce(key: number, at: "pending" | BlockRef): Promise<number> {
+  async nonce(key: number, at: "pending" | BlockRef, signal?: AbortSignal): Promise<number> {
     const who = this.gasAddress(key);
-    if (at === "pending") return Number(quantity(await this.one("eth_getTransactionCount", [who, "pending"]), "nonce"));
+    if (at === "pending") return Number(quantity(await this.one("eth_getTransactionCount", [who, "pending"], signal), "nonce"));
     const asked = this.ops.map(async (op) => {
-      const [r] = await batch(op.transport, [{ method: "eth_getTransactionCount", params: [who, { blockHash: toHex(at.hash) }] }]);
+      const [r] = await batch(op.transport, [{ method: "eth_getTransactionCount", params: [who, { blockHash: toHex(at.hash) }] }], signal);
       return Number(quantity(r, "nonce"));
     });
     return Math.min(...(await Promise.all(asked)));
   }
 
-  async posters(tag: BlockTag, keys: readonly Hex[], from: readonly OwnPoint[], fromBlock: bigint | null): Promise<PostersSync> {
+  async posters(tag: BlockTag, keys: readonly Hex[], from: readonly OwnPoint[], fromBlock: bigint | null, opts: ReadOptions = {}): Promise<PostersRead> {
     const cached = async (_i: number, root: Bytes) => this.cache.get(toHex(root)) ?? null;
     const s = await syncPosters(
       this.ops,
       { chainId: this.cfg.chainId, stream: this.ctx.pool },
       keys.map((k) => fromHex(k, 20)),
       [...from],
-      { blockTag: tag, payloadSources: [cached], ...(fromBlock === null ? {} : { fromBlock }) },
+      {
+        blockTag: tag,
+        payloadSources: [cached],
+        ...(fromBlock === null ? {} : { fromBlock }),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+        ...(opts.payloadBudget ? { payloadBudget: opts.payloadBudget } : {}),
+      },
     );
     for (const p of s.posters) for (const b of p.batches) if (b.payload) this.cache.set(toHex(b.root), b.payload);
     while (this.cache.size > 4096) this.cache.delete(this.cache.keys().next().value!);
@@ -220,9 +226,9 @@ export class RpcChain implements ChainPort {
    * Asks each txpool method on its own (a node may serve one and not another, or refuse a batch): any result means
    * the pool is served to whoever asks, as it was to us.
    */
-  async checkSendOperator(): Promise<void> {
+  async checkSendOperator(signal?: AbortSignal): Promise<void> {
     for (const method of POOL_METHODS) {
-      const answer = await this.send.send([{ jsonrpc: "2.0", id: 0, method, params: [] }]);
+      const answer = await this.send.send([{ jsonrpc: "2.0", id: 0, method, params: [] }], signal);
       const r = (Array.isArray(answer) ? answer[0] : answer) as { result?: unknown } | undefined;
       if (r && typeof r === "object" && r.result !== undefined && r.result !== null && !this.cfg.sendPrivate) {
         throw new Error(`the send operator answers ${method}, so it shows its pool: send through one that does not, or set sendPrivate for a node that is yours alone`);
@@ -231,9 +237,9 @@ export class RpcChain implements ChainPort {
   }
 
   /** eth_call of the postFor at the block's hash on the send operator, from the gas key, at the fixed gas limit. */
-  async simulate(key: number, call: PostCall, at: BlockRef, gas: bigint): Promise<string | null> {
+  async simulate(key: number, call: PostCall, at: BlockRef, gas: bigint, signal?: AbortSignal): Promise<string | null> {
     const tx = { from: this.gasAddress(key), to: this.cfg.stream, data: this.calldata(key, call), gas: `0x${gas.toString(16)}` };
-    const answer = await this.send.send([{ jsonrpc: "2.0", id: 0, method: "eth_call", params: [tx, { blockHash: toHex(at.hash), requireCanonical: true }] }]);
+    const answer = await this.send.send([{ jsonrpc: "2.0", id: 0, method: "eth_call", params: [tx, { blockHash: toHex(at.hash), requireCanonical: true }] }], signal);
     const r = (Array.isArray(answer) ? answer[0] : answer) as { result?: unknown; error?: { code?: unknown; message?: unknown; data?: unknown } } | undefined;
     if (!r || typeof r !== "object") throw new Error("eth_call: no answer");
     if (r.error === undefined) {
@@ -250,8 +256,10 @@ export class RpcChain implements ChainPort {
    * A receipt from either reader for any of the hashes, whatever its block (safe or not) or status. Fails toward
    * "mined": one operator's receipt is enough, and no answer from one while the other shows none is no verdict.
    */
-  async mined(hashes: readonly Hex[]): Promise<boolean> {
-    const asked = await Promise.allSettled(this.ops.map((op) => this.receipts(op, hashes)));
+  async mined(hashes: readonly Hex[], signal?: AbortSignal): Promise<boolean> {
+    const asked = await Promise.allSettled(this.ops.map((op) => this.receipts(op, hashes, signal)));
+    // A stop is no operator's silence: it ends the question, whatever the other operator showed.
+    for (const a of asked) if (a.status === "rejected" && a.reason instanceof Stopped) throw a.reason;
     if (asked.some((a) => a.status === "fulfilled" && a.value.some((r) => r !== null))) return true;
     for (const a of asked) if (a.status === "rejected") throw a.reason;
     return false;
@@ -262,8 +270,8 @@ export class RpcChain implements ChainPort {
    * block, the dangerous direction, so it takes both, as every read that lets the poster act does; any other pair of
    * answers is false and the key waits for the safe block. An operator with no answer throws, so the tick reports it.
    */
-  async landedOwn(hashes: readonly Hex[]): Promise<boolean> {
-    const [a, b] = await Promise.all(this.ops.map((op) => this.receipts(op, hashes)));
+  async landedOwn(hashes: readonly Hex[], signal?: AbortSignal): Promise<boolean> {
+    const [a, b] = await Promise.all(this.ops.map((op) => this.receipts(op, hashes, signal)));
     const ok = (r: unknown) => (r as { status?: unknown } | null)?.status === "0x1";
     return hashes.some((_, i) => ok(a![i]) && ok(b![i]));
   }
@@ -273,16 +281,23 @@ export class RpcChain implements ChainPort {
    * null here means "not mined", so a call that failed must fail the whole answer, never read as a null (a mined
    * batch read as not mined could be taken apart). The same holds for the nonce at a block.
    */
-  private async receipts(op: Operator, hashes: readonly Hex[]): Promise<unknown[]> {
-    return batch(op.transport, hashes.map((h) => ({ method: "eth_getTransactionReceipt", params: [h] })));
+  private async receipts(op: Operator, hashes: readonly Hex[], signal?: AbortSignal): Promise<unknown[]> {
+    return batch(op.transport, hashes.map((h) => ({ method: "eth_getTransactionReceipt", params: [h] })), signal);
   }
 
-  async broadcast(raw: Hex): Promise<string | null> {
+  /**
+   * The operator's own answer comes back as it said it. Anything else (no answer in time, a lost connection, a
+   * refusal for the rate limit, an answer outside the protocol) is "no answer": the transaction may have reached it.
+   * Neither frees a nonce or forgets an attempt: both come from the journal.
+   */
+  async broadcast(raw: Hex, signal?: AbortSignal): Promise<string | null> {
     try {
-      await this.one("eth_sendRawTransaction", [raw]);
+      await this.one("eth_sendRawTransaction", [raw], signal);
       return null;
     } catch (e) {
+      if (e instanceof Stopped) throw e;
       const m = (e as Error).message;
+      if (!(e instanceof RpcError && e.answered)) return noAnswer(m);
       return /already known|known transaction/i.test(m) ? null : m;
     }
   }

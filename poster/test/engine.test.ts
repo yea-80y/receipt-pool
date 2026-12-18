@@ -315,21 +315,48 @@ test("a post stuck in the mempool: the same call raised 25% on both fees, twice;
   assert.deepEqual(chain.refused, []);
 });
 
-test("a lost broadcast is sent again, and lands without a cancel", async () => {
-  const { chain, store, engine, advance } = await setup(4, { ...CFG, stuckSeconds: 1e6 });
+test("a broadcast the operator did not take is sent again on the next tick, never after a resend period, and lands without a cancel", async () => {
+  // Refused in the operator's words, or with no answer at all: either way it holds nothing of ours.
+  for (const how of ["dropped", "no answer: eth_sendRawTransaction: no answer in 2500 ms"]) {
+    const { chain, store, engine, advance } = await setup(4, { ...CFG, stuckSeconds: 1e6 });
+    store.add(entry(), TILL, T0);
+    chain.lose = () => how;
+    await engine.tick();
+    let asked = 0;
+    chain.lose = () => (asked++, null);
+    advance(5);
+    await engine.tick();
+    assert.deepEqual([asked, chain.pending()], [1, 1], `${how}: on the next tick, well inside resendSeconds`);
+    advance(20);
+    await engine.tick();
+    assert.equal(asked, 1, "taken: not again before resendSeconds");
+    advance(11);
+    await engine.tick();
+    assert.equal(asked, 2, "and again once a resend period has passed");
+    chain.mine();
+    assert.equal(chain.landed.length, 1);
+    assert.ok(chain.sent.every((s) => s.kind === "post"));
+  }
+});
+
+test("a re-send the operator did not take goes again on the next tick", async () => {
+  const { chain, store, engine, advance } = await setup(1, { ...CFG, stuckSeconds: 1e6 });
   store.add(entry(), TILL, T0);
-  chain.dropBroadcasts = true;
-  await engine.tick();
-  chain.dropBroadcasts = false;
-  advance(20);
-  await engine.tick();
-  assert.equal(chain.pending(), 0, "not before resendSeconds");
-  advance(11);
+  chain.censorPosts = true;
   await engine.tick();
   assert.equal(chain.pending(), 1);
-  chain.mine();
-  assert.equal(chain.landed.length, 1);
-  assert.ok(chain.sent.every((s) => s.kind === "post"));
+  // Its resend period over, the re-send is lost on the way.
+  advance(31);
+  chain.lose = () => "no answer: eth_sendRawTransaction: fetch failed";
+  await engine.tick();
+  let asked = 0;
+  chain.lose = () => (asked++, null);
+  advance(5);
+  await engine.tick();
+  assert.equal(asked, 1, "five seconds on, not a resend period");
+  advance(5);
+  await engine.tick();
+  assert.equal(asked, 1, "taken: now it waits a resend period");
 });
 
 test("a held entry: the other set's batch carrying it holds it; that batch replaced by another, final between ticks, sends it out", async () => {
@@ -505,7 +532,7 @@ test("a key with a post in flight is passed over; with every key busy the slot w
   two.chain.dropBroadcasts = false;
   two.advance(2);
   assert.deepEqual((await two.engine.tick()).posted, [item]);
-  assert.deepEqual(two.chain.sent.map((s) => s.key), [1], "key 0 still has its post in flight");
+  assert.deepEqual(two.chain.sent.map((s) => [s.key, s.nonce]), [[0, 0], [1, 0]], "key 0 sends its lost post again and takes no other; the slot goes to key 1");
   const one = await setup(1);
   const only = booked(one.store);
   one.chain.dropBroadcasts = true;

@@ -1,0 +1,291 @@
+// The program around the tick (main.ts), run as a program against a local operator that can hang, be slow or be
+// silent: a stop ends it at once whatever it is waiting for, a tick past its deadline is cut and says where, a slow
+// tick is said, a silent send operator at the start is asked again, and a timing that could make the clock's cancel
+// late is refused before anything is asked.
+
+import { after, test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+
+const dirs: string[] = [];
+const closers: (() => void)[] = [];
+after(() => {
+  for (const c of closers) c();
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+
+/**
+ * An operator that knows no txpool method and gives every gas key nonce 0, so the program starts; every other
+ * method it does not know, so every read of the stream fails. `how` says what it does with a request first.
+ */
+async function operator() {
+  const state = {
+    /** Requests left that get no answer at all, whatever they ask. */
+    silentFor: 0,
+    /** Reads of the stream (anything but the start's questions) get no answer at all. */
+    hangReads: false,
+    /** The gas keys' nonces get no answer at all. */
+    hangNonces: false,
+    /** Every answer waits this long. */
+    delayMs: 0,
+  };
+  const asked: string[] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const msgs = JSON.parse(body) as { id: number; method: string }[] | { id: number; method: string };
+      const list = Array.isArray(msgs) ? msgs : [msgs];
+      for (const m of list) asked.push(m.method);
+      if (state.silentFor > 0) return void state.silentFor--;
+      const start = list.every((m) => m.method.startsWith("txpool_") || m.method === "eth_getTransactionCount");
+      if (state.hangReads && !start) return;
+      if (state.hangNonces && list.some((m) => m.method === "eth_getTransactionCount")) return;
+      const out = list.map((m) =>
+        m.method === "eth_getTransactionCount" ? { jsonrpc: "2.0", id: m.id, result: "0x0" } : { jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } },
+      );
+      setTimeout(() => {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(Array.isArray(msgs) ? out : out[0]));
+      }, state.delayMs);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  closers.push(() => (server.closeAllConnections(), server.close()));
+  const a = server.address();
+  return { url: `http://127.0.0.1:${typeof a === "object" && a ? a.port : 0}`, state, asked };
+}
+
+const key = () => `0x${randomBytes(32).toString("hex")}`;
+
+/** Starts main.ts on a config; `exit` resolves when it has ended, with how long after `stop()` that was. */
+function start(url: string, cfg: Record<string, unknown>) {
+  const d = mkdtempSync(join(tmpdir(), "rp-stop-"));
+  dirs.push(d);
+  const posterKeysFile = join(d, "poster-keys.json");
+  const gasKeysFile = join(d, "gas-keys.json");
+  writeFileSync(posterKeysFile, JSON.stringify([key()]));
+  writeFileSync(gasKeysFile, JSON.stringify([key()]));
+  chmodSync(posterKeysFile, 0o600);
+  chmodSync(gasKeysFile, 0o600);
+  const dataDir = join(d, "data");
+  const full = {
+    mode: "poster",
+    chainId: "84532",
+    stream: `0x${"11".repeat(20)}`,
+    operators: [
+      { name: "a", url },
+      { name: "b", url },
+    ],
+    sendUrl: url,
+    posterKeysFile,
+    gasKeysFile,
+    tills: [],
+    dataDir,
+    marginSeconds: 30,
+    inbox: { host: "127.0.0.1", port: 0, openPerMinute: 10 },
+    ...cfg,
+  };
+  const path = join(d, "config.json");
+  writeFileSync(path, JSON.stringify(full));
+  const child = spawn(process.execPath, ["--import", "tsx", new URL("../src/main.ts", import.meta.url).pathname, path], { stdio: ["ignore", "pipe", "pipe"] });
+  const io = { out: "", err: "" };
+  child.stdout.on("data", (c) => (io.out += String(c)));
+  child.stderr.on("data", (c) => (io.err += String(c)));
+  let stoppedAt: number | null = null;
+  const exit = new Promise<{ code: number | null; signal: string | null; afterStopMs: number | null }>((resolve) => {
+    child.on("exit", (code, signal) => resolve({ code, signal, afterStopMs: stoppedAt === null ? null : performance.now() - stoppedAt }));
+  });
+  // Whatever a test finds, its program does not outlive it.
+  const guard = setTimeout(() => child.kill("SIGKILL"), 60_000);
+  void exit.then(() => clearTimeout(guard));
+  return {
+    io,
+    dataDir,
+    exit,
+    /** Holds the whole program still for `ms`, as a machine that sleeps or a disk that hangs does. */
+    hold: async (ms: number) => {
+      child.kill("SIGSTOP");
+      await new Promise((r) => setTimeout(r, ms));
+      child.kill("SIGCONT");
+    },
+    stop: () => {
+      stoppedAt = performance.now();
+      child.kill("SIGTERM");
+      return exit;
+    },
+  };
+}
+
+/** Stops the program and waits for its end; fails when it is still running `ms` later. */
+async function stopped(p: ReturnType<typeof start>, ms = 6_000) {
+  const ended = await Promise.race([p.stop(), new Promise<null>((r) => setTimeout(() => r(null), ms).unref())]);
+  if (ended === null) assert.fail(`still running ${ms} ms after the stop:\n${p.io.out}\n${p.io.err}`);
+  return ended;
+}
+
+/** A port nothing listens on. */
+async function freePort(): Promise<number> {
+  const s = createServer();
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  const a = s.address();
+  await new Promise((r) => s.close(r));
+  return typeof a === "object" && a ? a.port : 0;
+}
+
+/** Waits until `seen` holds, or fails with what the program printed. */
+async function until(seen: () => boolean, p: { io: { out: string; err: string } }, what: string, ms = 20_000): Promise<void> {
+  const began = performance.now();
+  while (!seen()) {
+    if (performance.now() - began > ms) assert.fail(`${what} not seen in ${ms} ms:\n${p.io.out}\n${p.io.err}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+test("a stop while a read hangs ends the program at once, having cancelled and sent nothing", async () => {
+  const op = await operator();
+  op.state.hangReads = true;
+  // No read answers and none times out for a minute: only the stop can end the tick it is in.
+  const p = start(op.url, { tickSeconds: 5, rpc: { callsPerSecond: 1000, readTimeoutMs: 60_000 } });
+  await until(() => op.asked.some((m) => !m.startsWith("txpool_") && m !== "eth_getTransactionCount"), p, "the first read");
+  await new Promise((r) => setTimeout(r, 200));
+  const ended = await p.stop();
+  assert.deepEqual([ended.code, ended.signal], [0, null], p.io.out + p.io.err);
+  assert.ok(ended.afterStopMs! < 2_000, `ended ${Math.round(ended.afterStopMs!)} ms after the stop`);
+  assert.match(p.io.out, / stopped\n$/);
+  assert.equal(op.asked.includes("eth_sendRawTransaction"), false, "a stop sends nothing");
+  assert.doesNotMatch(p.io.out, /tick cut|tick failed/, "the stopped tick is not reported as a fault");
+});
+
+test("a tick past its deadline is cut, says the step it was in, and the next starts at once", async () => {
+  const op = await operator();
+  op.state.hangReads = true;
+  const p = start(op.url, { tickSeconds: 5, tickDeadlineSeconds: 0.5, rpc: { callsPerSecond: 1000, readTimeoutMs: 60_000 } });
+  const cuts = () => p.io.out.split("\n").filter((l) => / tick cut after \d+ ms: cut at the finalised read: deadline; nothing written or sent since, the next tick starts with the clock's cancels$/.test(l));
+  await until(() => cuts().length >= 3, p, "three cut ticks");
+  const ms = cuts().map((l) => Number(/after (\d+) ms/.exec(l)![1]));
+  for (const m of ms) assert.ok(m >= 450 && m < 1_500, `cut after ${m} ms, at its 500 ms deadline`);
+  // At once: three ticks 5 s apart would have taken ten seconds and more.
+  const times = cuts().map((l) => Date.parse(l.split(" ")[0]!));
+  assert.ok(times[2]! - times[0]! < 3_000, `three cuts in ${times[2]! - times[0]!} ms`);
+  assert.equal((await p.stop()).code, 0);
+});
+
+test("a tick that goes long without a look, or takes over twice its period, is said on every such tick", async () => {
+  const op = await operator();
+  op.state.delayMs = 350;
+  // Each read fails after one slow answer: 350 ms a read, a tick of three over a second.
+  const p = start(op.url, { tickSeconds: 0.2, tickDeadlineSeconds: 0.6, rpc: { callsPerSecond: 1000 } });
+  const lines = (re: RegExp) => p.io.out.split("\n").filter((l) => re.test(l));
+  await until(() => lines(/ slow: a tick took \d+ ms, over twice the 200 ms between ticks/).length >= 2, p, "two slow ticks");
+  assert.ok(lines(/ slow: \d+ ms without a look at the clock's cancels, ending in the (finalised|safe|latest) read \(a tick is cut at 600 ms\)/).length >= 2, p.io.out);
+  assert.equal(lines(/tick cut/).length, 0, "slow, and inside its deadline at every look");
+  assert.equal((await p.stop()).code, 0);
+});
+
+test("a send operator silent at the start is asked again in the same process, which starts when it answers; a stop while it waits ends it", async () => {
+  const op = await operator();
+  op.state.silentFor = 2;
+  const p = start(op.url, { tickSeconds: 0.2, rpc: { callsPerSecond: 1000, sendTimeoutMs: 300 } });
+  await until(() => /poster: 1 poster keys/.test(p.io.out), p, "the start");
+  const again = p.io.out.split("\n").filter((l) => / start: checking the send operator: no answer from the send operator \(.*\); asking again$/.test(l));
+  assert.equal(again.length, 2, p.io.out);
+  assert.equal((await p.stop()).code, 0);
+  // Silent for good: it goes on asking, opens nothing, and a stop ends it.
+  const never = await operator();
+  never.state.silentFor = Infinity;
+  const q = start(never.url, { tickSeconds: 0.2, rpc: { callsPerSecond: 1000, sendTimeoutMs: 300 } });
+  await until(() => q.io.out.split("asking again").length > 3, q, "three more tries");
+  const ended = await q.stop();
+  assert.deepEqual([ended.code, existsSync(q.dataDir)], [0, false], q.io.out + q.io.err);
+  assert.ok(ended.afterStopMs! < 2_000);
+});
+
+test("a program whose one thread was held past a second says for how long, at the end of the tick that found it", async () => {
+  const op = await operator();
+  const p = start(op.url, { tickSeconds: 0.2, rpc: { callsPerSecond: 1000 } });
+  await until(() => /poster: 1 poster keys/.test(p.io.out), p, "the start");
+  await new Promise((r) => setTimeout(r, 500));
+  assert.doesNotMatch(p.io.out, /thread was held/, "not said of a thread that was not");
+  await p.hold(1_600);
+  const said = / slow: the program's one thread was held for (\d+) ms \(alarm past 1000 ms\): every timer waited, the tick's deadline too; check the disk$/m;
+  await until(() => said.test(p.io.out), p, "the held thread said");
+  const ms = Number(said.exec(p.io.out)![1]);
+  assert.ok(ms >= 1_400 && ms < 5_000, `held ${ms} ms`);
+  assert.equal((await stopped(p)).code, 0);
+});
+
+test("a stop while a question of the start is out ends the program at once, long before the question's own time limit", async () => {
+  // A send limit of 20 s (and a margin that allows it): only the stop can end these inside the test.
+  const slow = { tickSeconds: 0.2, marginSeconds: 90, rpc: { callsPerSecond: 1000, sendTimeoutMs: 20_000 } };
+  // The check of the send operator, unanswered.
+  const silent = await operator();
+  silent.state.silentFor = Infinity;
+  const p = start(silent.url, slow);
+  await until(() => silent.asked.length > 0, p, "the start's first question");
+  await new Promise((r) => setTimeout(r, 100));
+  const first = await stopped(p);
+  assert.deepEqual([first.code, existsSync(p.dataDir)], [0, false], p.io.out + p.io.err);
+  assert.ok(first.afterStopMs! < 2_000, `ended ${Math.round(first.afterStopMs!)} ms after the stop`);
+  // The check answered, the gas keys' nonces not.
+  const half = await operator();
+  half.state.hangNonces = true;
+  const q = start(half.url, slow);
+  await until(() => half.asked.includes("eth_getTransactionCount"), q, "the nonces asked");
+  await new Promise((r) => setTimeout(r, 100));
+  const second = await stopped(q);
+  assert.equal(second.code, 0, q.io.out + q.io.err);
+  assert.ok(second.afterStopMs! < 2_000, `ended ${Math.round(second.afterStopMs!)} ms after the stop`);
+  assert.doesNotMatch(q.io.out, /poster: 1 poster keys/, "it never started");
+});
+
+test("a stopped poster ends though a client of its inbox holds a connection open", async () => {
+  const op = await operator();
+  const port = await freePort();
+  const p = start(op.url, { tickSeconds: 0.2, rpc: { callsPerSecond: 1000 }, inbox: { host: "127.0.0.1", port, openPerMinute: 10 } });
+  await until(() => /poster: 1 poster keys/.test(p.io.out), p, "the start");
+  // A request begun and never finished: the inbox waits for the rest of its body.
+  const client = connect(port, "127.0.0.1");
+  closers.push(() => client.destroy());
+  await new Promise<void>((r) => client.once("connect", () => r()));
+  client.write("POST /entries HTTP/1.1\r\nHost: inbox\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n{");
+  await new Promise((r) => setTimeout(r, 200));
+  const ended = await stopped(p);
+  assert.deepEqual([ended.code, ended.signal], [0, null], p.io.out + p.io.err);
+  assert.ok(ended.afterStopMs! < 2_000, `ended ${Math.round(ended.afterStopMs!)} ms after the stop`);
+  assert.match(p.io.out, / stopped\n$/);
+});
+
+test("a stopped mirror gives its tick the time a cut tick gets and then ends, though the tick's read never answers", async () => {
+  const op = await operator();
+  op.state.silentFor = Infinity;
+  const p = start(op.url, { mode: "mirror", tickSeconds: 0.2, bee: { url: op.url, batchId: "ab".repeat(32) }, rpc: { callsPerSecond: 1000, readTimeoutMs: 60_000 } });
+  await until(() => /mirror: from batch 0/.test(p.io.out) && op.asked.length > 0, p, "the mirror's first read");
+  await new Promise((r) => setTimeout(r, 100));
+  const ended = await stopped(p);
+  assert.deepEqual([ended.code, ended.signal], [0, null], p.io.out + p.io.err);
+  assert.ok(ended.afterStopMs! >= 1_900 && ended.afterStopMs! < 4_000, `ended ${Math.round(ended.afterStopMs!)} ms after the stop`);
+  assert.match(p.io.out, / stopped\n$/);
+});
+
+test("a tick, a deadline or a send limit that could make the clock's cancel late is refused before anything is asked or opened", async () => {
+  const op = await operator();
+  for (const [cfg, said] of [
+    [{ tickDeadlineSeconds: 11 }, /the clock's cancel could be 19 s late \(max\(tickSeconds 5, tickDeadlineSeconds 11\)/],
+    [{ tickSeconds: 12 }, /could be 20 s late/],
+    [{ rpc: { sendTimeoutMs: 4_000 } }, /could be 20.5 s late .* more than the 18 s the margin leaves/],
+    [{ marginSeconds: 20 }, /more than the 8 s the margin leaves \(marginSeconds 20 - blockSeconds 2 - 10 s for the clock\)/],
+  ] as const) {
+    const p = start(op.url, cfg);
+    const ended = await p.exit;
+    assert.equal(ended.code, 1, JSON.stringify(cfg));
+    assert.match(p.io.err, said);
+    assert.deepEqual([op.asked, existsSync(p.dataDir)], [[], false], "nothing asked, nothing opened");
+  }
+});
