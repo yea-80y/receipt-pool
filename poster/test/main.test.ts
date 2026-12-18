@@ -153,7 +153,8 @@ test("the margin has no default; every other sending setting does", async () => 
 test("a read that fails is logged on every tick it fails, never once for a run of them", async () => {
   nonce = "0x0";
   try {
-    const r = await run({ marginSeconds: 30, tickSeconds: 0.2 }, 0o600, 4_000);
+    // A local server sets no rate limit: unpaced, ticks come every 0.2 s.
+    const r = await run({ marginSeconds: 30, tickSeconds: 0.2, rpc: { callsPerSecond: 1000 } }, 0o600, 4_000);
     const lines = r.out.split("\n").filter((l) => / read failed: finalized: /.test(l));
     assert.ok(lines.length >= 3, r.out + r.err);
     for (const tag of ["safe", "latest"]) assert.equal(r.out.split("\n").filter((l) => l.includes(` read failed: ${tag}: `)).length, lines.length);

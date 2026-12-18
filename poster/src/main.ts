@@ -2,7 +2,7 @@
 
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { RpcChain, finalStream, type ChainConfig } from "./chain.ts";
+import { RpcChain, finalStream, type ChainConfig, type RpcLimits } from "./chain.ts";
 import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, alarms, type EngineConfig } from "./engine.ts";
 import { inbox } from "./inbox.ts";
 import { readPosterSet } from "./keys.ts";
@@ -34,6 +34,8 @@ interface FileConfig {
   sendUrl: string;
   /** The send operator is a node of the poster's own, nobody else can ask it: it may answer txpool_* to us. */
   sendPrivate?: boolean;
+  /** Pacing and time limits of the calls to the operators (RpcLimits for the defaults). */
+  rpc?: RpcLimits;
   /** JSON array of the poster keys (they sign Post, hold no funds, never send), readable by the owner only. */
   posterKeysFile: string;
   /** JSON array of the gas keys, gas key k sending poster key k's posts, in a file of its own, owner only. */
@@ -95,7 +97,10 @@ async function main() {
     tills,
     spareToTills: c.spareToTills ?? true,
   };
-  const chain = new RpcChain({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, sendUrl: c.sendUrl, sendPrivate: c.sendPrivate === true }, keys);
+  const chain = new RpcChain(
+    { chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, sendUrl: c.sendUrl, sendPrivate: c.sendPrivate === true, ...(c.rpc ? { rpc: c.rpc } : {}) },
+    keys,
+  );
   await chain.checkSendOperator();
   const store = Store.open(c.dataDir);
   const engine = new Engine(store, chain, cfg);
@@ -142,7 +147,8 @@ async function main() {
 
 async function runMirror(c: FileConfig): Promise<void> {
   if (!c.bee) throw new Error("a mirror needs bee: { url, batchId }");
-  const mirror = Mirror.open(c.dataDir, finalStream({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators }), new HttpSwarm(c.bee.url, c.bee.batchId), {
+  const final = finalStream({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, ...(c.rpc ? { rpc: c.rpc } : {}) });
+  const mirror = Mirror.open(c.dataDir, final, new HttpSwarm(c.bee.url, c.bee.batchId), {
     maxPerTick: c.mirror?.maxPerTick ?? 50,
   });
   console.log(`mirror: from batch ${mirror.mirrored.count}`);

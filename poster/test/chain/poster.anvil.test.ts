@@ -26,6 +26,9 @@ import { DEFAULT_SCHEDULE } from "../../src/schedule.ts";
 import { Store } from "../../src/store.ts";
 import { TILL, TILLS } from "../fake-chain.ts";
 
+// A local node sets no rate limit: the tests do not pace their calls.
+const LOCAL = { callsPerSecond: Infinity };
+
 type Hex = `0x${string}`;
 let a: Anvil;
 let dir: string;
@@ -102,7 +105,7 @@ async function poster(keys = 2, cfg: EngineConfig = CFG, sub = "", set = keySet(
   // Only the gas keys are funded: a poster key holds nothing and never sends.
   for (const k of set.gas) await a.fund(Buffer.from(privateKeyToAccount(k).address.slice(2), "hex"));
   const chain = new RpcChain(
-    { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: readUrl }, { name: "b", url: readUrl }], sendUrl: a.url },
+    { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: readUrl }, { name: "b", url: readUrl }], sendUrl: a.url, rpc: LOCAL },
     set,
   );
   const store = Store.open(join(dir, sub));
@@ -148,7 +151,7 @@ async function operatorProxy() {
 const entry = () => new Uint8Array(randomBytes(160));
 async function streamEntries(): Promise<Bytes[][]> {
   await settled();
-  const t = httpTransport(a.url);
+  const t = httpTransport(a.url, LOCAL);
   const s = await syncStream([{ name: "a", transport: t }, { name: "b", transport: t }], { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { blockTag: "latest" });
   return s.batches.map((b) => Array.from({ length: 25 }, (_, k) => entryAt(b.payload!, k)));
 }
@@ -186,7 +189,7 @@ test("real transactions: batches land from rotating keys in their turns, entries
   const all = await streamEntries();
   assert.equal(all.length, 2);
   for (const e of es) assert.equal(count(all, e), 1);
-  const posters = (await syncStream([{ name: "a", transport: httpTransport(a.url) }, { name: "b", transport: httpTransport(a.url) }], { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { recordsOnly: true })).batches.map((b) => toHex(b.poster));
+  const posters = (await syncStream([{ name: "a", transport: httpTransport(a.url, LOCAL) }, { name: "b", transport: httpTransport(a.url, LOCAL) }], { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { recordsOnly: true })).batches.map((b) => toHex(b.poster));
   assert.notEqual(posters[0], posters[1], "two windows, two keys");
 });
 
@@ -245,7 +248,7 @@ test("main and standby on a real node, in turns from block times: the standby ta
   await main.engine.tick();
   await sb.engine.tick();
 
-  const t = httpTransport(a.url);
+  const t = httpTransport(a.url, LOCAL);
   const batches = (await syncStream([{ name: "a", transport: t }, { name: "b", transport: t }], { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { blockTag: "finalized" })).batches;
   const of = (addrs: Hex[]) => batches.filter((b) => addrs.includes(toHex(b.poster) as Hex)).map((b) => [b.time / L, b.time % L < HALF]);
   assert.deepEqual(of(m.addresses), [[W0 / L, true], [W2 / L, true]]);
@@ -300,7 +303,7 @@ test("the mirror on a real node: page 0 is the stream's records(0, 64) byte for 
       return chunkAddress(c.slice(8));
     },
   };
-  const reader = finalStream({ chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }] });
+  const reader = finalStream({ chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }], rpc: LOCAL });
   const mirror = Mirror.open(dir, reader, swarm, { maxPerTick: 100 });
   const run = async () => {
     const r = await mirror.tick();

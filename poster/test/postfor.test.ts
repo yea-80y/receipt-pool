@@ -192,6 +192,11 @@ test("a receipt for any of a batch's transactions from either reading operator m
     const silent = { error: { code: -32000, message: "unavailable" } };
     /** A receipt for the second transaction alone. */
     const second = (params: unknown[]) => (params[0] === hashes[1] ? receipt : none);
+    /**
+     * The second hash's call failed, the first's answered none: the batch's answer fails whole, never reads as "none
+     * for the second" (a mined batch read as not mined could be taken apart).
+     */
+    const oneSilent = (params: unknown[]) => (params[0] === hashes[1] ? silent : none);
     const cases: [Answer, Answer, boolean | "throws"][] = [
       [none, none, false],
       [receipt, none, true],
@@ -203,6 +208,10 @@ test("a receipt for any of a batch's transactions from either reading operator m
       [none, silent, "throws"],
       [silent, none, "throws"],
       [silent, silent, "throws"],
+      [oneSilent, none, "throws"],
+      [none, oneSilent, "throws"],
+      [oneSilent, receipt, true],
+      [oneSilent, oneSilent, "throws"],
     ];
     for (const [x, y, want] of cases) {
       a.answers.set("eth_getTransactionReceipt", x);
@@ -250,6 +259,9 @@ test("our own post landed its batch only when both reading operators hold a rece
       [refused, silent, "throws"],
       [silent, none, "throws"],
       [silent, silent, "throws"],
+      // One call of a batch failed: the whole answer fails, never "none" for that post.
+      [(p: unknown[]) => (p[0] === hashes[0] ? silent : landed), landed, "throws"],
+      [landed, (p: unknown[]) => (p[0] === hashes[1] ? silent : landed), "throws"],
     ];
     for (const [i, [x, y, want]] of cases.entries()) {
       a.answers.set("eth_getTransactionReceipt", x);

@@ -6,7 +6,7 @@
 import { keccak256, type Hex } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { chunkAddress, fromHex, keccakString, signPost, toHex, type Bytes, type StreamContext } from "../../src/index.ts";
-import { httpTransport, postForCalldata, syncPosters, syncStream, type BlockTag, type Operator, type OwnPoint, type PostersSync } from "../../src/chain/index.ts";
+import { Pace, httpTransport, postForCalldata, syncPosters, syncStream, type BlockTag, type Operator, type OwnPoint, type PostersSync } from "../../src/chain/index.ts";
 import { batch, quantity, type Transport } from "../../src/chain/rpc.ts";
 import type { BlockRef, ChainPort, Fees, PostCall } from "./engine.ts";
 import { checkPosterSet, type PosterSetKeys } from "./keys.ts";
@@ -24,6 +24,48 @@ export interface ChainConfig {
    * an operator that answers txpool_status, txpool_content or txpool_inspect is refused at start.
    */
   sendPrivate?: boolean;
+  rpc?: RpcLimits;
+}
+
+/**
+ * How hard the poster asks its operators. An operator limits by where calls come from, so one budget is kept per
+ * origin, shared by the readers and the send operator when they share one.
+ */
+export interface RpcLimits {
+  /**
+   * Most calls to one origin in any one second (default 10 for a poster, 5 for a mirror). Base's public endpoint
+   * answers 25 a second whole: a main, a standby and a mirror on one machine stay at 25.
+   */
+  callsPerSecond?: number;
+  /** Most calls in one request (default: callsPerSecond, at most 10). */
+  callsPerBatch?: number;
+  /** A read request's limit in ms, its pace wait and rate-limit retries included (default 4,000; mirror 10,000). */
+  readTimeoutMs?: number;
+  /** A request to the send operator's limit in ms (default 2,500). Sends never wait for the pace; they count in it. */
+  sendTimeoutMs?: number;
+}
+
+export const RPC_DEFAULTS = { callsPerSecond: 10, readTimeoutMs: 4_000, sendTimeoutMs: 2_500 } as const;
+export const MIRROR_RPC_DEFAULTS = { callsPerSecond: 5, readTimeoutMs: 10_000 } as const;
+
+/** A transport factory for one process: one pace per origin. */
+function transports(limits: RpcLimits | undefined, defaults: { callsPerSecond: number; readTimeoutMs: number; sendTimeoutMs?: number }) {
+  const perSecond = limits?.callsPerSecond ?? defaults.callsPerSecond;
+  const perBatch = limits?.callsPerBatch ?? Math.min(10, perSecond);
+  if (!(perSecond > 0)) throw new Error("rpc.callsPerSecond must be above 0");
+  if (!Number.isSafeInteger(perBatch) || perBatch < 1 || perBatch > perSecond) throw new Error("rpc.callsPerBatch must be a whole number from 1 to callsPerSecond");
+  const paces = new Map<string, Pace>();
+  const paceFor = (url: string) => {
+    const origin = new URL(url).origin;
+    let p = paces.get(origin);
+    if (!p) paces.set(origin, (p = new Pace(perSecond)));
+    return p;
+  };
+  return {
+    read: (url: string) => httpTransport(url, { pace: paceFor(url), callsPerBatch: perBatch, timeoutMs: limits?.readTimeoutMs ?? defaults.readTimeoutMs }),
+    send: (url: string) =>
+      httpTransport(url, { pace: paceFor(url), passPace: true, callsPerBatch: perBatch, timeoutMs: limits?.sendTimeoutMs ?? defaults.sendTimeoutMs ?? RPC_DEFAULTS.sendTimeoutMs }),
+  };
 }
 
 /** What a send operator must not answer (SPEC §9): each one shows its pending transactions to whoever asks. */
@@ -55,11 +97,12 @@ export class RpcChain implements ChainPort {
     this.gas = keys.gas.map((k) => privateKeyToAccount(k));
     this.keyCount = keys.poster.length;
     this.ctx = { chainId: cfg.chainId, pool: fromHex(cfg.stream, 20) };
+    const t = transports(cfg.rpc, RPC_DEFAULTS);
     this.ops = [
-      { name: cfg.operators[0].name, transport: httpTransport(cfg.operators[0].url), noLogs: cfg.operators[0].noLogs ?? false },
-      { name: cfg.operators[1].name, transport: httpTransport(cfg.operators[1].url), noLogs: cfg.operators[1].noLogs ?? false },
+      { name: cfg.operators[0].name, transport: t.read(cfg.operators[0].url), noLogs: cfg.operators[0].noLogs ?? false },
+      { name: cfg.operators[1].name, transport: t.read(cfg.operators[1].url), noLogs: cfg.operators[1].noLogs ?? false },
     ];
-    this.send = httpTransport(cfg.sendUrl);
+    this.send = t.send(cfg.sendUrl);
   }
 
   /** Gas key k's address. */
@@ -193,7 +236,11 @@ export class RpcChain implements ChainPort {
     return hashes.some((_, i) => ok(a![i]) && ok(b![i]));
   }
 
-  /** One reader's receipt for each hash, in order (null where it holds none). */
+  /**
+   * One reader's receipt for each hash, in order (null where it holds none). All or nothing, never call by call: a
+   * null here means "not mined", so a call that failed must fail the whole answer, never read as a null (a mined
+   * batch read as not mined could be taken apart). The same holds for the nonce at a block.
+   */
   private async receipts(op: Operator, hashes: readonly Hex[]): Promise<unknown[]> {
     return batch(op.transport, hashes.map((h) => ({ method: "eth_getTransactionReceipt", params: [h] })));
   }
@@ -211,9 +258,10 @@ export class RpcChain implements ChainPort {
 
 /** The finalised stream from two operators, for a mirror: no keys, nothing sent. */
 export function finalStream(cfg: Omit<ChainConfig, "sendUrl">): MirrorChain {
+  const t = transports(cfg.rpc, MIRROR_RPC_DEFAULTS);
   const ops: [Operator, Operator] = [
-    { name: cfg.operators[0].name, transport: httpTransport(cfg.operators[0].url), noLogs: cfg.operators[0].noLogs ?? false },
-    { name: cfg.operators[1].name, transport: httpTransport(cfg.operators[1].url), noLogs: cfg.operators[1].noLogs ?? false },
+    { name: cfg.operators[0].name, transport: t.read(cfg.operators[0].url), noLogs: cfg.operators[0].noLogs ?? false },
+    { name: cfg.operators[1].name, transport: t.read(cfg.operators[1].url), noLogs: cfg.operators[1].noLogs ?? false },
   ];
   const stream = Buffer.from(cfg.stream.slice(2), "hex");
   return { stream: (tag, from, opts) => syncStream(ops, { chainId: cfg.chainId, stream }, { blockTag: tag, from, ...opts }) };
