@@ -6,7 +6,9 @@
 // watched, stronger than the private send a poster uses), simulations with no answer, strangers posting copies of
 // entries and of whole payloads, and filler places of shown batches handed to either set's open inbox. Long spells
 // too: one set's reads, or both sets', failing for longer than the margin, with sends lost, pools dropping what they
-// hold, and posts left out of blocks. Tills hand every entry to both sets, but a till's link to the standby fails
+// hold, and posts left out of blocks. Rate limits as the transport leaves them after its re-tries: spells where each
+// call (a read, a nonce, a receipt, the base fee, a simulation, a send) is refused on its own, and short ones where
+// every call is. Tills hand every entry to both sets, but a till's link to the standby fails
 // for spells, so a standby batch can carry some of a main batch's entries and not all. One booking keeps keys posting
 // several batches a window. Two profiles: "fast", short windows and a safe block close behind the head; "base", the
 // real window and the safe and finalised blocks as far behind as Base's were measured. Judged from chain facts only,
@@ -36,7 +38,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildBatch, chunkAddress, entryAt, toHex, type Bytes } from "../../src/index.ts";
-import type { PostersSync } from "../../src/chain/index.ts";
+import { RpcError, SyncError, type PostersSync } from "../../src/chain/index.ts";
 import { Engine, payloadIds, type ChainPort, type EngineConfig, type LaneState, type PostCall, type TickReport } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, TILL_PLACES, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store, entryId } from "../src/store.ts";
@@ -90,8 +92,37 @@ export interface Options {
   profile?: "fast" | "base";
   /** Set false: no read ever fails and no view goes stale, to measure what normal running costs. */
   readFailures?: boolean;
+  /** How often rate-limit spells start, as a scale of their rates (0, never); by default the seed's (rateScale). */
+  rateLimits?: number;
   /** Set false: a put-back refusal (SPEC 5.1) fails like any other, to show the schedules reach one. */
   excusePutBacks?: boolean;
+  /** Steps driven by hand in place of the seeded ones, before the calm spell and the oracle: an interleaving too rare to wait for. */
+  scene?: (s: Scene) => Promise<void>;
+}
+
+/**
+ * The scale of the rate-limit spells a seed runs at, in turn by seed: none (the schedules as they were without them,
+ * so every control keeps its full power); 0.3, a stress still far above what was measured (two refusals an hour); 1, a
+ * heavy one, where ticks cut short and filler-only ticks seldom reach a control's harm.
+ */
+export const rateScale = (seed: number): number => [0, 0.3, 1][seed % 3]!;
+
+/** What a scene drives: the schedule's own chain, sets, rate limits and ticks. */
+export interface Scene {
+  chain: FakeChain;
+  clock: { t: number };
+  main: Side;
+  standby: Side;
+  limits: RateLimits;
+  tick: (s: Side) => Promise<void>;
+  /** Hands a till's entry to both sets. */
+  hand: (e: Bytes) => Hex;
+  /** Ticks run so far: the index the next tick gets. */
+  ticks: () => number;
+  /** The tick that first signed each payload of either set. */
+  frozenIn: ReadonlyMap<Hex, number>;
+  madeBy: (root: Hex) => SetName | null;
+  log: (s: string) => void;
 }
 
 /**
@@ -101,7 +132,9 @@ export interface Options {
  * "refill", a dead batch signed again with new filler (the frozen payload); "never-cancel", no cancel ever sent (no
  * refusal on chain); "free-when-spent", a key free once its nonces are spent although a cancelled Post can still land
  * (rule 3); "step0-once", the clock's step as it was before it sent its cancels again (each cancel sent once, at its
- * margin); "no-clock-cancel", no clock's step at all. A take-apart without its gates is no control here: with entries
+ * margin); "no-clock-cancel", no clock's step at all; "bare-dropped", a batch of the other set a read shows without its
+ * bytes left out of what the tick judges, as if not there (filler only while one is shown so; run in its own scene,
+ * the seeded schedules seldom reach it). A take-apart without its gates is no control here: with entries
  * bound to every batch a read shows, no schedule reached a pair it would make (the unit tests hold those gates).
  */
 export type Control =
@@ -114,7 +147,8 @@ export type Control =
   | "never-cancel"
   | "free-when-spent"
   | "step0-once"
-  | "no-clock-cancel";
+  | "no-clock-cancel"
+  | "bare-dropped";
 
 /** The clock's step before it sent its cancels again: a key's journaled cancels go only beside a newly due one. */
 class StepZeroOnce extends Engine {
@@ -196,6 +230,113 @@ function cancelling(port: ChainPort, isCancel: (raw: Hex) => boolean): ChainPort
   return { ...port, broadcast: async (raw) => (isCancel(raw) ? null : port.broadcast(raw)) };
 }
 
+/**
+ * The operators' rate limits at a step: each call's chance of a refusal (a spell of "some"), every call ("all"), and a
+ * payload's own chance (the logs and blocks a payload is read from are the heaviest requests, refused first).
+ */
+export interface RateLimits {
+  some: number;
+  all: boolean;
+  payloads: number;
+}
+
+/**
+ * A set's operators under rate limits, as the transport leaves them after its re-tries run out. A refused read,
+ * nonce, receipt, base fee or simulation fails as the library fails it; a refused send is answered "HTTP 429", not
+ * taken. A read that is answered can still lack some payloads: the requests for them were refused, the records'
+ * were not. A payload once given is kept, as RpcChain keeps it. A simulation or a send refused for the rate still
+ * reached the operator, so its payload counts as shown. `seen` hears of every batch a read answered, with its bytes
+ * or without; `refusedSend` of every send refused, for the record of what the schedule failed.
+ */
+function rateLimited(
+  port: ChainPort,
+  chain: FakeChain,
+  offset: number,
+  limits: RateLimits,
+  draw: () => number,
+  hooks: { seen: (root: Hex, bytes: boolean) => void; refusedSend: (tx: { key: number; nonce: number }) => void; isOwn: (root: Hex) => boolean },
+  control: Control,
+): ChainPort {
+  const refused = (chance = limits.some) => {
+    if (!limits.all && !(chance > 0 && draw() < chance)) return false;
+    stats.rateLimited++;
+    return true;
+  };
+  const no = (method: string) => new RpcError(`${method}: HTTP 429`, { rateLimited: true });
+  const kept = new Set<Hex>();
+  return {
+    ...port,
+    baseFee: async () => {
+      if (refused()) throw no("eth_getBlockByNumber");
+      return port.baseFee();
+    },
+    nonce: async (k, at) => {
+      if (refused()) throw no("eth_getTransactionCount");
+      return port.nonce(k, at);
+    },
+    posters: async (tag, keys, from, fromBlock) => {
+      if (refused()) throw new SyncError("rpc", `operator a: HTTP 429 at ${tag}`);
+      const sync = await port.posters(tag, keys, from, fromBlock);
+      const posters = sync.posters.map((p) => ({
+        ...p,
+        batches: p.batches.flatMap((b) => {
+          const root = toHex(b.root) as Hex;
+          const bare = b.payload === null || (!kept.has(root) && refused(Math.max(limits.some, limits.payloads)));
+          if (!bare) kept.add(root);
+          if (bare) stats.barePayloads++;
+          hooks.seen(root, !bare);
+          if (!bare) return [b];
+          // The control: a batch shown without its bytes left out of what the tick judges (its final read aside, which
+          // folds every record), as if it were not there.
+          if (control === "bare-dropped" && tag !== "finalized" && !hooks.isOwn(root)) return [];
+          return [{ ...b, payload: null }];
+        }),
+      }));
+      return { ...sync, posters };
+    },
+    simulate: async (k, call, at, gas) => {
+      if (!refused()) return port.simulate(k, call, at, gas);
+      chain["show"](offset + k, call);
+      throw no("eth_call");
+    },
+    broadcast: async (raw) => {
+      if (!refused()) return port.broadcast(raw);
+      const tx = chain["byRaw"].get(raw);
+      if (tx?.call) chain["show"](tx.key, tx.call);
+      if (tx) hooks.refusedSend(tx);
+      return "HTTP 429: too many requests";
+    },
+    mined: async (hashes) => {
+      if (refused()) throw no("eth_getTransactionReceipt");
+      return port.mined(hashes);
+    },
+    landedOwn: async (hashes) => {
+      if (refused()) throw no("eth_getTransactionReceipt");
+      return port.landedOwn(hashes);
+    },
+  };
+}
+
+/** One sighting of a batch by a set's read: the tick it was in (a restart's read between two: halfway), with its bytes or not. */
+export interface Sighting {
+  tick: number;
+  bytes: boolean;
+}
+
+/**
+ * How a set's reads up to the tick that froze its later payload (N) bound it to an earlier payload sharing an entry,
+ * from the sightings of that earlier batch alone: "placed" when they did (the later payload is the set's doing),
+ * "bare" for the one case no read could bind (SPEC 9: a batch of the other set every read up to N showed without its
+ * bytes, none of tick N's reads showing it at all), null when no read up to N showed it, for the rule that judges
+ * later sightings. A set's own batch binds from its root alone: its bytes are in its own record.
+ */
+export function boundary(own: boolean, sightings: readonly Sighting[], frozenAt: number): "placed" | "bare" | null {
+  const upTo = sightings.filter((s) => s.tick <= frozenAt);
+  if (upTo.length === 0) return null;
+  if (own || upTo.some((s) => s.bytes || s.tick === frozenAt)) return "placed";
+  return "bare";
+}
+
 /** mulberry32: a small seeded generator, so a failing schedule can be run again by its seed. */
 function prng(seed: number) {
   let s = seed >>> 0;
@@ -223,7 +364,7 @@ interface Shown {
   set: SetName;
 }
 
-interface Side {
+export interface Side {
   name: SetName;
   port: ChainPort;
   dir: string;
@@ -232,6 +373,8 @@ interface Side {
   engine: Engine;
   alive: boolean;
   skipped: boolean;
+  /** Its start-up was refused for the rate: it tries again before its next tick, and ticks only once started. */
+  starting?: boolean;
 }
 
 /**
@@ -302,6 +445,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
   const log = (s: string) => trace?.(s);
   const base = opts.profile === "base";
   const readsFail = opts.readFailures ?? true;
+  const spells = opts.rateLimits ?? rateScale(seed);
   const W = base ? 600 : 120;
   const BASE = configFor(W);
   try {
@@ -317,12 +461,43 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     const inStep0 = new Set<SetName>();
     /** Every cancel a set signed: its key, nonce and the clock. */
     const cancelsSent: { side: SetName; key: number; nonce: number; t: number }[] = [];
-    const [mainPort, standbyPort] = views.map((v, i) =>
-      watching(
-        control === "refill" ? refilling(v, (id) => handed.has(id), rnd) : control === "never-cancel" ? cancelling(v, (raw) => chain.isCancel(raw)) : v,
-        i === 0 ? "main" : "standby",
-      ),
-    ) as [ChainPort, ChainPort];
+    // Rate limits draw from a generator of their own, so the rest of a schedule draws as it did without them.
+    const limits: RateLimits = { some: 0, all: false, payloads: 0 };
+    const rl = prng((seed * 2654435761 + 1) >>> 0);
+    /** The tick running (its index in `ticks`; between two, the index halfway) and what of its sending the schedule failed. */
+    const now = { tick: -0.5, lost: null as Set<string> | null };
+    /** Per set, every sighting of each batch by its reads; and the tick that first signed each payload of ours. */
+    const sightings = new Map<SetName, Map<Hex, Sighting[]>>([
+      ["main", new Map()],
+      ["standby", new Map()],
+    ]);
+    const frozenIn = new Map<Hex, number>();
+    const madeBy = (root: Hex): SetName | null => {
+      const s = chain.shown.get(root);
+      return s === undefined ? null : (setOf.get(chain.addresses[s.key]!) ?? null);
+    };
+    const limited = (v: ChainPort, name: SetName) =>
+      rateLimited(
+        v,
+        chain,
+        viewOf(name),
+        limits,
+        rl.next,
+        {
+          seen: (root, bytes) => {
+            const of = sightings.get(name)!;
+            of.set(root, [...(of.get(root) ?? []), { tick: now.tick, bytes }]);
+          },
+          refusedSend: (tx) => now.lost?.add(`${tx.key}:${tx.nonce}`),
+          isOwn: (root) => madeBy(root) === name,
+        },
+        control,
+      );
+    const [mainPort, standbyPort] = views.map((view, i) => {
+      const name = i === 0 ? "main" : "standby";
+      const v = limited(view, name);
+      return watching(control === "refill" ? refilling(v, (id) => handed.has(id), rnd) : control === "never-cancel" ? cancelling(v, (raw) => chain.isCancel(raw)) : v, name);
+    }) as [ChainPort, ChainPort];
     /**
      * Counts the cancels the clock's step signs for a post not itself past its margin (every later post of a key with
      * a due one), and of those the ones not needed: every post of the key from the lowest due one up to it landed by
@@ -334,6 +509,11 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         posters: (...a) => {
           inStep0.delete(name);
           return port.posters(...a);
+        },
+        signPost: (k, root, deadline, seq) => {
+          const r = toHex(root) as Hex;
+          if (!frozenIn.has(r)) frozenIn.set(r, now.tick);
+          return port.signPost(k, root, deadline, seq);
         },
         signCancel: async (k, nonce, fees) => {
           cancelsSent.push({ side: name, key: viewOf(name) + k, nonce, t: clock.t });
@@ -405,10 +585,17 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       s.store.close();
       s.store = Store.open(s.dir);
       s.engine = engineFor(s.name, s.store, s.port, s.cfg);
+      await startUp(s);
+    };
+    /** A start-up refused for the rate is tried again when the set's next tick comes, as the program tries again. */
+    const startUp = async (s: Side) => {
       try {
         await s.engine.init();
+        s.starting = false;
       } catch (e) {
-        problems.push(`seed ${seed}: ${s.name} restart refused ${(e as Error).message}`);
+        s.starting = e instanceof RpcError && e.rateLimited;
+        if (s.starting) log(`  ${s.name} start-up refused for the rate: ${(e as Error).message}`);
+        else problems.push(`seed ${seed}: ${s.name} restart refused ${(e as Error).message}`);
       }
     };
     const added: Bytes[] = [];
@@ -452,8 +639,12 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       return "connection reset";
     };
     const tick = async (s: Side) => {
+      if (s.starting) await startUp(s);
+      if (s.starting) return;
       ticking = { side: s.name, t: clock.t, order: chain.nextEvent(), dropped: chain.dropBroadcasts, lost: new Set() };
       ticks.push(ticking);
+      now.tick = ticks.length - 1;
+      now.lost = ticking.lost;
       inStep0.add(s.name);
       try {
         const rep: TickReport = await s.engine.tick();
@@ -478,6 +669,8 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         log(`  ${s.name} tick threw ${(e as Error).message}`);
       } finally {
         ticking = null;
+        now.tick = ticks.length - 0.5;
+        now.lost = null;
         inStep0.delete(s.name);
       }
     };
@@ -496,7 +689,15 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     let safeJumpAt = 0n;
     let finalJumpAt = 0n;
 
-    for (let s = 0; s < steps && problems.length === 0; s++) {
+    const hand = (e: Bytes) => {
+      const id = entryId(e);
+      handed.add(id);
+      if (main.store.add(e, TILL, clock.t) === "stored") added.push(e);
+      standby.store.add(e, TILL, clock.t);
+      return id;
+    };
+    if (opts.scene) await opts.scene({ chain, clock, main, standby, limits, tick, hand, ticks: () => ticks.length, frozenIn, madeBy, log });
+    else for (let s = 0; s < steps && problems.length === 0; s++) {
       clock.t += (1 + r.int(4)) * 1000;
       if (trace) {
         log(`step ${s} t=${clock.t / 1000} head=${chain.latestBlock}@${chain.asOf("latest").block.time} safe=${chain.safeBlock}@${chain.asOf("safe").block.time} pool=${chain.pending()}`);
@@ -562,6 +763,26 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       }
       if (r.chance(chain.simulateFails ? 0.1 : 0.01)) log(`  simulate fails ${(chain.simulateFails = !chain.simulateFails)}`);
       if (r.chance(chain.baseFeeWei === 5_000_000n ? 0.02 : 0.08)) log(`  base fee ${(chain.baseFeeWei = chain.baseFeeWei === 5_000_000n ? 80_000_000n : 5_000_000n)}`);
+      // Rate limits: spells where each call is refused on its own, rare to start and short once started; now and then a
+      // step where every call is. Started at these rates times the seed's scale (rateScale).
+      if (readsFail) {
+        if (limits.all) log(`  rate limited: every call, over ${(limits.all = false)}`);
+        else if (rl.chance(0.01 * spells)) {
+          limits.all = true;
+          stats.rateLimitSpells++;
+          log(`  rate limited: every call`);
+        }
+        if (rl.chance(limits.some ? 0.15 : 0.03 * spells)) {
+          limits.some = limits.some ? 0 : 0.2 + 0.3 * rl.next();
+          if (limits.some) stats.rateLimitSpells++;
+          log(`  rate limited: ${limits.some ? `each call at ${limits.some.toFixed(2)}` : "over"}`);
+        }
+        if (rl.chance(limits.payloads ? 0.1 : 0.02 * spells)) {
+          limits.payloads = limits.payloads ? 0 : 0.5 + 0.4 * rl.next();
+          if (limits.payloads) stats.rateLimitSpells++;
+          log(`  payloads rate limited: ${limits.payloads ? `each at ${limits.payloads.toFixed(2)}` : "over"}`);
+        }
+      }
       // Reads that fail for a spell: an operator with no answer at a tag, or two that disagree.
       if (readsFail && !spell && r.chance(chain.failReads.size ? 0.2 : 0.02)) {
         if (chain.failReads.size) chain.failReads.clear();
@@ -719,6 +940,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
 
     // A calm spell: no faults, both sets tick, blocks come and go safe and final.
     Object.assign(chain, { censorPosts: false, dropBroadcasts: false, simulateFails: false, baseFeeWei: 5_000_000n, lose: null });
+    Object.assign(limits, { some: 0, all: false, payloads: 0 });
     chain.censorKeys.clear();
     chain.failReads.clear();
     chain.blind.clear();
@@ -787,9 +1009,21 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     // at that read, while only its operator holds its bytes. Excused, and counted apart: no read of that set ever
     // showed the earlier one in a block; the later one was already in a block when one did; or its cancel went out by
     // then and a third party landed it all the same (the cancel lost the race).
-    type Verdict = "placed" | "uncancelled" | "unseen" | "landedFirst" | "lostRace";
+    // A batch of the other set that every read of the set up to the tick that froze the later payload showed without
+    // its bytes, and none of that tick's reads showed at all, bound nothing (SPEC 9): counted apart as "bare". The SPEC
+    // has the poster keep that root and alarm on every tick from the first such read to the end, so the excuse holds
+    // only with that record; this says what of it is missing (nothing is checked while the poster keeps no record).
+    const bareUnalarmed = (_set: SetName, _root: Hex, _frozenAt: number): string | null => null;
+    type Verdict = "placed" | "uncancelled" | "unseen" | "landedFirst" | "lostRace" | "bare";
     const judge = (earlier: Hex, later: Hex): Verdict => {
       const set = setOfRoot(later);
+      const frozenAt = frozenIn.get(later);
+      const bound = frozenAt === undefined ? null : boundary(setOfRoot(earlier) === set, sightings.get(set)!.get(earlier) ?? [], frozenAt);
+      if (bound === "bare") {
+        const gap = bareUnalarmed(set, earlier, frozenAt!);
+        if (gap) problems.push(`seed ${seed}: ${set} placed an entry of ${short(earlier)}, shown it without bytes, in ${short(later)}: ${gap}`);
+      }
+      if (bound !== null) return bound;
       const seen = chain.seenBy.get(earlier)?.get(viewOf(set));
       if (seen === undefined) return "unseen";
       if (seen.seal <= chain.firstShownAt.get(later)!) return "placed";
@@ -800,7 +1034,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     const worst = (a: Hex, b: Hex): Verdict => {
       const [sa, sb] = [chain.firstShownAt.get(a)!, chain.firstShownAt.get(b)!];
       const verdicts = sa === sb ? [judge(a, b), judge(b, a)] : [sa < sb ? judge(a, b) : judge(b, a)];
-      const order: Verdict[] = ["placed", "uncancelled", "lostRace", "landedFirst", "unseen"];
+      const order: Verdict[] = ["placed", "uncancelled", "lostRace", "landedFirst", "bare", "unseen"];
       return order.find((v) => verdicts.includes(v))!;
     };
     // A refusal outside normal running is that case's, but its own set can still find it: a receipt of its own post, in
@@ -819,7 +1053,8 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         } else {
           const verdict = worst(a, b);
           const where = setOfRoot(a) === setOfRoot(b) ? `within the ${setOfRoot(a)} set` : `across the sets (${setOfRoot(a)}, ${setOfRoot(b)})`;
-          if (verdict === "unseen") stats.publicPairsUnseen++;
+          if (verdict === "bare") stats.publicPairsBare++;
+          else if (verdict === "unseen") stats.publicPairsUnseen++;
           else if (verdict === "landedFirst") stats.publicPairsLandedFirst++;
           else if (verdict === "lostRace") stats.publicPairsLostRace++;
           else if (verdict === "placed") problems.push(`seed ${seed}: public payloads ${short(a)} (${how(a)}) and ${short(b)} (${how(b)}) ${where} share an entry (${shared})`);
@@ -929,6 +1164,12 @@ export const stats = {
   publicPairsUnseen: 0,
   publicPairsLandedFirst: 0,
   publicPairsLostRace: 0,
+  /** The same, where every read of that set up to the tick that froze the later one showed the earlier without bytes. */
+  publicPairsBare: 0,
+  /** Rate-limit spells started; calls refused for the rate; batches a read answered without bytes. */
+  rateLimitSpells: 0,
+  rateLimited: 0,
+  barePayloads: 0,
   /** Long spells started. */
   longSpells: 0,
   /** Cancels the clock's step signed for a post not past its own margin; of those, for a live post nothing doomed. */

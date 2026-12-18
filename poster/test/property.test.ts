@@ -2,22 +2,43 @@
 // PROP_RUNS (default 20) schedules of PROP_STEPS (default 600) steps, from seed PROP_SEED (default 1); set them higher
 // for a sweep. A failure names its seed: test/property-schedule.ts runs one again with a trace. Each control breaks one
 // rule the decisions settled and must fail the same oracle within the same schedules (CONTROL_SEEDS, default PROP_RUNS):
-// a control that needs more schedules than the property runs would show the runs too few to guard that rule.
+// a control that needs more schedules than the property runs would show the runs too few to guard that rule. Two run
+// in scenes of their own instead, driven by hand on the real Engine, since the schedules reach their harm too seldom:
+// "bare-dropped", and "no-clock-cancel" (about one schedule in ten at every rate-limit scale, so 20 caught it only
+// about 88% of the time).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildBatch, chunkAddress, toHex } from "../../src/index.ts";
+import { payloadIds } from "../src/engine.ts";
 import { FakeChain } from "./fake-chain.ts";
-import { frontRunExcused, frontRunExcusedByRoot, putBackLate, runSchedule, stats, unattended, type Control, type SetName, type TickRecord } from "./property-schedule.ts";
+import { boundary, frontRunExcused, frontRunExcusedByRoot, putBackLate, rateScale, runSchedule, stats, unattended, type Control, type Scene, type SetName, type Sighting, type TickRecord } from "./property-schedule.ts";
 
 const RUNS = Number(process.env.PROP_RUNS ?? 20);
 const STEPS = Number(process.env.PROP_STEPS ?? 600);
 const FIRST = Number(process.env.PROP_SEED ?? 1);
 const CONTROL_SEEDS = Number(process.env.CONTROL_SEEDS ?? RUNS);
+// PROP_PROFILE=base, by hand: the real window and Base's measured safe and finalised lags (slower; see Options).
+const PROFILE = process.env.PROP_PROFILE ?? "fast";
+if (PROFILE !== "fast" && PROFILE !== "base") throw new Error(`PROP_PROFILE: "fast" or "base", not "${PROFILE}"`);
+// Each seed runs the rate limits at its own scale (rateScale: none, 0.3, 1 in turn); PROP_RATE_LIMITS sets one scale
+// for every seed, for a sweep by hand.
+const RATE = process.env.PROP_RATE_LIMITS;
+if (RATE !== undefined && !(Number(RATE) >= 0)) throw new Error(`PROP_RATE_LIMITS: a scale of 0 or more, not "${RATE}"`);
+const OPTS = { profile: PROFILE, ...(RATE === undefined ? {} : { rateLimits: Number(RATE) }) } as const;
+const scaleOf = (seed: number) => (RATE === undefined ? rateScale(seed) : Number(RATE));
 
-test(`privacy, turns and no refusal on chain, over ${RUNS} seeded schedules of ${STEPS} steps`, async (t) => {
+test(`privacy, turns and no refusal on chain, over ${RUNS} seeded schedules of ${STEPS} steps (${PROFILE})`, async (t) => {
   const problems: string[] = [];
-  for (let seed = FIRST; seed < FIRST + RUNS; seed++) problems.push(...(await runSchedule(seed, STEPS)));
+  const byScale = new Map<number, { seeds: number; problems: number; bare: number; rateLimited: number }>();
+  for (let seed = FIRST; seed < FIRST + RUNS; seed++) {
+    const [bare, limited] = [stats.publicPairsBare, stats.rateLimited];
+    const got = await runSchedule(seed, STEPS, null, "none", OPTS);
+    problems.push(...got);
+    const row = byScale.get(scaleOf(seed)) ?? { seeds: 0, problems: 0, bare: 0, rateLimited: 0 };
+    byScale.set(scaleOf(seed), { seeds: row.seeds + 1, problems: row.problems + got.length, bare: row.bare + stats.publicPairsBare - bare, rateLimited: row.rateLimited + stats.rateLimited - limited });
+  }
+  for (const [scale, row] of [...byScale].sort(([a], [b]) => a - b)) t.diagnostic(`rate limits at ${scale}: ${JSON.stringify(row)}`);
   assert.deepEqual(problems, []);
   // The schedules do exercise it: payloads shown and batches landed, both sets posting, strangers' copies, every
   // fault the model injects, long spells of failing reads, and batches taken apart with their places shown again.
@@ -28,7 +49,30 @@ test(`privacy, turns and no refusal on chain, over ${RUNS} seeded schedules of $
   assert.ok(stats.thirdLandings > RUNS * 5 && stats.readFailures > RUNS * 20 && stats.lostBroadcasts > 0 && stats.inboxed > RUNS * 5, s);
   assert.ok(stats.longSpells > RUNS && stats.requeued > 0 && stats.sharedPairs > 0, s);
   assert.equal(stats.early, 0, "no batch lands in a window before the one it was signed for");
+  if ([...byScale.keys()].some((k) => k > 0)) assert.ok(stats.rateLimitSpells > RUNS / 3 && stats.rateLimited > RUNS * 20 && stats.barePayloads > RUNS / 3, s);
   t.diagnostic(s);
+  t.diagnostic(
+    stats.publicPairsBare > 0
+      ? `bare verdicts: ${stats.publicPairsBare}`
+      : "bare verdicts: 0 - no schedule reached one; that verdict ran only in the boundary table test and its scene",
+  );
+  t.diagnostic("controls in scenes of their own, not in these schedules: bare-dropped, no-clock-cancel");
+});
+
+test("the boundary between a placed entry and a bare sighting, from the sightings alone", () => {
+  const N = 10;
+  const cases: [string, boolean, Sighting[], ReturnType<typeof boundary>][] = [
+    ["own batch shown without bytes, placed later", true, [{ tick: 4, bytes: false }], "placed"],
+    ["other set's, with bytes at a tick before N", false, [{ tick: 4, bytes: false }, { tick: 7, bytes: true }], "placed"],
+    ["other set's, with bytes at tick N itself", false, [{ tick: N, bytes: true }], "placed"],
+    ["other set's, without bytes at tick N itself", false, [{ tick: 6, bytes: false }, { tick: N, bytes: false }], "placed"],
+    ["other set's, without bytes at N - 1 and absent at N", false, [{ tick: N - 1, bytes: false }], "bare"],
+    ["the same, its bytes first shown after N", false, [{ tick: N - 1, bytes: false }, { tick: N + 1, bytes: true }], "bare"],
+    ["the same, read again between ticks (a restart) before N", false, [{ tick: N - 1, bytes: false }, { tick: N - 0.5, bytes: false }], "bare"],
+    ["never shown up to N: judged by what came after", false, [{ tick: N + 1, bytes: true }], null],
+    ["never shown at all", false, [], null],
+  ];
+  for (const [what, own, sightings, verdict] of cases) assert.equal(boundary(own, sightings, N), verdict, what);
 });
 
 /**
@@ -39,7 +83,7 @@ test(`privacy, turns and no refusal on chain, over ${RUNS} seeded schedules of $
 async function firstCatch(control: Control, harm: RegExp): Promise<{ seed: number | null; failures: string[] }> {
   const failures: string[] = [];
   for (let seed = FIRST; seed < FIRST + CONTROL_SEEDS; seed++) {
-    const problems = await runSchedule(seed, STEPS, null, control);
+    const problems = await runSchedule(seed, STEPS, null, control, OPTS);
     if (harm.test(problems.join("\n"))) return { seed, failures };
     if (problems.length) failures.push(...problems);
   }
@@ -57,12 +101,11 @@ for (const [control, expect] of [
   // The clock's step as it was: each cancel sent once. In a long spell a lost cancel leaves the post to be mined past
   // its deadline.
   ["step0-once", /posts mined refused \(Expired/],
-  ["no-clock-cancel", /posts mined refused \(Expired/],
 ] as const) {
   test(`control ${control}: the oracle catches it`, async (t) => {
     const caught = await firstCatch(control, expect);
     assert.ok(caught.seed !== null, `not caught in ${CONTROL_SEEDS} schedules; other failures: ${caught.failures.join("\n")}`);
-    t.diagnostic(`caught at seed ${caught.seed}`);
+    t.diagnostic(`caught at seed ${caught.seed}, rate limits at ${scaleOf(caught.seed!)}`);
   });
 }
 
@@ -160,6 +203,101 @@ test("the put-back and unattended excuses: in event order, and silent only for t
     assert.equal(unattended(s.ticks, "main", s.x, margin), excused, `never mined, ${what}`);
     assert.equal(putBackLate(s.chain, s.ticks, "main", s.x, margin), false, `never mined, ${what}: no put-back`);
   }
+});
+
+// A batch of the other set shown without its bytes, on the real Engine, driven by hand: the seeded schedules seldom
+// line up a standby batch, a read of it with no bytes and the main's own turn. Shown so at N - 1 and taken out by a
+// reorg before the main places its entries at N: "bare", which SPEC 9 allows only with the poster's record of it.
+// Shown so at N itself: filler only; with the control (such a batch left out of what the tick judges), the oracle
+// finds the entries it shares with the main's.
+test("a batch of the other set shown without its bytes: bare before the tick that places, filler only at it", async () => {
+  type Seen = { batch?: string; bareAt?: number; placedAt?: number; signedWhileBare: string[] };
+  const scene = (half: "reorged" | "at N", seen: Seen) => async (s: Scene) => {
+    const ids = new Set(Array.from({ length: 5 }, (_, k) => s.hand(new Uint8Array(160).map((_, i) => (i * 7 + k * 31 + 1) & 255))));
+    const carries = (root: string) => payloadIds(s.chain.shown.get(root as `0x${string}`)!.payload).some((id) => ids.has(id));
+    const landed = (root: string) => s.chain.landed.some((b) => toHex(b.root) === root);
+    // The standby alone, until a batch of it carrying the entries is in the head block, unsafe.
+    for (let i = 0; i < 300 && seen.batch === undefined; i++) {
+      s.clock.t += 2000;
+      s.chain.makeSafe(s.chain.latestBlock);
+      if (i % 10 === 0) s.chain.finaliseAt(s.chain.safeBlock);
+      await s.tick(s.standby);
+      s.chain.mine();
+      seen.batch = [...s.chain.shown.keys()].find((r) => s.madeBy(r) === "standby" && carries(r) && landed(r));
+    }
+    s.limits.payloads = 1;
+    if (half === "reorged") {
+      s.clock.t += 2000;
+      seen.bareAt = s.ticks();
+      await s.tick(s.main);
+      s.limits.payloads = 0;
+      s.chain.reorgUnsafe(Number(s.chain.latestBlock - s.chain.safeBlock), false);
+    }
+    const before = new Set(s.frozenIn.keys());
+    for (let i = 0; i < 80 && seen.placedAt === undefined; i++) {
+      s.clock.t += 2000;
+      await s.tick(s.main);
+      s.chain.mine();
+      s.chain.makeSafe(s.chain.latestBlock);
+      const placed = [...s.frozenIn.keys()].find((r) => s.madeBy(r) === "main" && carries(r));
+      if (placed !== undefined) seen.placedAt = s.frozenIn.get(placed);
+    }
+    seen.signedWhileBare = [...s.frozenIn.keys()].filter((r) => !before.has(r) && s.madeBy(r) === "main");
+    // Then the main's post lands before the calm spell.
+    s.clock.t += 2000;
+    await s.tick(s.main);
+    s.chain.mine();
+  };
+
+  const bare = stats.publicPairsBare;
+  const reorged: Seen = { signedWhileBare: [] };
+  assert.deepEqual(await runSchedule(1, 0, null, "none", { scene: scene("reorged", reorged) }), []);
+  assert.ok(reorged.batch !== undefined && reorged.bareAt !== undefined && reorged.placedAt! > reorged.bareAt, JSON.stringify(reorged));
+  assert.equal(stats.publicPairsBare - bare, 1, "the standby's batch and the main's, judged bare");
+
+  const atN: Seen = { signedWhileBare: [] };
+  assert.deepEqual(await runSchedule(1, 0, null, "none", { scene: scene("at N", atN) }), []);
+  assert.ok(atN.batch !== undefined && atN.placedAt === undefined, JSON.stringify(atN));
+  assert.ok(atN.signedWhileBare.length > 0, "the main had a turn while the batch was shown bare, and posted filler only");
+
+  const dropped: Seen = { signedWhileBare: [] };
+  const problems = await runSchedule(1, 0, null, "bare-dropped", { scene: scene("at N", dropped) });
+  assert.ok(dropped.placedAt !== undefined, JSON.stringify(dropped));
+  assert.ok(problems.some((p) => /public payloads .* across the sets \(standby, main\) share an entry/.test(p)), problems.join("\n"));
+});
+
+// The clock's cancel, on the real Engine, driven by hand: a post of the main goes out, then a long spell where no read
+// answers and posts are left out of blocks holds it past its margin and its deadline. The clock's step cancels it at
+// its margin without a read; with no clock's step (the control), it is mined once posts are back, past its deadline.
+test("the clock's cancel: a post held past its margin while no read answers is cancelled, never mined late", async () => {
+  const scene = (spell: { held: boolean }) => async (s: Scene) => {
+    for (let k = 0; k < 5; k++) s.hand(new Uint8Array(160).map((_, i) => (i * 11 + k * 37 + 3) & 255));
+    const pending = () => s.chain.pooledAll().some((x) => x.kind === "post" && s.main.port.addresses.includes(s.chain.addresses[x.key]!));
+    for (let i = 0; i < 300 && !pending(); i++) {
+      s.clock.t += 2000;
+      s.chain.makeSafe(s.chain.latestBlock);
+      if (i % 10 === 0) s.chain.finaliseAt(s.chain.safeBlock);
+      await s.tick(s.main);
+    }
+    spell.held = pending();
+    for (const tag of ["finalized", "safe", "latest"] as const) s.chain.failReads.add(tag);
+    s.chain.censorPosts = true;
+    // Two windows: past any deadline the post can have.
+    for (let i = 0; i < 120; i++) {
+      s.clock.t += 2000;
+      await s.tick(s.main);
+      s.chain.mine();
+    }
+    s.chain.failReads.clear();
+    s.chain.censorPosts = false;
+    s.chain.mine();
+  };
+  const clock = { held: false };
+  assert.deepEqual(await runSchedule(1, 0, null, "none", { scene: scene(clock) }), []);
+  assert.ok(clock.held, "a post of the main was out when the spell began");
+  const none = { held: false };
+  const problems = await runSchedule(1, 0, null, "no-clock-cancel", { scene: scene(none) });
+  assert.ok(none.held && problems.some((p) => /posts mined refused \(Expired/.test(p)), problems.join("\n"));
 });
 
 type Tick = (side: SetName, t: number, f?: { dropped?: boolean; lost?: string[] }) => void;
