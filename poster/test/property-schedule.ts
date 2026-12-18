@@ -8,11 +8,15 @@
 // too: one set's reads, or both sets', failing for longer than the margin, with sends lost, pools dropping what they
 // hold, and posts left out of blocks. Rate limits as the transport leaves them after its re-tries: spells where each
 // call (a read, a nonce, a receipt, the base fee, a simulation, a send) is refused on its own, and short ones where
-// every call is. Tills hand every entry to both sets, but a till's link to the standby fails
-// for spells, so a standby batch can carry some of a main batch's entries and not all. One booking keeps keys posting
-// several batches a window. Two profiles: "fast", short windows and a safe block close behind the head; "base", the
-// real window and the safe and finalised blocks as far behind as Base's were measured. Judged from chain facts only,
-// never an engine's state (a tick that throws is no problem by itself):
+// every call is. An operator that hangs for a spell (a read operator, or the send operator), one set's or one both
+// use: its requests (all, or some) answer only at their timeout, or not at all until the tick is cut; ticks run as
+// main.ts runs them, under runTick on the schedule's clock with the deadline as built, so a tick waits on a hung
+// request while the chain moves on and the other set ticks, and a cut tick is followed at once. Tills hand every
+// entry to both sets, but a till's link to the standby fails for spells, so a standby batch can carry some of a main
+// batch's entries and not all. One booking keeps keys posting several batches a window. Two profiles: "fast", short
+// windows and a safe block close behind the head; "base", the real window and the safe and finalised blocks as far
+// behind as Base's were measured. Judged from chain facts only, never an engine's state (a tick that throws is no
+// problem by itself):
 //   - within one set, no two DIFFERENT payloads the operator was ever shown share a place, unless the first was dead
 //     when the second was first shown (every deadline it was shown with before the safe block's time, its root not
 //     among its key's batches as of that block) and one of its ENTRIES (bytes a till handed in) had landed in another
@@ -31,6 +35,10 @@
 //   - no Post lands a place a batch of either set already carried, safe, when the operator first saw that Post;
 //   - after a calm spell every entry is final in a batch of one of the sets (none buried by a stranger's batch), and
 //     both queues are empty.
+// And the tick loop, from what each set was seen to do:
+//   - while a tick of a set runs, and from a tick of it that was cut to the next, no more than the deadline (and the
+//     0.5 s loop.ts allows a cut tick to end) passes between the starts of two runs of the clock's step;
+//   - a cut tick asks nothing of the chain and writes nothing to its journal from its cut to its end.
 // A control swaps one rule for the one the decisions rejected; each must fail the oracle (property.test.ts).
 // The runner lives here, out of the test glob, so one seed can be run again with a trace (`trace` below).
 
@@ -38,8 +46,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildBatch, chunkAddress, entryAt, toHex, type Bytes } from "../../src/index.ts";
-import { RpcError, SyncError, type BlockTag, type PostersSync } from "../../src/chain/index.ts";
+import { RpcError, Stopped, SyncError, type BlockTag, type Clock, type PostersSync } from "../../src/chain/index.ts";
+import { stoppedBy } from "../../src/chain/rpc.ts";
+import { RPC_DEFAULTS } from "../src/chain.ts";
 import { Engine, alarms, noAnswer, payloadIds, type ChainPort, type EngineConfig, type LaneState, type PostCall, type TickReport } from "../src/engine.ts";
+import { runTick, type TickRun } from "../src/loop.ts";
 import { DEFAULT_SCHEDULE, TILL_PLACES, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store, entryId } from "../src/store.ts";
 import { mainHeldTurn, windowOf, type Turn } from "../src/turn.ts";
@@ -55,6 +66,80 @@ const MAIN_KEYS = 3;
 const STANDBY_KEYS = 2;
 /** A set's first key on the chain: its view's operators and keys start there. */
 const viewOf = (set: SetName) => (set === "main" ? 0 : MAIN_KEYS);
+/**
+ * The program's loop as main.ts runs it, by its defaults: the deadline, the time a cut tick has to end, and the time
+ * between ticks. The schedule's steps stand in for the pause between ticks, but a tick that took that long, or was
+ * cut, is followed at once, as there.
+ */
+const TICK_DEADLINE_MS = 8_000;
+const SETTLE_MS = 2_000;
+const TICK_MS = 5_000;
+/** A request given up at its timeout, as RpcChain's transport gives it up: a read operator's, the send operator's. */
+const READ_TIMEOUT_MS = RPC_DEFAULTS.readTimeoutMs;
+const SEND_TIMEOUT_MS = RPC_DEFAULTS.sendTimeoutMs;
+/**
+ * The longest a set may go from the start of one run of the clock's step (a look at its cancels) to the start of the
+ * next, while a tick of it runs or from a tick of it that was cut to the next: the deadline, which each look re-arms
+ * before the step's own sends (so they fall inside it), then the cut tick's ending (loop.ts allows 0.5 s; here it
+ * ends at once). That is the first part of loop.ts's stepZeroBound, max(tick, deadline) + 0.5, the tick being the
+ * shorter. Not judged here: its last part, the next step's own sends, and the pause after a tick that ended in time
+ * (the schedule's own pacing).
+ */
+const LOOK_BOUND_MS = TICK_DEADLINE_MS + 500;
+
+/** One turn of the event loop: every promise a tick can settle without the clock has settled by then. */
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
+ * The schedule's clock, in ms: the chain's and the engines', and the one runTick's deadline and a hung operator's
+ * requests wait on. Time moves only by `advance`, which wakes every wait due on the way at its own time, in order,
+ * each run until it waits again; `onMove` hears each time it reaches before anything due then wakes.
+ */
+export class ModelClock implements Clock {
+  private waits: { at: number; n: number; tag: string | null; wake: () => void }[] = [];
+  private made = 0;
+  onMove: ((t: number) => void) | null = null;
+  constructor(public t: number) {}
+  now(): number {
+    return this.t;
+  }
+  sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    return this.wait(ms, signal, null);
+  }
+  /** A wait that `drop` can take away with its tag: a program gone, whose waits never end. */
+  wait(ms: number, signal: AbortSignal | undefined, tag: string | null): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) return reject(stoppedBy(signal));
+      const w = { at: this.t + Math.max(0, ms), n: this.made++, tag, wake: () => (signal?.removeEventListener("abort", onAbort), resolve()) };
+      const onAbort = () => {
+        this.waits = this.waits.filter((x) => x !== w);
+        reject(stoppedBy(signal!));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.waits.push(w);
+    });
+  }
+  drop(tag: string): void {
+    this.waits = this.waits.filter((w) => w.tag !== tag);
+  }
+  waiting(tag: string): boolean {
+    return this.waits.some((w) => w.tag === tag);
+  }
+  async advance(ms: number): Promise<void> {
+    const to = this.t + ms;
+    for (;;) {
+      const next = this.waits.reduce<(typeof this.waits)[number] | null>((a, w) => (a === null || w.at < a.at || (w.at === a.at && w.n < a.n) ? w : a), null);
+      if (next === null || next.at > to) break;
+      this.waits = this.waits.filter((w) => w !== next);
+      this.t = Math.max(this.t, next.at);
+      this.onMove?.(this.t);
+      next.wake();
+      await settle();
+    }
+    this.t = Math.max(this.t, to);
+    this.onMove?.(this.t);
+  }
+}
 const MARGIN = 30;
 const configFor = (W: number): Omit<EngineConfig, "role" | "otherKeys"> => ({
   // Above the fee ceiling a base batch every second window, so a dear spell does not empty a short schedule.
@@ -94,6 +179,8 @@ export interface Options {
   readFailures?: boolean;
   /** How often rate-limit spells start, as a scale of their rates (0, never); by default the seed's (rateScale). */
   rateLimits?: number;
+  /** How often hung operator spells start, as a scale of their rate (0, never); by default 1. */
+  hangs?: number;
   /** Set false: a put-back refusal (SPEC 5.1) fails like any other, to show the schedules reach one. */
   excusePutBacks?: boolean;
   /** Steps driven by hand in place of the seeded ones, before the calm spell and the oracle: an interleaving too rare to wait for. */
@@ -189,6 +276,12 @@ export interface Scene {
  * only, lost at a restart; "unread-quiet-when-gone", its alarm said only while a read still shows the batch (both in
  * the same scene). A take-apart without its gates is no control here: with entries
  * bound to every batch a read shows, no schedule reached a pair it would make (the unit tests hold those gates).
+ * The tick loop's own, under a hung operator: "no-deadline", a tick never cut; "swallowed-cut", a cut that ends the
+ * requests but that the tick takes for failed reads and runs on past (its own checks never see it); "tick-overlap",
+ * the next tick started at the cut, before the cut one ended; "step0-skipped", the looks before the reads re-arm the
+ * deadline and send nothing, so the clock's step runs only at a tick's start. A look that does not re-arm the deadline
+ * and a request never given up, only cut, are no controls here: the first only cuts sooner, the second only waits for
+ * the cut, and neither does harm these oracles see (the loop and transport tests pin both).
  */
 export type Control =
   | "none"
@@ -203,7 +296,108 @@ export type Control =
   | "no-clock-cancel"
   | "bare-dropped"
   | "unread-in-memory"
-  | "unread-quiet-when-gone";
+  | "unread-quiet-when-gone"
+  | "no-deadline"
+  | "swallowed-cut"
+  | "tick-overlap"
+  | "step0-skipped";
+
+/**
+ * An operator hung for a spell, one set's own (`who`) or one both sets use: one of the two read operators, or the send
+ * operator. Each of its calls (every one, or each at `share`) answers only at its timeout, or, `never`, not at all
+ * until the tick is cut.
+ */
+export interface Hang {
+  op: "read" | "send";
+  who: SetName | "both";
+  share: number;
+  never: boolean;
+  until: number;
+}
+
+/**
+ * A set's requests with one of its operators hung, as RpcChain meets it. A read operator: the batches, a nonce at a
+ * block and the receipts that free a key need both, so each fails once the hung one is given up; a receipt either may
+ * show comes from the other then. The send operator: a simulation or a pending nonce fails; a send has no answer, and
+ * reached the pool or not (each half the time), the operator shown its payload either way. Each request ends on the
+ * signal it was given, as a request does. Only a tick's requests hang; the start-up's never do.
+ */
+export function hanging(
+  port: ChainPort,
+  chain: FakeChain,
+  offset: number,
+  clock: ModelClock,
+  owner: string,
+  now: { hang: () => Hang | null; tick: () => AbortSignal | null; sendHung: () => void; sendWaited: () => void },
+  draw: () => number,
+  control: Control,
+): ChainPort {
+  const hung = (op: Hang["op"]): Hang | null => {
+    const h = now.tick() ? now.hang() : null;
+    return h && h.op === op && (h.share >= 1 || draw() < h.share) ? h : null;
+  };
+  const wait = async (h: Hang, signal: AbortSignal | undefined): Promise<void> => {
+    stats.hungCalls++;
+    if (h.op === "send") now.sendWaited();
+    const ms = h.never ? Infinity : h.op === "read" ? READ_TIMEOUT_MS : SEND_TIMEOUT_MS;
+    if (control !== "swallowed-cut") return clock.wait(ms, signal, owner);
+    // The control: the cut ends the request, and a catch takes its Stopped for a failed read.
+    return clock.wait(ms, now.tick() ?? undefined, owner).catch(() => {
+      throw new Error("no answer: the request was ended");
+    });
+  };
+  const timedOut = (method: string, ms: number = READ_TIMEOUT_MS) => new RpcError(`${method}: no answer within ${ms} ms`);
+  return {
+    ...port,
+    nonce: async (k, at, signal) => {
+      const h = hung(at === "pending" ? "send" : "read");
+      if (!h) return port.nonce(k, at, signal);
+      await wait(h, signal);
+      throw timedOut("eth_getTransactionCount", h.op === "read" ? READ_TIMEOUT_MS : SEND_TIMEOUT_MS);
+    },
+    posters: async (tag, keys, from, fromBlock, opts) => {
+      const h = hung("read");
+      if (!h) return port.posters(tag, keys, from, fromBlock, opts);
+      await wait(h, opts?.signal);
+      throw new SyncError("rpc", `operator a: no answer within ${READ_TIMEOUT_MS} ms at ${tag}`);
+    },
+    mined: async (hashes, signal) => {
+      const h = hung("read");
+      if (!h) return port.mined(hashes, signal);
+      await wait(h, signal);
+      if (await port.mined(hashes, signal)) return true;
+      throw timedOut("eth_getTransactionReceipt");
+    },
+    landedOwn: async (hashes, signal) => {
+      const h = hung("read");
+      if (!h) return port.landedOwn(hashes, signal);
+      await wait(h, signal);
+      throw timedOut("eth_getTransactionReceipt");
+    },
+    simulate: async (k, call, at, gas, signal) => {
+      const h = hung("send");
+      if (!h) return port.simulate(k, call, at, gas, signal);
+      chain["show"](offset + k, call);
+      await wait(h, signal);
+      throw timedOut("eth_call", SEND_TIMEOUT_MS);
+    },
+    broadcast: async (raw, signal) => {
+      const h = hung("send");
+      if (!h) return port.broadcast(raw, signal);
+      // The tick's every send is as good as lost: a cancel the walk never reached behind it, included.
+      now.sendHung();
+      if (draw() < 0.5) await port.broadcast(raw, signal);
+      else {
+        const tx = chain["byRaw"].get(raw);
+        if (tx?.call) chain["show"](tx.key, tx.call);
+      }
+      await wait(h, signal);
+      return noAnswer(timedOut("eth_sendRawTransaction", SEND_TIMEOUT_MS).message);
+    },
+  };
+}
+
+type EngineClass = new (...a: ConstructorParameters<typeof Engine>) => Engine;
 
 /** The clock's step before it sent its cancels again: a key's journaled cancels go only beside a newly due one. */
 class StepZeroOnce extends Engine {
@@ -442,6 +636,18 @@ export interface Side {
   skipped: boolean;
   /** Its start-up was refused for the rate: it tries again before its next tick, and ticks only once started. */
   starting?: boolean;
+  /** Its program's loop while in a tick (null between ticks), the signal of that tick, and the program's stop. */
+  running: Promise<void> | null;
+  signal: AbortSignal | null;
+  stop: AbortController;
+  /** The tick of it that was cut and has not yet ended (its index), if any. */
+  cutOpen: number | null;
+  /** The clock at its last look at the clock's cancels, while a look is owed within the bound; else null. */
+  owed: number | null;
+  /** In the clock's step now; since the last look, a hung send, and one the clock's step itself sent. */
+  inLook: boolean;
+  sendsHung: boolean;
+  lookSendsHung: boolean;
 }
 
 /**
@@ -463,7 +669,7 @@ export function frontRunExcusedByRoot(chain: FakeChain, x: Refused): boolean {
 
 /**
  * A tick as the schedule ran it: its set, its clock, its place in the chain's event order, and what of its sending
- * the schedule failed (every broadcast, in an outage; or single ones, by key and nonce).
+ * the schedule failed (every broadcast, in an outage or with its send operator hung; or single ones, by key and nonce).
  */
 export interface TickRecord {
   side: SetName;
@@ -516,7 +722,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
   const W = base ? 600 : 120;
   const BASE = configFor(W);
   try {
-    const clock = { t: 1000 * W * 1000 + 1000 };
+    const clock = new ModelClock(1000 * W * 1000 + 1000);
     const chain = new FakeChain(MAIN_KEYS + STANDBY_KEYS, () => clock.t);
     const views = [chain.view(0, MAIN_KEYS), chain.view(MAIN_KEYS, STANDBY_KEYS)] as const;
     const setOf = new Map<string, SetName>([...views[0].addresses.map((a) => [a, "main"] as const), ...views[1].addresses.map((a) => [a, "standby"] as const)]);
@@ -531,8 +737,18 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     // Rate limits draw from a generator of their own, so the rest of a schedule draws as it did without them.
     const limits: RateLimits = { some: 0, all: false, payloads: 0 };
     const rl = prng((seed * 2654435761 + 1) >>> 0);
-    /** The tick running (its index in `ticks`; between two, the index halfway) and what of its sending the schedule failed. */
-    const now = { tick: -0.5, lost: null as Set<string> | null };
+    // Hung operators: spells drawn from a generator of their own too.
+    const hg = prng((seed * 2246822519 + 3) >>> 0);
+    const hangScale = !readsFail ? 0 : (opts.hangs ?? 1);
+    let hang: Hang | null = null;
+    /**
+     * Per set, the tick of it running (its index in `ticks`; between two, the index halfway), its record, and what of
+     * its sending the schedule failed. A tick can wait on a hung request while the other set's run.
+     */
+    const now = new Map<SetName, { tick: number; lost: Set<string> | null; record: TickRecord | null }>([
+      ["main", { tick: -0.5, lost: null, record: null }],
+      ["standby", { tick: -0.5, lost: null, record: null }],
+    ]);
     /** Per set, every sighting of each batch by its reads; and the tick that first signed each payload of ours. */
     const sightings = new Map<SetName, Map<Hex, Sighting[]>>([
       ["main", new Map()],
@@ -558,18 +774,75 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         {
           seen: (root, bytes, tag) => {
             const of = sightings.get(name)!;
-            of.set(root, [...(of.get(root) ?? []), { tick: now.tick, bytes, tag }]);
+            of.set(root, [...(of.get(root) ?? []), { tick: now.get(name)!.tick, bytes, tag }]);
           },
-          refusedSend: (tx) => now.lost?.add(`${tx.key}:${tx.nonce}`),
+          refusedSend: (tx) => now.get(name)!.lost?.add(`${tx.key}:${tx.nonce}`),
           isOwn: (root) => madeBy(root) === name,
         },
         control,
       );
+    const hungFor = (name: SetName) => ({
+      hang: () => (hang !== null && (hang.who === "both" || hang.who === name) ? hang : null),
+      tick: () => bySide.get(name)?.signal ?? null,
+      sendHung: () => {
+        const record = now.get(name)!.record;
+        if (record) record.dropped = true;
+      },
+      sendWaited: () => {
+        stats.hungSends++;
+        const s = bySide.get(name);
+        if (!s) return;
+        s.sendsHung = true;
+        if (s.inLook) {
+          s.lookSendsHung = true;
+          stats.stepZeroHungSends++;
+        }
+      },
+    });
     const [mainPort, standbyPort] = views.map((view, i) => {
       const name = i === 0 ? "main" : "standby";
-      const v = limited(view, name);
-      return watching(control === "refill" ? refilling(v, (id) => handed.has(id), rnd) : control === "never-cancel" ? cancelling(v, (raw) => chain.isCancel(raw)) : v, name);
+      const v = limited(hanging(view, chain, viewOf(name), clock, name, hungFor(name), hg.next, control), name);
+      const port = watching(control === "refill" ? refilling(v, (id) => handed.has(id), rnd) : control === "never-cancel" ? cancelling(v, (raw) => chain.isCancel(raw)) : v, name);
+      return cutWatched(port, name);
     }) as [ChainPort, ChainPort];
+    /** Every request and journal write of a set while a tick of it is cut and not yet ended: a cut tick does none. */
+    const afterCut = (name: SetName, what: string) => {
+      const s = bySide.get(name);
+      if (!s || s.cutOpen === null || cutReported.has(s.cutOpen)) return;
+      cutReported.add(s.cutOpen);
+      problems.push(`seed ${seed}: ${name} ${what} after its tick ${s.cutOpen} was cut, before that tick ended`);
+    };
+    const cutReported = new Set<number>();
+    function cutWatched(port: ChainPort, name: SetName): ChainPort {
+      const ask =
+        <A extends unknown[], R>(what: string, f: (...a: A) => R) =>
+        (...a: A): R => {
+          afterCut(name, `asked the chain (${what})`);
+          return f(...a);
+        };
+      return {
+        ...port,
+        baseFee: ask("baseFee", port.baseFee),
+        nonce: ask("nonce", port.nonce),
+        posters: ask("posters", port.posters),
+        signPost: ask("signPost", port.signPost),
+        signPostFor: ask("signPostFor", port.signPostFor),
+        signCancel: ask("signCancel", port.signCancel),
+        simulate: ask("simulate", port.simulate),
+        broadcast: ask("broadcast", port.broadcast),
+        mined: ask("mined", port.mined),
+        landedOwn: ask("landedOwn", port.landedOwn),
+      };
+    }
+    /** The store's every journal write passes the same check. */
+    const writesWatched = (s: Side) => {
+      const store = s.store as unknown as { write: (rec: unknown) => void };
+      const write = store.write.bind(store);
+      store.write = (rec) => {
+        afterCut(s.name, "wrote its journal");
+        write(rec);
+      };
+    };
     /**
      * Counts the cancels the clock's step signs for a post not itself past its margin (every later post of a key with
      * a due one), and of those the ones not needed: every post of the key from the lowest due one up to it landed by
@@ -584,8 +857,14 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         },
         signPost: (k, root, deadline, seq) => {
           const r = toHex(root) as Hex;
-          if (!frozenIn.has(r)) frozenIn.set(r, now.tick);
+          if (!frozenIn.has(r)) frozenIn.set(r, now.get(name)!.tick);
           return port.signPost(k, root, deadline, seq);
+        },
+        broadcast: (raw, signal) => {
+          // An outage that began while a tick waited on a hung request drops its later sends: each lost, as one alone.
+          const tx = chain["byRaw"].get(raw);
+          if (chain.dropBroadcasts && tx) now.get(name)!.lost?.add(`${tx.key}:${tx.nonce}`);
+          return port.broadcast(raw, signal);
         },
         signCancel: async (k, nonce, fees) => {
           cancelsSent.push({ side: name, key: viewOf(name) + k, nonce, t: clock.t });
@@ -633,7 +912,50 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
                 : control === "no-clock-cancel"
                   ? NoClockCancel
                   : Engine;
-      return new K(store, port, cfg, () => clock.t, rnd);
+      // Every engine tells the schedule when its clock's step runs; the control's looks below that send nothing.
+      const Told = class extends (K as EngineClass) {
+        protected override async clockCancels(report: TickReport, again = false): Promise<void> {
+          const s = bySide.get(name)!;
+          looked(s);
+          s.inLook = true;
+          try {
+            return await super.clockCancels(report, again);
+          } finally {
+            s.inLook = false;
+          }
+        }
+      };
+      const L =
+        control === "step0-skipped"
+          ? class extends Told {
+              protected override async clockCancels(report: TickReport, again = false): Promise<void> {
+                if (!again) return super.clockCancels(report, again);
+              }
+            }
+          : Told;
+      return new L(store, port, cfg, () => clock.t, rnd);
+    };
+    /** A look at the clock's cancels: none owed later than the bound since the last. */
+    const looked = (s: Side) => {
+      lookDue(s, clock.t);
+      Object.assign(s, { owed: clock.t, sendsHung: false, lookSendsHung: false });
+    };
+    const lookLate = new Set<SetName>();
+    /** The time since the set's last look, at `t`: within the bound, and the widest seen. */
+    const lookDue = (s: Side, t: number) => {
+      if (s.owed === null) return;
+      const gap = t - s.owed;
+      stats.lookGap = Math.max(stats.lookGap, gap);
+      if (s.sendsHung) stats.lookGapHungSends = Math.max(stats.lookGapHungSends, gap);
+      if (s.lookSendsHung) stats.lookGapStepZeroHungSends = Math.max(stats.lookGapStepZeroHungSends, gap);
+      if (gap <= LOOK_BOUND_MS || lookLate.has(s.name)) return;
+      lookLate.add(s.name);
+      problems.push(
+        `seed ${seed}: ${s.name} went ${gap / 1000} s without a look at the clock's cancels while a tick of it ran or after one was cut (bound ${LOOK_BOUND_MS / 1000} s)`,
+      );
+    };
+    clock.onMove = (t) => {
+      for (const s of bySide.values()) lookDue(s, t);
     };
     const make = (name: SetName, port: ChainPort, otherKeys: readonly Hex[]): Side => {
       const dir = mkdtempSync(join(tmpdir(), "rp-prop-"));
@@ -641,7 +963,9 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       const extra = control === "stranger-settles" && name === "main" ? [toHex(STRANGER) as Hex] : [];
       const cfg: EngineConfig = { ...BASE, role: name, otherKeys: [...otherKeys, ...extra] };
       const store = Store.open(dir);
-      return { name, port, dir, cfg, store, engine: engineFor(name, store, port, cfg), alive: true, skipped: false };
+      const s: Side = { name, port, dir, cfg, store, engine: engineFor(name, store, port, cfg), alive: true, skipped: false, running: null, signal: null, stop: new AbortController(), cutOpen: null, owed: null, inLook: false, sendsHung: false, lookSendsHung: false };
+      writesWatched(s);
+      return s;
     };
     const main = make("main", mainPort, standbyPort.addresses);
     const standby = make("standby", standbyPort, mainPort.addresses);
@@ -653,9 +977,18 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     const start = Math.floor(clock.t / 1000) + 60;
     const booking = makeBooking(start - 3600, start, TILL_PLACES * (BOOKED + r.int(BOOKED)), TILL) as Booking;
     for (const s of sides) s.store.addBooking(booking, clock.t);
+    /** Stops the set's program wherever it is: a tick in flight is cut, and whatever of it does not end is gone. */
+    const halt = async (s: Side, why: string) => {
+      s.stop.abort(new Stopped(why));
+      await settle();
+      clock.drop(s.name);
+      Object.assign(s, { running: null, signal: null, cutOpen: null, owed: null, inLook: false, stop: new AbortController() });
+    };
     const restart = async (s: Side) => {
+      await halt(s, "restart");
       s.store.close();
       s.store = Store.open(s.dir);
+      writesWatched(s);
       if (control === "unread-in-memory") s.store.unread.clear();
       s.engine = engineFor(s.name, s.store, s.port, s.cfg);
       await startUp(s);
@@ -702,26 +1035,88 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     // which of its broadcasts the schedule made fail (all, in an outage; or one, by key and nonce). The excused
     // refusals are judged from this alone, never from what an engine reports.
     const ticks: TickRecord[] = [];
-    let ticking: TickRecord | null = null;
     /** The share of broadcasts lost one at a time: 1%, half during a long spell. */
     let loseRate = 0.01;
     chain.lose = (tx) => {
       if (!r.chance(loseRate)) return null;
-      ticking?.lost.add(`${tx.key}:${tx.nonce}`);
+      now.get(tx.key < MAIN_KEYS ? "main" : "standby")!.lost?.add(`${tx.key}:${tx.nonce}`);
       stats.lostBroadcasts++;
       return "connection reset";
     };
-    const tick = async (s: Side) => {
-      if (s.starting) await startUp(s);
-      if (s.starting) return;
-      ticking = { side: s.name, t: clock.t, order: chain.nextEvent(), dropped: chain.dropBroadcasts, lost: new Set() };
-      ticks.push(ticking);
-      now.tick = ticks.length - 1;
-      now.lost = ticking.lost;
+    /**
+     * main.ts's loop for a set, on the schedule's clock: a tick at a time under runTick with the deadline as built, the
+     * next only once the last has ended; one that was cut, or took a whole tick, followed at once. The steps stand in
+     * for the pause between ticks, so a set's turn can find its loop still in a tick that waits on a hung request.
+     */
+    const loop = async (s: Side): Promise<void> => {
+      for (;;) {
+        const run = await oneTick(s);
+        if (!s.alive || s.stop.signal.aborted) return;
+        // The control started the next one at the cut.
+        if (control === "tick-overlap" && run.cut) return;
+        if (!run.cut && run.ms < TICK_MS) return;
+        stats.followed++;
+      }
+    };
+    const launch = (s: Side) => {
+      const p: Promise<void> = loop(s).finally(() => {
+        if (s.running === p) s.running = null;
+      });
+      s.running = p;
+    };
+    /** A cut tick that has not ended in time: the program exits, and starts again from its journal at once. */
+    const stuck = (s: Side) => {
+      stats.stuck++;
+      log(`  ${s.name}: a cut tick did not end within ${SETTLE_MS} ms: the program exits and starts again from its journal`);
+      clock.drop(s.name);
+      Object.assign(s, { running: null, signal: null, cutOpen: null });
+      void restart(s).then(() => {
+        if (s.alive && !s.starting && !s.running) launch(s);
+      });
+    };
+    const oneTick = async (s: Side): Promise<TickRun<TickReport>> => {
+      const record: TickRecord = { side: s.name, t: clock.t, order: chain.nextEvent(), dropped: chain.dropBroadcasts, lost: new Set() };
+      ticks.push(record);
+      const index = ticks.length - 1;
+      const at = now.get(s.name)!;
+      Object.assign(at, { tick: index, lost: record.lost, record });
       inStep0.add(s.name);
-      const kept: Evidence = { tick: now.tick, unread: new Set(), alarmed: null };
+      const kept: Evidence = { tick: index, unread: new Set(), alarmed: null };
+      const engine = s.engine;
+      let mine: AbortSignal | null = null;
+      const run = await runTick(
+        (h) => {
+          s.signal = mine = h.signal;
+          h.signal.addEventListener(
+            "abort",
+            () => {
+              s.cutOpen = index;
+              // The control: the next tick started at the cut, the cut one not yet ended.
+              if (control === "tick-overlap" && s.alive && !s.stop.signal.aborted) {
+                stats.followed++;
+                launch(s);
+              }
+            },
+            { once: true },
+          );
+          // The control: the engine never told of the cut, so it runs on.
+          if (control === "swallowed-cut") return engine.tick({ signal: new AbortController().signal, onLook: h.onLook });
+          return engine.tick(h);
+        },
+        s.stop.signal,
+        { deadlineMs: control === "no-deadline" ? Infinity : TICK_DEADLINE_MS, settleMs: SETTLE_MS, onStuck: () => stuck(s), clock },
+      );
+      if (s.cutOpen === index) s.cutOpen = null;
+      if (s.signal === mine) s.signal = null;
+      if (run.cut) stats.cuts += s.stop.signal.aborted ? 0 : 1;
+      else {
+        // Ended in time or not: the look owed is the next tick's, at its start.
+        lookDue(s, clock.t);
+        s.owed = null;
+      }
       try {
-        const rep: TickReport = await s.engine.tick();
+        if (run.error !== undefined) throw run.error;
+        const rep = run.result!;
         const said = control === "unread-quiet-when-gone" && rep.unread.gone === rep.unread.count ? alarms(rep).filter((l) => !l.startsWith("unread:")) : alarms(rep);
         kept.alarmed = said.some((l) => l.startsWith("unread:"));
         if (rep.turn) stats.turns[s.name]++;
@@ -742,16 +1137,35 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       } catch (e) {
         // Judged by what it leads to, not by itself.
         stats.threw++;
-        log(`  ${s.name} tick threw ${(e as Error).message}`);
+        log(`  ${s.name} tick ${index} ${run.cut ? "cut" : "threw"} after ${run.ms} ms: ${(e as Error).message}`);
       } finally {
         // The store on every tick, the alarm only where the tick gave a report.
         kept.unread = new Set(s.store.unread);
         evidence.get(s.name)!.push(kept);
-        ticking = null;
-        now.tick = ticks.length - 0.5;
-        now.lost = null;
+        if (at.tick === index) Object.assign(at, { tick: ticks.length - 0.5, lost: null, record: null });
         inStep0.delete(s.name);
       }
+      return run;
+    };
+    /**
+     * The set's turn: its loop ticks unless it is still in a tick (main.ts awaits it). A tick runs until it ends or
+     * waits on the clock for a hung request, and the schedule goes on meanwhile.
+     */
+    const tick = async (s: Side) => {
+      if (s.running) {
+        stats.busyTurns++;
+        return;
+      }
+      if (s.starting) await startUp(s);
+      if (s.starting) return;
+      launch(s);
+      await settle();
+      if (s.running && !clock.waiting(s.name)) problems.push(`seed ${seed}: ${s.name}'s tick waits on something other than the schedule's clock`);
+    };
+    /** A set killed: its program stopped, a tick in flight cut. */
+    const kill = async (s: Side) => {
+      s.alive = false;
+      await halt(s, "killed");
     };
     const refusedBefore = { n: 0 };
     let outageUntil = 0;
@@ -777,7 +1191,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     };
     if (opts.scene) await opts.scene({ chain, clock, main, standby, limits, tick, restart, hand, ticks: () => ticks.length, frozenIn, madeBy, log });
     else for (let s = 0; s < steps && problems.length === 0; s++) {
-      clock.t += (1 + r.int(4)) * 1000;
+      await clock.advance((1 + r.int(4)) * 1000);
       if (trace) {
         log(`step ${s} t=${clock.t / 1000} head=${chain.latestBlock}@${chain.asOf("latest").block.time} safe=${chain.safeBlock}@${chain.asOf("safe").block.time} pool=${chain.pending()}`);
         for (const x of chain.refused.slice(refusedBefore.n)) log(`  REFUSED ${x.reason} key ${x.key} nonce ${x.nonce} ${short(x.root)} at ${x.time} deadline ${x.deadline}`);
@@ -824,7 +1238,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       // A killed main: no ticks until it comes back, from its journal. A post of its own still pending past its
       // margin then has no one to cancel it.
       if (r.chance(main.alive ? 0.005 : 0.05)) {
-        if (main.alive) main.alive = false;
+        if (main.alive) await kill(main);
         else {
           main.alive = true;
           await restart(main);
@@ -861,6 +1275,19 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
           if (limits.payloads) stats.rateLimitSpells++;
           log(`  payloads rate limited: ${limits.payloads ? `each at ${limits.payloads.toFixed(2)}` : "over"}`);
         }
+      }
+      // An operator hung for a spell, one set's or one both use; a read operator three times in four, else the send
+      // operator: a tick waits on it while the chain moves on and the other set ticks, until the timeout gives the
+      // request up, or the deadline cuts the tick.
+      if (hang !== null && clock.t >= hang.until) {
+        log(`  hung ${hang.op} operator: over`);
+        hang = null;
+      } else if (hang === null && hg.chance(0.01 * hangScale)) {
+        const op = hg.chance(0.75) ? "read" : "send";
+        const who = (["main", "standby", "both"] as const)[hg.int(3)]!;
+        hang = { op, who, share: hg.chance(0.5) ? 1 : 0.3 + 0.5 * hg.next(), never: hg.chance(0.5), until: clock.t + (10 + hg.int(81)) * 1000 };
+        stats.hangSpells++;
+        log(`  hung ${op} operator: ${who}'s, ${hang.share >= 1 ? "every call" : `each call at ${hang.share.toFixed(2)}`} ${hang.never ? "never answered" : "given up at its timeout"}, until ${hang.until / 1000}`);
       }
       // Reads that fail for a spell: an operator with no answer at a tag, or two that disagree.
       if (readsFail && !spell && r.chance(chain.failReads.size ? 0.2 : 0.02)) {
@@ -976,7 +1403,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       }
       // Time passes between a send and the block that may carry it. A third party watching the pool lands first a Post
       // it was shown, given up on, at the key and seq of one just sent.
-      if (r.chance(0.3)) clock.t += r.int(4) * 1000;
+      if (r.chance(0.3)) await clock.advance(r.int(4) * 1000);
       const rivals = spell !== null && spell.postsBackAt > 0 ? [] : chain.rivalPosts();
       if (rivals.length && r.chance(0.5)) {
         const p = rivals[r.int(rivals.length)]!;
@@ -1023,6 +1450,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     chain.censorKeys.clear();
     chain.failReads.clear();
     chain.blind.clear();
+    hang = null;
     for (const tag of ["finalized", "safe", "latest"] as const) delete chain.lag[tag];
     if (!main.alive) {
       main.alive = true;
@@ -1032,12 +1460,13 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     // entries of a backlog).
     let quietFor = 0;
     for (let s = 0; s < 4000 && quietFor < W && problems.length === 0; s++) {
-      clock.t += 2000;
+      await clock.advance(2000);
       for (const side of sides) await tick(side);
       chain.mine();
       if (s % 3 === 2) chain.finalise();
       quietFor = sides.every((x) => x.store.entries.size === 0) ? quietFor + 1 : 0;
     }
+    for (const side of sides) await halt(side, "the schedule's end");
 
     // D10a accepts one refusal: a third party lands our signed post first and our own copy, not yet replaced, is
     // refused BadSeq with the same payload as the batch the third party landed (it shows nothing): the same signed
@@ -1259,6 +1688,26 @@ export const stats = {
   barePayloads: 0,
   /** Long spells started. */
   longSpells: 0,
+  /**
+   * Hung operator spells started; requests that hung; ticks cut; ticks followed at once (cut, or a whole tick long);
+   * turns that found the set's loop still in a tick; cut ticks that did not end in time (the program exits).
+   */
+  hangSpells: 0,
+  hungCalls: 0,
+  cuts: 0,
+  followed: 0,
+  busyTurns: 0,
+  stuck: 0,
+  /** Of the hung requests, sends; and those the clock's step itself sent. */
+  hungSends: 0,
+  stepZeroHungSends: 0,
+  /**
+   * The widest time between two looks of a set at the clock's cancels, as judged (ms): any; any with a hung send in
+   * it; any with a hung send of the clock's step itself in it (it starts at that step's look, so its sends are in it).
+   */
+  lookGap: 0,
+  lookGapHungSends: 0,
+  lookGapStepZeroHungSends: 0,
   /** Cancels the clock's step signed for a post not past its own margin; of those, for a live post nothing doomed. */
   laterCancels: 0,
   laterCancelsUnneeded: 0,

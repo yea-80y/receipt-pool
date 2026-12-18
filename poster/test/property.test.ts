@@ -71,6 +71,11 @@ test(`privacy, turns and no refusal on chain, over ${RUNS} seeded schedules of $
   assert.ok(stats.longSpells > RUNS && stats.requeued > 0 && stats.sharedPairs > 0, s);
   assert.equal(stats.early, 0, "no batch lands in a window before the one it was signed for");
   if ([...byScale.keys()].some((k) => k > 0)) assert.ok(stats.rateLimitSpells > RUNS / 3 && stats.rateLimited > RUNS * 20 && stats.barePayloads > RUNS / 3, s);
+  // Hung operators: ticks cut and followed at once, turns that found a set still in a tick, hung sends (some of them
+  // the clock's step's own); never a cut tick that did not end.
+  assert.ok(stats.hangSpells > RUNS && stats.hungCalls > RUNS * 10 && stats.cuts > RUNS && stats.busyTurns > RUNS, s);
+  assert.ok(stats.hungSends > RUNS && stats.stepZeroHungSends > 0, s);
+  assert.equal(stats.stuck, 0, "every cut tick ended at once");
   t.diagnostic(s);
   t.diagnostic(
     stats.publicPairsBare > 0
@@ -122,6 +127,13 @@ for (const [control, expect] of [
   // The clock's step as it was: each cancel sent once. In a long spell a lost cancel leaves the post to be mined past
   // its deadline.
   ["step0-once", /posts mined refused \(Expired/],
+  // The tick loop's own, under a hung operator. A tick never cut waits on a request that never answers; a cut tick that
+  // runs on asks and writes after its cut; a tick started at the cut runs beside the cut one, which takes its signal
+  // and deadline with it as it ends; looks that send nothing leave the clock's step to the next tick.
+  ["no-deadline", /without a look at the clock's cancels/],
+  ["swallowed-cut", /after its tick \d+ was cut/],
+  ["tick-overlap", /after its tick \d+ was cut|without a look at the clock's cancels/],
+  ["step0-skipped", /without a look at the clock's cancels/],
 ] as const) {
   test(`control ${control}: the oracle catches it`, async (t) => {
     const caught = await firstCatch(control, expect);
