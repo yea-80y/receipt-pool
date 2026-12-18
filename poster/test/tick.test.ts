@@ -1,0 +1,448 @@
+// What a tick does about time: it looks at the clock's cancels between its steps, sends a cancel again when no answer
+// came, says so when none comes at all, asks the keys' questions at once, keeps to one budget of payloads, and takes
+// what a read showed from the journal when the tick that read it never got to act. On the fake chain, behind a port
+// that can be slow, silent or wrong in one call at a time.
+
+import { afterEach, test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { buildBatch, chunkAddress, entryAt, equal, fromHex, toHex, type Bytes } from "../../src/index.ts";
+import { SyncError, type BlockTag } from "../../src/chain/index.ts";
+import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, alarms, type ChainPort, type EngineConfig } from "../src/engine.ts";
+import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
+import { Store } from "../src/store.ts";
+import { FakeChain, TILL, TILLS, posterAddress } from "./fake-chain.ts";
+
+type Hex = `0x${string}`;
+const W = 600;
+const T0 = 1000 * W * 1000 + 1000;
+const OTHER = posterAddress(9);
+const CFG: EngineConfig = { schedule: DEFAULT_SCHEDULE, priorityFeeWei: 1_000_000n, gasLimit: 250_000n, ...SEND_DEFAULTS, marginSeconds: 30, ...ROLE_DEFAULTS, tills: TILLS, otherKeys: [toHex(OTHER) as Hex] };
+const TAGS = ["finalized", "safe", "latest"] as const;
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+type Call = (...args: never[]) => Promise<unknown>;
+/** What a test does around one call of the port: `go` makes the call itself. */
+type Around = (name: string, args: unknown[], go: () => Promise<unknown>) => Promise<unknown>;
+
+/** The fake chain as the engine's port, every call passing through `around`. */
+function port(chain: FakeChain, around: Around): ChainPort {
+  const names = ["baseFee", "nonce", "posters", "signPost", "signPostFor", "signCancel", "simulate", "broadcast", "mined", "landedOwn"] as const;
+  const out: Record<string, unknown> = { keyCount: chain.keyCount, addresses: chain.addresses };
+  for (const name of names) out[name] = (...args: unknown[]) => around(name, args, () => (chain[name] as unknown as Call).apply(chain, args as never[]));
+  return out as unknown as ChainPort;
+}
+
+async function setup(keys = 1, cfg: Partial<EngineConfig> = {}) {
+  const d = mkdtempSync(join(tmpdir(), "rp-tick-"));
+  dirs.push(d);
+  const clock = { t: T0 };
+  const chain = new FakeChain(keys, () => clock.t);
+  const full = { ...CFG, ...cfg };
+  /** Every call the engine makes, by name (a read with its tag), in order. */
+  const calls: string[] = [];
+  const hooks: { around: Around | null } = { around: null };
+  const through = port(chain, (name, args, go) => {
+    calls.push(name === "posters" ? `posters ${String(args[0])}` : name);
+    return hooks.around ? hooks.around(name, args, go) : go();
+  });
+  let store = Store.open(d);
+  let engine = new Engine(store, through, full, () => clock.t);
+  await engine.init();
+  calls.length = 0;
+  return {
+    chain,
+    clock,
+    calls,
+    hooks,
+    advance: (s: number) => (clock.t += s * 1000),
+    at: (w: number, s: number) => (clock.t = ((1000 + w) * W + s) * 1000),
+    /** One tick; returns its report with the calls it made. */
+    tick: async (onLook?: () => void) => {
+      calls.length = 0;
+      const r = await engine.tick(onLook ? { onLook } : {});
+      return { r, calls: [...calls] };
+    },
+    restart: async () => {
+      store.close();
+      store = Store.open(d);
+      engine = new Engine(store, through, full, () => clock.t);
+      await engine.init();
+    },
+    get store() {
+      return store;
+    },
+    get engine() {
+      return engine;
+    },
+  };
+}
+type P = Awaited<ReturnType<typeof setup>>;
+
+const entry = () => new Uint8Array(randomBytes(160));
+const carrying = (e: Bytes) => buildBatch(Array.from({ length: 25 }, (_, k) => (k === 4 ? e : entry())));
+const occurrences = (chain: FakeChain, e: Bytes) =>
+  chain.landed.reduce((n, b) => n + Array.from({ length: 25 }, (_, k) => k).filter((k) => equal(entryAt(b.payload, k), e)).length, 0);
+const until = (calls: string[], name: string) => calls.slice(0, calls.indexOf(name));
+
+/** One entry posted into a pool that mines no post; returns the entry. */
+async function pending(p: P, n = 1): Promise<Bytes[]> {
+  const es = Array.from({ length: n }, entry);
+  for (const e of es) p.store.add(e, TILL, T0);
+  p.chain.censorPosts = true;
+  await p.tick();
+  return es;
+}
+
+test("a tick looks at the clock's cancels at its start, before the safe read, before the latest read and before the upkeep, and tells its caller each time", async () => {
+  const p = await setup(1);
+  p.store.add(entry(), TILL, T0);
+  const order: string[] = [];
+  p.hooks.around = (name, args, go) => (order.push(name === "posters" ? String(args[0]) : name), go());
+  await p.tick(() => order.push("look"));
+  assert.deepEqual(until(order, "nonce"), ["look", "finalized", "look", "safe", "look", "latest", "look", "baseFee"]);
+  assert.equal(order.filter((x) => x === "look").length, 4, "and no more: the sending that follows is the tick's last step");
+});
+
+test("a post that comes due while a read is slow is cancelled at the tick's next look, though every later read fails", async () => {
+  const p = await setup(1);
+  await pending(p);
+  const [x] = p.store.openBatches();
+  p.at(0, 262); // 6 s inside its margin
+  p.hooks.around = async (name, args, go) => {
+    if (name !== "posters") return go();
+    if (args[0] !== "finalized") throw new SyncError("rpc", "operator b: no answer");
+    const got = await go();
+    p.clock.t += 8_000; // the finalised read took 8 s
+    return got;
+  };
+  const { r, calls } = await p.tick();
+  assert.deepEqual(calls, ["posters finalized", "signCancel", "broadcast", "posters safe", "posters latest"]);
+  assert.deepEqual([r.cancelled, p.chain.pooled(0, 0)!.kind], [[x!.root], "cancel"]);
+  // The longest it went without a look, and what it was doing: the loop's alarm reads this.
+  assert.deepEqual(r.stretch, { ms: 8_000, step: "the finalised read" });
+});
+
+test("a later look sends only what is owed: a journaled cancel goes once a tick, and one the operator refused goes again at each look until it is taken", async () => {
+  const p = await setup(1);
+  await pending(p);
+  p.at(0, 270);
+  let refuse = 2;
+  p.hooks.around = async (name, _args, go) => (name === "broadcast" && refuse-- > 0 ? "txpool is full" : go());
+  const first = await p.tick();
+  assert.deepEqual(until(first.calls, "baseFee"), ["signCancel", "broadcast", "posters finalized", "broadcast", "posters safe", "broadcast", "posters latest"], "refused twice, taken at the third look, not sent at the fourth");
+  assert.equal(p.chain.pooled(0, 0)!.kind, "cancel");
+  p.advance(5);
+  const next = await p.tick();
+  assert.deepEqual(until(next.calls, "baseFee"), ["broadcast", "posters finalized", "posters safe", "posters latest"], "the journal's cancel once, at the tick's start");
+});
+
+test("a cancel whose send got no answer is sent once more at once; one the operator answered is not", async () => {
+  for (const [answer, sends] of [["no answer: eth_sendRawTransaction: no answer in 2500 ms", 2], ["replacement transaction underpriced", 1]] as const) {
+    const p = await setup(1);
+    await pending(p);
+    p.at(0, 270);
+    let lost = 1;
+    p.hooks.around = async (name, _args, go) => (name === "broadcast" && lost-- > 0 ? answer : go());
+    const { r, calls } = await p.tick();
+    assert.deepEqual(until(calls, "posters finalized"), ["signCancel", ...Array<string>(sends).fill("broadcast")], answer);
+    assert.equal(alarms(r).some((l) => l.startsWith("cancel not sent")), false, "it was taken in the end: no alarm");
+  }
+});
+
+test("a due cancel the send operator gives no answer for is an alarm of its own on every tick, with how long it has answered nothing", async () => {
+  const p = await setup(2);
+  await pending(p);
+  const [x] = p.store.openBatches();
+  p.at(0, 270);
+  let silent = true;
+  p.hooks.around = async (name, _args, go) => (silent && (name === "broadcast" || name === "simulate") ? (name === "broadcast" ? "no answer: eth_sendRawTransaction: fetch failed" : Promise.reject(new Error("no answer"))) : go());
+  const deadline = x!.attempts[0]!.deadline;
+  const line = (s: number) => `cancel not sent: the send operator gave no answer for the cancel of ${x!.root} (deadline ${deadline}); it has answered no send for ${s} s, and no other operator is asked`;
+  const first = await p.tick();
+  // Twice at each of the four looks, and the upkeep's own try.
+  assert.equal(first.calls.filter((c) => c === "broadcast").length >= 8, true, first.calls.join(" "));
+  assert.deepEqual([first.r.silentCancels, alarms(first.r).filter((l) => l.startsWith("cancel not sent"))], [[{ root: x!.root, deadline }], [line(0)]]);
+  p.advance(5);
+  // With every read failing too, it is still said: the alarm comes from the clock's step alone.
+  for (const tag of TAGS) p.chain.failReads.add(tag);
+  const second = await p.tick();
+  assert.deepEqual(alarms(second.r).filter((l) => l.startsWith("cancel not sent")), [line(5)]);
+  p.chain.failReads.clear();
+  // An answer ends it, a refusal as much as a yes.
+  silent = false;
+  p.advance(5);
+  const third = await p.tick();
+  assert.deepEqual([third.r.silentCancels, third.r.sendSilentSeconds, alarms(third.r).some((l) => l.startsWith("cancel not sent"))], [[], null, false]);
+  assert.equal(p.chain.pooled(0, 0)!.kind, "cancel");
+});
+
+test("the keys' cancels go at once, one key's slow send never holding another's; so do the keys' nonces and receipts, the base fee beside them", async () => {
+  const p = await setup(2);
+  // A post out on each key: the window's batch, then a booked one two seconds on.
+  const start = Math.floor(T0 / 1000) + 2;
+  p.store.addBooking(makeBooking(start - 3600, start, 18 * 12, TILL) as Booking, T0);
+  await pending(p);
+  p.advance(2);
+  await p.tick();
+  assert.deepEqual(p.store.openBatches().map((x) => x.key).sort(), [0, 1]);
+  p.at(0, 270);
+  let flying = 0;
+  const most: Record<string, number> = {};
+  p.hooks.around = async (name, _args, go) => {
+    const kind = name === "broadcast" ? "sends" : name === "nonce" || name === "baseFee" ? "asks" : null;
+    if (kind === null) return go();
+    most[kind] = Math.max(most[kind] ?? 0, ++flying);
+    // Held until every call started in the same turn of the loop is in flight with it.
+    await new Promise((r) => setImmediate(r));
+    flying--;
+    return go();
+  };
+  const { r, calls } = await p.tick();
+  assert.deepEqual(r.cancelled.length, 2, "both were past their margin");
+  assert.deepEqual(until(calls, "posters finalized"), ["signCancel", "signCancel", "broadcast", "broadcast"]);
+  assert.deepEqual(most, { sends: 2, asks: 3 }, "both cancels in flight together; both nonces and the base fee together");
+});
+
+test("a tick asks for one budget of payloads: half for the finalised read, oldest first, then what is left for the safe and the latest, newest first", async () => {
+  const run = async (cfg: Partial<EngineConfig>, asked: Record<BlockTag, number>) => {
+    const p = await setup(1, cfg);
+    const seen: [string, unknown][] = [];
+    p.hooks.around = async (name, args, go) => {
+      if (name !== "posters") return go();
+      const tag = args[0] as BlockTag;
+      seen.push([tag, (args[4] as { payloadBudget?: unknown } | undefined)?.payloadBudget]);
+      return { ...((await go()) as object), payloadsAsked: asked[tag], payloadsLeft: 0 };
+    };
+    await p.tick();
+    return seen;
+  };
+  assert.deepEqual(await run({}, { finalized: 0, safe: 0, latest: 0 }), [
+    ["finalized", { max: 5, first: "oldest" }],
+    ["safe", { max: 5, first: "newest" }],
+    ["latest", { max: 10, first: "newest" }],
+  ]);
+  assert.deepEqual(await run({}, { finalized: 5, safe: 3, latest: 2 }), [
+    ["finalized", { max: 5, first: "oldest" }],
+    ["safe", { max: 3, first: "newest" }],
+    ["latest", { max: 2, first: "newest" }],
+  ]);
+  assert.deepEqual(await run({}, { finalized: 2, safe: 4, latest: 0 }), [
+    ["finalized", { max: 5, first: "oldest" }],
+    ["safe", { max: 4, first: "newest" }],
+    ["latest", { max: 4, first: "newest" }],
+  ]);
+  assert.deepEqual(
+    (await run({ payloadsPerTick: 3 }, { finalized: 2, safe: 1, latest: 0 })).map(([, b]) => (b as { max: number }).max),
+    [2, 1, 0],
+    "a budget from the configuration: the larger half is the finalised read's",
+  );
+});
+
+test("a read shows another batch carrying an entry of our post and the tick ends before its cancel: the next tick's first step cancels from the journal, with no read", async () => {
+  for (const restarted of [false, true]) {
+    const p = await setup(1);
+    const es = await pending(p, 4);
+    const [x] = p.store.openBatches();
+    p.at(0, 100); // far from its margin
+    p.chain.external(carrying(es[0]!), OTHER);
+    // The tick dies as it goes to cancel: the read is in the journal, the cancel is not.
+    p.hooks.around = async (name, _args, go) => (name === "signCancel" ? Promise.reject(new Error("the process stopped here")) : go());
+    await assert.rejects(p.tick(), /the process stopped here/);
+    p.hooks.around = null;
+    assert.deepEqual([x!.elsewhere !== null, x!.attempts[0]!.cancel, p.chain.pooled(0, 0)!.kind], [true, null, "post"]);
+    if (restarted) await p.restart();
+    for (const tag of TAGS) p.chain.failReads.add(tag);
+    p.advance(1);
+    const { r, calls } = await p.tick();
+    assert.deepEqual([calls.slice(0, 2), r.cancelled, p.chain.pooled(0, 0)!.kind], [["signCancel", "broadcast"], [x!.root], "cancel"], `restarted ${restarted}: still ${298 - 101} s before its deadline`);
+    // And it never lands beside the other batch.
+    p.chain.failReads.clear();
+    p.chain.censorPosts = false;
+    p.chain.mine();
+    assert.equal(occurrences(p.chain, es[0]!), 1);
+    assert.deepEqual(p.chain.refused, []);
+    p.store.close();
+  }
+});
+
+test("our post in a block is public and never due a cancel for what another batch carries: only the margin cancels it", async () => {
+  const p = await setup(1);
+  const es = await pending(p, 4);
+  const [x] = p.store.openBatches();
+  p.chain.censorPosts = false;
+  p.chain.mine();
+  p.at(0, 100);
+  p.chain.external(carrying(es[0]!), OTHER);
+  await p.tick();
+  assert.deepEqual([x!.public, x!.elsewhere !== null], [true, true]);
+  p.advance(5);
+  for (const tag of TAGS) p.chain.failReads.add(tag);
+  assert.deepEqual((await p.tick()).r.cancelled, [], "landed first, its bytes public: left as it is");
+});
+
+test("a batch a read shows without its bytes: its root is journaled and alarmed on every tick until its bytes come, though it leaves the chain; nothing is held back for it", async () => {
+  const p = await setup(1);
+  const e = entry();
+  p.store.add(e, TILL, T0);
+  const payload = carrying(e);
+  const root = toHex(chunkAddress(payload)) as Hex;
+  p.chain.hidden.add(root);
+  p.chain.external(payload, OTHER);
+  const unread = (r: { unread: unknown }, line: string | null) => assert.deepEqual([alarms(r as never).find((l) => l.startsWith("unread: ")) ?? null], [line]);
+  const says = (gone: string) => `unread: 1 batch(es) a read showed in a block without their bytes${gone} (first ${root}): an entry one carries could go out in another payload`;
+  const shown = await p.tick();
+  unread(shown.r, says(", 0 of them in no block now"));
+  assert.deepEqual([shown.r.filler, [...p.store.unread]], [true, [root]], "while a read shows it so, filler only; and its root is kept");
+  // The block that held it is replaced: no read shows it now, and nothing but the journal knows it stood there.
+  p.chain.reorg(1);
+  p.advance(2);
+  await p.restart();
+  const gone = await p.tick();
+  unread(gone.r, says(", 1 of them in no block now"));
+  assert.deepEqual([gone.r.filler, gone.r.held], [false, 0], "no hold: a set that never returns must not stop the other");
+  // With no latest read the tick cannot say where it stands, and still says it is there.
+  p.chain.failReads.add("latest");
+  p.advance(2);
+  unread((await p.tick()).r, says(""));
+  p.chain.failReads.clear();
+  // It comes back with its bytes: bound, and the note ends; kept so by the journal.
+  p.chain.hidden.clear();
+  p.chain.external(payload, OTHER);
+  p.advance(2);
+  const back = await p.tick();
+  unread(back.r, null);
+  assert.deepEqual([...p.store.unread], []);
+  await p.restart();
+  assert.deepEqual([...p.store.unread], []);
+});
+
+test("a batch without its bytes is not noted when it is final already, or one of ours; taken in as final, a note ends", async () => {
+  // Final already: it cannot leave the chain, and the finalised read holds everything behind it anyway.
+  const p = await setup(1);
+  const payload = carrying(entry());
+  const root = toHex(chunkAddress(payload)) as Hex;
+  p.chain.hidden.add(root);
+  p.chain.external(payload, OTHER);
+  p.chain.finalise();
+  const fin = await p.tick();
+  assert.deepEqual([[...p.store.unread], fin.r.filler, alarms(fin.r).some((l) => l.startsWith("unread"))], [[], true, false]);
+  // One of ours: the journal has its bytes, whatever the read gives.
+  const q = await setup(1);
+  q.store.add(entry(), TILL, T0);
+  await q.tick();
+  q.chain.mine();
+  q.chain.hidePayloads = true;
+  q.advance(1);
+  await q.tick();
+  assert.deepEqual([[...q.store.unread], q.store.openBatches()[0]!.public], [[], true]);
+  // Noted while unsafe, then final and read with its bytes: taken in, and the note is gone.
+  const s = await setup(1);
+  s.chain.hidden.add(root);
+  s.chain.external(payload, OTHER);
+  await s.tick();
+  assert.deepEqual([...s.store.unread], [root]);
+  s.chain.hidden.clear();
+  s.chain.finalise();
+  s.advance(1);
+  const taken = await s.tick();
+  assert.deepEqual([taken.r.finalised, [...s.store.unread]], [1, []]);
+});
+
+test("a place of a batch of ours, retired and in no block, handed in again: said once, on the next tick; nothing when the batch stands in a block", async () => {
+  for (const stands of [false, true]) {
+    const p = await setup(1);
+    await p.tick(); // nothing queued: filler only
+    const [x] = p.store.openBatches();
+    p.chain.mine();
+    p.advance(1);
+    await p.tick();
+    assert.equal(x!.public, true);
+    if (!stands) {
+      // A reorg drops it; dead at a safe block past its deadline with no entry waiting: retired.
+      p.chain.reorg(1);
+      p.at(0, 305);
+      p.chain.makeSafe();
+      assert.deepEqual((await p.tick()).r.retired, [x!.root]);
+    }
+    assert.equal(p.store.add(entryAt(fromHex(x!.payload), 5), "open", p.clock.t), "duplicate");
+    p.advance(1);
+    const line = `duplicate not kept: an entry handed in is bound to ${x!.root}, a batch of ours retired and in no block; it lands only if the other set posts those bytes`;
+    assert.deepEqual(alarms((await p.tick()).r).filter((l) => l.startsWith("duplicate")), stands ? [] : [line]);
+    p.advance(1);
+    assert.deepEqual(alarms((await p.tick()).r).filter((l) => l.startsWith("duplicate")), [], "once");
+  }
+});
+
+test("the clock's distance from the chain is taken as the latest block was named, not after a slow read: a clock behind is not hidden by it", async () => {
+  const slow = async (clockOff: number, readSeconds: number, age: number | undefined) => {
+    const p = await setup(1);
+    p.advance(60);
+    p.chain.mineEmpty(1);
+    p.chain.heartbeat = false;
+    p.advance(clockOff);
+    p.hooks.around = async (name, args, go) => {
+      if (name !== "posters" || args[0] !== "latest") return go();
+      const got = (await go()) as object;
+      p.clock.t += readSeconds * 1000;
+      return age === undefined ? got : { ...got, headsAgeMs: age * 1000 };
+    };
+    const { r } = await p.tick();
+    return { offset: r.clockOffset, line: alarms(r).find((l) => l.startsWith("clock: ")) ?? null };
+  };
+  // Five seconds behind, and the read's records and payloads took five: the heads were named five seconds ago.
+  const behind = await slow(-5, 5, 5);
+  assert.equal(behind.offset, -5);
+  assert.match(behind.line ?? "", /clock is -5 s from the latest block's time \(alarm past 10 s ahead, 3 s behind\)/);
+  // In step, and a slow read: no alarm for the read's own time.
+  assert.deepEqual(await slow(0, 12, 12), { offset: 0, line: null });
+  // A port that does not say when the heads came is taken at its return, as before.
+  assert.equal((await slow(0, 4, undefined)).offset, 4);
+});
+
+test("a read whose block an operator no longer serves is quiet, as one behind the points is; either is an alarm once its tag has given no read for too long", async () => {
+  for (const kind of ["block-unavailable", "behind-checkpoint"] as const) {
+    const p = await setup(1);
+    await p.tick();
+    let bad: readonly BlockTag[] = ["latest"];
+    let loud = false;
+    p.hooks.around = async (name, args, go) => {
+      if (name !== "posters" || !bad.includes(args[0] as BlockTag)) return go();
+      throw loud ? new SyncError("rpc", "operator b: no answer") : new SyncError(kind as never, `the ${String(args[0])} block gave no answer at its hash`);
+    };
+    const quiet = (r: { behind: BlockTag[]; unavailable: BlockTag[] }) => (kind === "behind-checkpoint" ? r.behind : r.unavailable);
+    p.advance(60);
+    const at60 = await p.tick();
+    assert.deepEqual([quiet(at60.r), at60.r.failed, alarms(at60.r)], [["latest"], [], []], `${kind}: a state, not a failure, and within 60 s no alarm`);
+    p.advance(1);
+    const at61 = await p.tick();
+    assert.deepEqual(alarms(at61.r), [`no latest read for 61 s (alarm past 60 s): ${kind}: the latest block gave no answer at its hash`], kind);
+    // A read that fails outright in between is its own loud line, and does not start the count again.
+    loud = true;
+    p.advance(9);
+    assert.deepEqual(alarms((await p.tick()).r), ["read failed: latest: rpc: operator b: no answer"]);
+    loud = false;
+    p.advance(1);
+    assert.deepEqual((await p.tick()).r.noRead.map((n) => [n.tag, n.seconds]), [["latest", 71]]);
+    // A read that answers ends it.
+    bad = [];
+    p.advance(1);
+    assert.deepEqual(alarms((await p.tick()).r), []);
+    bad = ["latest"];
+    p.advance(60);
+    assert.deepEqual(alarms((await p.tick()).r), [], "counted from the last read that answered");
+    // The finalised tag moves in minutes: its bound is half an hour.
+    bad = ["finalized", "safe"];
+    p.advance(61);
+    assert.deepEqual((await p.tick()).r.noRead.map((n) => n.tag), ["safe"]);
+    p.advance(1740);
+    assert.deepEqual((await p.tick()).r.noRead.map((n) => [n.tag, n.seconds]), [["finalized", 1801], ["safe", 1801]]);
+  }
+});

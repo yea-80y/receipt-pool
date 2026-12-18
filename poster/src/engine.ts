@@ -368,7 +368,7 @@ interface Told {
   settled: Set<Hex>;
 }
 
-const READ_NAMES ={ finalized: "the finalised read", safe: "the safe read", latest: "the latest read" } as const;
+const READ_NAMES = { finalized: "the finalised read", safe: "the safe read", latest: "the latest read" } as const;
 
 export class Engine {
   private lastTick: number | null = null;
