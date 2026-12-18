@@ -17,7 +17,7 @@ import type { BatchRecord } from "../stream.ts";
 import type { Checkpoint } from "../checkpoint.ts";
 import type { SlotOpening } from "../slots.ts";
 import { CALLS, DECODE, AbiError, OWN_FINGERPRINT_SIZE, PAYLOAD_SIZE, POSTED_TOPIC, payloadOfCalldata } from "./abi.ts";
-import { RpcError, batch, batchSettled, data, hex, hexQuantity, quantity, type Call, type Outcome, type Transport } from "./rpc.ts";
+import { RpcError, Stopped, batch, batchSettled, checkSignal, data, hex, hexQuantity, quantity, untilStopped, type Call, type Outcome, type Transport } from "./rpc.ts";
 
 export interface Operator {
   name: string;
@@ -45,13 +45,46 @@ export const STREAM_START: Readonly<StreamPoint> = Object.freeze({ count: 0, acc
 /** Any other place a payload may come from (a mirror by root). What it returns is checked against the root. */
 export type PayloadSource = (index: number, root: Bytes) => Promise<Bytes | null>;
 
-export interface SyncOptions {
+/** What every read takes. */
+export interface Stoppable {
+  /**
+   * Ends the read as soon as it aborts, with a `Stopped` error (never a SyncError): no request is made after it, one in
+   * flight is abandoned, and a source still working is no longer waited for.
+   */
+  signal?: AbortSignal;
+}
+
+export interface SyncOptions extends Stoppable {
   /** Where the records start: the stream's start, or a checkpoint's (count, acc). */
   from?: StreamPoint;
   /** Tried before the operators, in order. */
   payloadSources?: PayloadSource[];
   /** Records per `records` call. */
   recordsPerCall?: number;
+}
+
+/**
+ * The operators and sources of a read under its signal: every request is made with it, none once it has aborted, and
+ * none is waited for after it, whatever the transport or source does with it. Internal.
+ */
+export function stoppable(ops: [Operator, Operator], sources: readonly PayloadSource[], signal: AbortSignal | undefined): { ops: [Operator, Operator]; sources: PayloadSource[] } {
+  if (!signal) return { ops, sources: [...sources] };
+  const op = (o: Operator): Operator => ({
+    ...o,
+    transport: {
+      send: (body, s) => {
+        checkSignal(signal);
+        return untilStopped(o.transport.send(body, s ? AbortSignal.any([s, signal]) : signal), signal);
+      },
+    },
+  });
+  return {
+    ops: [op(ops[0]), op(ops[1])],
+    sources: sources.map((source) => (index, root) => {
+      checkSignal(signal);
+      return untilStopped(source(index, root), signal);
+    }),
+  };
 }
 
 export interface ChainSync extends DoorSync {
@@ -152,6 +185,8 @@ export async function send(op: Operator, calls: Call[]): Promise<unknown[]> {
   try {
     return await batch(op.transport, calls);
   } catch (e) {
+    // A stop is the caller's, never the operator's failure: no other source is tried after it.
+    if (e instanceof Stopped) throw e;
     throw e instanceof RpcError ? e : new RpcError(e instanceof Error ? e.message : String(e));
   }
 }
@@ -161,6 +196,7 @@ async function ask(op: Operator, calls: Call[]): Promise<unknown[]> {
   try {
     return await batch(op.transport, calls);
   } catch (e) {
+    if (e instanceof Stopped) throw e;
     throw new SyncError("rpc", `${op.name}: ${(e as Error).message}`);
   }
 }
@@ -308,20 +344,29 @@ export async function fillPayloads(
   batches: { index: number; root: Bytes; payload: Bytes | null }[],
   recordOf: (index: number) => BatchRecord,
   sources: PayloadSource[],
-): Promise<void> {
+  budget?: PayloadBudget,
+): Promise<{ asked: number; left: number }> {
   for (const source of sources) {
     for (const b of batches) {
       if (b.payload) continue;
       try {
         const p = await source(b.index, b.root);
         if (fits(p, b.root)) b.payload = p;
-      } catch {
+      } catch (e) {
+        if (e instanceof Stopped) throw e;
         // A source that fails is only one source.
       }
     }
   }
+  let ask = batches.filter((b) => !b.payload);
+  let left = 0;
+  if (budget) {
+    ask.sort((x, y) => (budget.first === "newest" ? y.index - x.index : x.index - y.index));
+    left = Math.max(0, ask.length - budget.max);
+    ask = ask.slice(0, budget.max);
+  }
   for (const op of ops) {
-    const open = batches.filter((b) => !b.payload);
+    const open = ask.filter((b) => !b.payload);
     if (open.length === 0) break;
     const found = await payloadsFrom(op, stream, open.map((b) => ({ index: b.index, record: recordOf(b.index) })));
     for (const b of open) {
@@ -329,6 +374,25 @@ export async function fillPayloads(
       if (fits(p, b.root)) b.payload = p;
     }
   }
+  return { asked: ask.length, left };
+}
+
+/**
+ * How many batches' payloads a read may ask of the operators: a long read (after downtime) then takes several ticks
+ * rather than one that never ends. Payloads from the caller's sources (a cache) are not counted.
+ */
+export interface PayloadBudget {
+  /** The most batches asked for (each costs a call or two to each operator asked). */
+  max: number;
+  /** Which batches first: "oldest", the lowest stream index (the default), or "newest". */
+  first?: "oldest" | "newest";
+}
+
+function budgetOk(b: PayloadBudget | undefined): PayloadBudget | undefined {
+  if (b !== undefined && !(Number.isSafeInteger(b.max) && b.max >= 0 && (b.first === undefined || b.first === "oldest" || b.first === "newest"))) {
+    throw new Error("payloadBudget: max a whole number, first \"oldest\" or \"newest\"");
+  }
+  return b;
 }
 
 /** One batch of the whole stream, with its record; payload null when no source gave bytes that fit its root. */
@@ -344,6 +408,9 @@ export interface StreamSync {
   /** Batches from.count .. head.count - 1, their records checked against the head. */
   batches: StreamBatchRecord[];
   latestBlockTimes: [bigint, bigint];
+  /** Batches whose payloads were asked of the operators, and batches left without one by the payload budget. */
+  payloadsAsked: number;
+  payloadsLeft: number;
 }
 
 export interface StreamSyncOptions extends SyncOptions {
@@ -351,6 +418,8 @@ export interface StreamSyncOptions extends SyncOptions {
   blockTag?: BlockTag;
   /** Skip payloads (records only). */
   recordsOnly?: boolean;
+  /** No budget: every payload no source gave is asked for. */
+  payloadBudget?: PayloadBudget;
 }
 
 /**
@@ -364,20 +433,22 @@ export async function syncStream(
   opts: StreamSyncOptions = {},
 ): Promise<StreamSync> {
   const from = opts.from ?? STREAM_START;
-  const ab = await agreedBlock(ops, target.chainId, opts.blockTag ?? "finalized");
-  const [h] = await agreed(ops, [ab.call(target.stream, CALLS.head())], () => "head()");
+  const budget = budgetOk(opts.payloadBudget);
+  const { ops: o, sources } = stoppable(ops, opts.payloadSources ?? [], opts.signal);
+  const ab = await agreedBlock(o, target.chainId, opts.blockTag ?? "finalized");
+  const [h] = await agreed(o, [ab.call(target.stream, CALLS.head())], () => "head()");
   const head = decoded(() => DECODE.head(h!));
-  const records = await recordsToHead(ops, ab.call, target.stream, from, head, opts.recordsPerCall ?? 512);
+  const records = await recordsToHead(o, ab.call, target.stream, from, head, opts.recordsPerCall ?? 512);
   const batches: StreamBatchRecord[] = records.map((r, k) => ({ ...r, index: from.count + k, payload: null }));
-  if (!opts.recordsOnly) {
-    await fillPayloads(ops, target.stream, batches, (i) => records[i - from.count]!, opts.payloadSources ?? []);
-  }
+  const got = opts.recordsOnly ? { asked: 0, left: 0 } : await fillPayloads(o, target.stream, batches, (i) => records[i - from.count]!, sources, budget);
   return {
     block: { number: ab.at.number, hash: ab.at.hash, time: ab.at.time },
     head,
     from: { count: from.count, acc: from.acc },
     batches,
     latestBlockTimes: ab.latest,
+    payloadsAsked: got.asked,
+    payloadsLeft: got.left,
   };
 }
 
@@ -480,9 +551,14 @@ export interface PostersSync {
   /** One per poster asked, in the order asked. */
   posters: PosterSync[];
   latestBlockTimes: [bigint, bigint];
+  /** Batches whose payloads were asked of the operators, and batches left without one by the payload budget. */
+  payloadsAsked: number;
+  payloadsLeft: number;
 }
 
-export interface PostersSyncOptions {
+export interface PostersSyncOptions extends Stoppable {
+  /** No budget: every payload no source gave is asked for. */
+  payloadBudget?: PayloadBudget;
   /** "finalized" (default) for anything that decides a ticket; "safe" for a poster's right to post (BlockTag). */
   blockTag?: BlockTag;
   /** Tried before the operators, in order. */
@@ -631,22 +707,28 @@ export async function syncPosters(
   const fromBlock = opts.fromBlock;
   if (fromBlock !== undefined && (typeof fromBlock !== "bigint" || fromBlock < 0n)) throw new Error("fromBlock must be a block number");
 
+  const budget = budgetOk(opts.payloadBudget);
+  const { ops: o, sources } = stoppable(ops, opts.payloadSources ?? [], opts.signal);
+
   const tag = opts.blockTag ?? "finalized";
-  const ab = await agreedBlock(ops, target.chainId, tag);
+  const ab = await agreedBlock(o, target.chainId, tag);
   if (fromBlock !== undefined && ab.at.number < fromBlock) {
     throw new SyncError("behind-checkpoint", `the ${tag} block both operators show is ${ab.at.number}, the points were read at ${fromBlock}`);
   }
-  const { head, posters: out } = await postersAt(ops, ab.call, target.stream, posters, starts, limits, null);
+  const { head, posters: out } = await postersAt(o, ab.call, target.stream, posters, starts, limits, null);
+  let got = { asked: 0, left: 0 };
   if (!opts.recordsOnly) {
     const all = out.flatMap((s) => s.batches);
     const byIndex = new Map(all.map((b) => [b.index, b]));
-    await fillPayloads(ops, target.stream, all, (i) => byIndex.get(i)!, opts.payloadSources ?? []);
+    got = await fillPayloads(o, target.stream, all, (i) => byIndex.get(i)!, sources, budget);
   }
   return {
     block: { number: ab.at.number, hash: ab.at.hash, time: ab.at.time },
     head,
     posters: out,
     latestBlockTimes: ab.latest,
+    payloadsAsked: got.asked,
+    payloadsLeft: got.left,
   };
 }
 
@@ -713,6 +795,8 @@ export async function syncEvent(
 ): Promise<ChainSync> {
   const from = opts.from ?? STREAM_START;
   const perCall = opts.recordsPerCall ?? 512;
+  const { ops: o, sources } = stoppable(ops, opts.payloadSources ?? [], opts.signal);
+  ops = o;
 
   // (1) + (2)
   const ab = await agreedBlock(ops, target.chainId, "finalized");
@@ -733,7 +817,7 @@ export async function syncEvent(
     const r = records[i - from.count]!;
     batches.push({ index: i, root: r.root, time: r.time, payload: null });
   }
-  await fillPayloads(ops, target.stream, batches, (i) => records[i - from.count]!, opts.payloadSources ?? []);
+  await fillPayloads(ops, target.stream, batches, (i) => records[i - from.count]!, sources);
 
   return {
     event,
@@ -792,7 +876,8 @@ async function payloadsFrom(op: Operator, stream: Bytes, want: Want[]): Promise<
         op.transport,
         part.map((n) => ({ method: "eth_getBlockByNumber", params: [hexQuantity(n), true] })),
       );
-    } catch {
+    } catch (e) {
+      if (e instanceof Stopped) throw e;
       continue;
     }
     part.forEach((n, k) => {
@@ -836,7 +921,8 @@ async function payloadsByLogs(op: Operator, stream: Bytes, want: Want[]): Promis
           ],
         })),
       );
-    } catch {
+    } catch (e) {
+      if (e instanceof Stopped) throw e;
       continue;
     }
     const txs: { want: Want; hash: string }[] = [];
@@ -857,7 +943,8 @@ async function payloadsByLogs(op: Operator, stream: Bytes, want: Want[]): Promis
         op.transport,
         txs.map((t) => ({ method: "eth_getTransactionByHash", params: [t.hash] })),
       );
-    } catch {
+    } catch (e) {
+      if (e instanceof Stopped) throw e;
       continue;
     }
     txs.forEach((t, k) => {

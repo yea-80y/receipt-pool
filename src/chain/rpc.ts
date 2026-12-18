@@ -24,11 +24,18 @@ export class RpcError extends Error {
   readonly code: number | undefined;
   /** Refused for the operator's rate limit: nothing was served, and the same call may be asked again later. */
   readonly rateLimited: boolean;
-  constructor(what: string, opts: { code?: number; rateLimited?: boolean } = {}) {
+  /**
+   * The operator answered the call itself with this error. False when the request got no answer, the answer was
+   * outside the protocol, or the call was refused for the rate limit: then nothing is known of what the call did (a
+   * transaction sent may have reached the operator).
+   */
+  readonly answered: boolean;
+  constructor(what: string, opts: { code?: number; rateLimited?: boolean; answered?: boolean } = {}) {
     super(what);
     this.name = "RpcError";
     this.code = opts.code;
     this.rateLimited = opts.rateLimited ?? (opts.code !== undefined && RATE_LIMIT_CODES.has(opts.code));
+    this.answered = (opts.answered ?? false) && !this.rateLimited;
   }
 }
 
@@ -48,6 +55,41 @@ export class Stopped extends Error {
 export function stoppedBy(signal: AbortSignal): Stopped {
   const r: unknown = signal.reason;
   return r instanceof Stopped ? r : new Stopped(r instanceof Error ? r.message : "stopped");
+}
+
+/** Throws the signal's Stopped once it has aborted. */
+export function checkSignal(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw stoppedBy(signal);
+}
+
+/**
+ * `p`, ended with the signal's Stopped as soon as the signal aborts, whatever `p` then does: for work that cannot be
+ * given the signal itself (a caller's source, a transport that ignores it).
+ */
+export function untilStopped<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return p;
+  if (signal.aborted) {
+    p.catch(() => {});
+    return Promise.reject(stoppedBy(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      p.catch(() => {});
+      reject(stoppedBy(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) reject(stoppedBy(signal));
+        else resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(signal.aborted ? stoppedBy(signal) : e);
+      },
+    );
+  });
 }
 
 export interface Call {
@@ -99,7 +141,7 @@ export async function one(t: Transport, method: string, params: unknown[], signa
 function errorOf(method: string, e: unknown): RpcError {
   const x = (typeof e === "object" && e !== null ? e : {}) as { code?: unknown; message?: unknown };
   const code = typeof x.code === "number" ? x.code : undefined;
-  return new RpcError(`${method}: ${String(x.message ?? "error")}`, code === undefined ? {} : { code });
+  return new RpcError(`${method}: ${String(x.message ?? "error")}`, code === undefined ? { answered: true } : { code, answered: true });
 }
 
 /** Time for pacing and time limits: real by default; a test or a model gives its own. */

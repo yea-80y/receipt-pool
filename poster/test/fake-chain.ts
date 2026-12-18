@@ -471,6 +471,8 @@ export class FakeChain implements ChainPort {
       head: { count: all.length, acc },
       posters,
       latestBlockTimes: [this.head.time, this.head.time],
+      payloadsAsked: 0,
+      payloadsLeft: 0,
     };
   }
 
@@ -505,6 +507,8 @@ export class FakeChain implements ChainPort {
       from,
       batches: all.slice(from.count).map((b, k) => ({ ...b, index: from.count + k, payload: this.hidePayloads ? null : b.payload })),
       latestBlockTimes: [this.head.time, this.head.time],
+      payloadsAsked: 0,
+      payloadsLeft: 0,
     };
   }
 

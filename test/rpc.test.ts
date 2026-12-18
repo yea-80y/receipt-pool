@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Pace, RpcError, Stopped, batch, batchSettled, httpTransport, pacedTransport, type Clock, type Post } from "../src/chain/rpc.ts";
+import { Pace, RpcError, Stopped, batch, batchSettled, checkSignal, httpTransport, pacedTransport, untilStopped, type Clock, type Post } from "../src/chain/rpc.ts";
 
 /** A clock that moves only when nothing else can run: then straight to the next timer. */
 function fakeClock() {
@@ -137,12 +137,39 @@ test("any other failure is not asked again: an error answer is the call's, a fai
   const got = await f.run(batchSettled(pacedTransport(op.post, { clock: f.clock, callsPerSecond: Infinity }), calls(2)));
   assert.equal(op.seen.length, 1);
   assert.equal((got[1] as { error: RpcError }).error.rateLimited, false);
+  // Only an error the operator gave for the call itself says the call was answered (a send then known not taken).
+  assert.equal((got[1] as { error: RpcError }).error.answered, true);
   const down = operator(f.now, () => new TypeError("fetch failed"));
-  await assert.rejects(f.run(batch(pacedTransport(down.post, { clock: f.clock, callsPerSecond: Infinity }), calls(2))), (e) => e instanceof RpcError && /fetch failed/.test(e.message));
+  await assert.rejects(f.run(batch(pacedTransport(down.post, { clock: f.clock, callsPerSecond: Infinity }), calls(2))), (e) => e instanceof RpcError && /fetch failed/.test(e.message) && !e.answered);
   assert.equal(down.seen.length, 1);
   const http = operator(f.now, () => new RpcError("HTTP 503"));
-  await assert.rejects(f.run(batch(pacedTransport(http.post, { clock: f.clock, callsPerSecond: Infinity }), calls(2))), /HTTP 503/);
+  await assert.rejects(f.run(batch(pacedTransport(http.post, { clock: f.clock, callsPerSecond: Infinity }), calls(2))), (e) => e instanceof RpcError && /HTTP 503/.test(e.message) && !e.answered);
   assert.equal(http.seen.length, 1);
+  const busy = operator(f.now, (reqs) => reqs.map(limited));
+  const refused = await f.run(batchSettled(pacedTransport(busy.post, { clock: f.clock, callsPerSecond: Infinity, retries: 0 }), calls(1)));
+  assert.deepEqual([(refused[0] as { error: RpcError }).error.rateLimited, (refused[0] as { error: RpcError }).error.answered], [true, false]);
+  assert.equal(new RpcError("x", { code: -32007, answered: true }).answered, false);
+});
+
+test("untilStopped and checkSignal: the signal's Stopped at once, whatever the work then does", async () => {
+  assert.equal(await untilStopped(Promise.resolve(1), undefined), 1);
+  const ctl = new AbortController();
+  assert.equal(await untilStopped(Promise.resolve(2), ctl.signal), 2);
+  await assert.rejects(untilStopped(Promise.reject(new Error("own")), ctl.signal), /own/);
+  checkSignal(ctl.signal);
+  const cut = new Stopped("cut");
+  const never = untilStopped(new Promise(() => {}), ctl.signal);
+  ctl.abort(cut);
+  await assert.rejects(never, (e) => e === cut);
+  assert.throws(() => checkSignal(ctl.signal), (e) => e === cut);
+  await assert.rejects(untilStopped(Promise.resolve(3), ctl.signal), (e) => e === cut);
+  // Work that ends after the stop is not taken: its value or its own error gives way to the stop.
+  const late = new AbortController();
+  let finish!: (v: number) => void;
+  const p = untilStopped(new Promise<number>((r) => (finish = r)), late.signal);
+  late.abort();
+  finish(4);
+  await assert.rejects(p, (e) => e instanceof Stopped);
 });
 
 test("a batch larger than callsPerBatch goes as several requests, each answered in any order, results in call order", async () => {
