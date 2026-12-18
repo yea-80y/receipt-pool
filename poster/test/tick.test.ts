@@ -12,6 +12,7 @@ import { randomBytes } from "node:crypto";
 import { buildBatch, chunkAddress, entryAt, equal, fromHex, toHex, type Bytes } from "../../src/index.ts";
 import { Stopped, SyncError, type BlockTag } from "../../src/chain/index.ts";
 import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, TickCut, alarms, type ChainPort, type EngineConfig } from "../src/engine.ts";
+import { runTick, type TickHandle } from "../src/loop.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
 import { FakeChain, TILL, TILLS, posterAddress } from "./fake-chain.ts";
@@ -129,6 +130,35 @@ test("a post that comes due while a read is slow is cancelled at the tick's next
   assert.deepEqual([r.cancelled, p.chain.pooled(0, 0)!.kind], [[x!.root], "cancel"]);
   // The longest it went without a look, and what it was doing: the loop's alarm reads this.
   assert.deepEqual(r.stretch, { ms: 8_000, step: "the finalised read" });
+});
+
+test("a look gives the tick its deadline again before it sends its cancels: a cancel due after a read of most of the deadline is sent to its end, not cut half way", async () => {
+  const p = await setup(1);
+  await pending(p);
+  const [x] = p.store.openBatches();
+  p.at(0, 262); // 6 s inside its margin
+  const order: string[] = [];
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  let slow = true;
+  p.hooks.around = async (name, args, go) => {
+    if (name === "posters" && args[0] === "finalized") {
+      const got = await go();
+      await wait(1_200); // most of the 2 s deadline
+      p.clock.t += 8_000; // and the post has come due meanwhile
+      return got;
+    }
+    if (name === "broadcast" && slow) {
+      slow = false;
+      order.push("cancel sent");
+      await wait(1_500); // more than the read left of the deadline, less than a whole one
+    }
+    return go();
+  };
+  const tick = (h: TickHandle) => p.engine.tick({ signal: h.signal, onLook: () => (order.push("look"), h.onLook()) });
+  const run = await runTick(tick, new AbortController().signal, { deadlineMs: 2_000, settleMs: 10_000, onStuck: () => assert.fail("stuck") });
+  assert.deepEqual([run.cut, run.error ?? null], [false, null]);
+  assert.deepEqual(order.slice(0, 3), ["look", "look", "cancel sent"], "told before the cancel goes");
+  assert.deepEqual([run.result!.cancelled, p.chain.pooled(0, 0)!.kind], [[x!.root], "cancel"]);
 });
 
 test("a later look sends only what is owed: a journaled cancel goes once a tick, and one the operator refused goes again at each look until it is taken", async () => {
