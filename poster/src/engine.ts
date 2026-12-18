@@ -11,7 +11,7 @@
 // depends only on the clock, the chain and the timetable: never on the queue.
 
 import { BATCH_ENTRIES, chunkAddress, encodeRecord, entryAt, fromHex, toHex, type Bytes } from "../../src/index.ts";
-import { Stopped, SyncError, foldOwn, type BlockTag, type OwnPoint, type PayloadBudget, type PostersSync, type StreamBatchRecord } from "../../src/chain/index.ts";
+import { Stopped, SyncError, foldOwn, type BlockTag, type OwnPoint, type PayloadBudget, type PostersSync, type StreamBatchRecord, type SyncFailure } from "../../src/chain/index.ts";
 import { checkSignal, untilStopped } from "../../src/chain/rpc.ts";
 import { assemble, checkShares, systemRandom, type Random, type Shares } from "./assemble.ts";
 import { due, slotId, TILL_PLACES, type ScheduleConfig, type Slot } from "./schedule.ts";
@@ -41,10 +41,11 @@ export interface PostCall {
 }
 
 /**
- * A read as the engine takes it: the library's, and how long ago the answers naming its block arrived (absent: just
- * now), so the clock is compared with the chain as of then and a slow read is not taken for a slow clock.
+ * A read as the engine takes it: the library's. Its `headsAgeMs` says how long ago the answers naming its block
+ * arrived (absent: just now), so the clock is compared with the chain as of then and neither a slow read nor a block
+ * agreed earlier in the tick is taken for a slow clock.
  */
-export type PostersRead = PostersSync & { headsAgeMs?: number };
+export type PostersRead = PostersSync;
 
 /** What a read is asked under: the tick's signal, and how many payloads it may ask the operators for. */
 export interface ReadOptions {
@@ -149,7 +150,7 @@ export const CLOCK_BEHIND_ALARM_SECONDS = 3;
 export const PAYLOADS_PER_TICK = 10;
 
 /** Reads that end without a verdict and without an alarm of their own: the next tick asks again. */
-const QUIET_READS: ReadonlyMap<string, "behind" | "unavailable"> = new Map([
+const QUIET_READS: ReadonlyMap<SyncFailure, "behind" | "unavailable"> = new Map([
   ["behind-checkpoint", "behind"],
   ["block-unavailable", "unavailable"],
 ]);

@@ -112,7 +112,8 @@ async function main() {
     spareToTills: c.spareToTills ?? true,
   };
   const chain = new RpcChain(
-    { chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, sendUrl: c.sendUrl, sendPrivate: c.sendPrivate === true, ...(c.rpc ? { rpc: c.rpc } : {}) },
+    // A tick's reads share their blocks for half the freshness window: older, and the tick's sends would be vetoed.
+    { chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, sendUrl: c.sendUrl, sendPrivate: c.sendPrivate === true, ...(c.rpc ? { rpc: c.rpc } : {}), headsHeldMs: cfg.freshnessSeconds * 500 },
     keys,
   );
   const tickSeconds = c.tickSeconds ?? 5;
@@ -170,7 +171,7 @@ async function main() {
   const [ticks, stretches, offsets, delays] = [new Range(), new Range(), new Range(), new Range()];
   let minute = Date.now();
   while (!stop.signal.aborted) {
-    const run = await runTick((h) => engine.tick(h), stop.signal, limits);
+    const run = await runTick((h) => (chain.oneTick(h.signal), engine.tick(h)), stop.signal, limits);
     if (stop.signal.aborted) break;
     const r = run.result;
     if (r) {

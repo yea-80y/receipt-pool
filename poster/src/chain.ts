@@ -6,8 +6,8 @@
 import { keccak256, type Hex } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { chunkAddress, fromHex, keccakString, signPost, toHex, type Bytes, type StreamContext } from "../../src/index.ts";
-import { Pace, RpcError, Stopped, httpTransport, postForCalldata, syncPosters, syncStream, type BlockTag, type Operator, type OwnPoint } from "../../src/chain/index.ts";
-import { batch, quantity, type Transport } from "../../src/chain/rpc.ts";
+import { Pace, RpcError, Stopped, agreedHeads, httpTransport, postForCalldata, syncPosters, syncStream, type AgreedHeads, type BlockTag, type Operator, type OwnPoint } from "../../src/chain/index.ts";
+import { batch, checkSignal, quantity, type Transport } from "../../src/chain/rpc.ts";
 import { noAnswer, type BlockRef, type ChainPort, type Fees, type PostCall, type PostersRead, type ReadOptions } from "./engine.ts";
 import { checkPosterSet, type PosterSetKeys } from "./keys.ts";
 import type { MirrorChain } from "./mirror.ts";
@@ -34,7 +34,15 @@ export interface ChainConfig {
    */
   sendPrivate?: boolean;
   rpc?: RpcLimits;
+  /**
+   * How long one tick's reads go on at the blocks agreed for its first (ms; default HEADS_HELD_MS). At most half the
+   * engine's freshness window: the tick's sends are vetoed once its latest block is older than that window.
+   */
+  headsHeldMs?: number;
 }
+
+/** Half the default freshness window (ms). A read that finds its tick's blocks older asks for new ones. */
+export const HEADS_HELD_MS = 5_000;
 
 /**
  * How hard the poster asks its operators. An operator limits by where calls come from, so one budget is kept per
@@ -116,6 +124,9 @@ export class RpcChain implements ChainPort {
   private readonly ops: [Operator, Operator];
   private readonly send: Transport;
   private readonly cache = new Map<string, Bytes>();
+  private readonly heldMs: number;
+  /** The tick `oneTick` named last: the blocks its reads share, and the ones its latest read was made at. */
+  private tick: { signal: AbortSignal; heads: AgreedHeads | null; latest: AgreedHeads | null } | null = null;
 
   constructor(
     private readonly cfg: ChainConfig,
@@ -123,6 +134,8 @@ export class RpcChain implements ChainPort {
   ) {
     const { poster } = checkPosterSet(keys);
     if (typeof cfg.sendUrl !== "string" || cfg.sendUrl === "") throw new Error("sendUrl: one URL, the operator every transaction goes to");
+    // Not a number, it is never met, and every read asks for its own blocks: the engine refuses that configuration.
+    this.heldMs = cfg.headsHeldMs ?? HEADS_HELD_MS;
     this.posterKeys = keys.poster.map((k) => fromHex(k, 32));
     this.addresses = poster;
     this.posterAddrs = poster.map((a) => fromHex(a, 20));
@@ -147,9 +160,42 @@ export class RpcChain implements ChainPort {
     return r;
   }
 
+  /**
+   * Names the signal of the tick now starting. Its reads share one request to each reading operator for the three
+   * tags' blocks while those are young (`headsHeldMs`), and its base fee is the one of the block its latest read was
+   * made at. A read under any other signal, or under none, asks for its own block as before. Only a tick's own signal
+   * is ever named: the program's stop signal outlives every tick, and nothing would end its turn.
+   */
+  oneTick(signal: AbortSignal): void {
+    this.tick = { signal, heads: null, latest: null };
+  }
+
+  /**
+   * The blocks a tick's read is made at: the ones held, while young and holding a block for the read's tag; else
+   * asked for now. Only an answer is held. A request that fails is this read's failure and leaves what was held as
+   * it was, so the next read asks again.
+   */
+  private async headsFor(tick: NonNullable<RpcChain["tick"]>, tag: BlockTag): Promise<AgreedHeads> {
+    const held = tick.heads;
+    if (held && performance.now() - held.seenAt <= this.heldMs && !held.failed[tag]) return held;
+    const got = await agreedHeads(this.ops, this.cfg.chainId, { signal: tick.signal });
+    tick.heads = got;
+    return got;
+  }
+
+  /**
+   * In a tick whose latest read was made at shared blocks: that block's base fee, which both reading operators showed
+   * with it; one they did not show alike is no base fee. Else the send operator's latest block's.
+   */
   async baseFee(signal?: AbortSignal): Promise<bigint> {
-    const b = (await this.one("eth_getBlockByNumber", ["latest", false], signal)) as { baseFeePerGas?: unknown };
-    return quantity(b.baseFeePerGas, "baseFeePerGas");
+    const at = signal !== undefined && this.tick?.signal === signal ? this.tick.latest : null;
+    if (!at) {
+      const b = (await this.one("eth_getBlockByNumber", ["latest", false], signal)) as { baseFeePerGas?: unknown };
+      return quantity(b.baseFeePerGas, "baseFeePerGas");
+    }
+    checkSignal(signal);
+    if (at.baseFee === null) throw new Error("the reading operators do not show one base fee for the latest block they agreed");
+    return at.baseFee;
   }
 
   /**
@@ -169,6 +215,8 @@ export class RpcChain implements ChainPort {
 
   async posters(tag: BlockTag, keys: readonly Hex[], from: readonly OwnPoint[], fromBlock: bigint | null, opts: ReadOptions = {}): Promise<PostersRead> {
     const cached = async (_i: number, root: Bytes) => this.cache.get(toHex(root)) ?? null;
+    const tick = opts.signal !== undefined && this.tick?.signal === opts.signal ? this.tick : null;
+    const heads = tick ? await this.headsFor(tick, tag) : null;
     const s = await syncPosters(
       this.ops,
       { chainId: this.cfg.chainId, stream: this.ctx.pool },
@@ -180,8 +228,10 @@ export class RpcChain implements ChainPort {
         ...(fromBlock === null ? {} : { fromBlock }),
         ...(opts.signal ? { signal: opts.signal } : {}),
         ...(opts.payloadBudget ? { payloadBudget: opts.payloadBudget } : {}),
+        ...(heads ? { heads } : {}),
       },
     );
+    if (tick && tag === "latest") tick.latest = heads;
     for (const p of s.posters) for (const b of p.batches) if (b.payload) this.cache.set(toHex(b.root), b.payload);
     while (this.cache.size > 4096) this.cache.delete(this.cache.keys().next().value!);
     return s;
