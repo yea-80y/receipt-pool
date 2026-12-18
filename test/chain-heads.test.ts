@@ -103,6 +103,24 @@ test("where the operators name different blocks the lower is taken, and the othe
   assert.deepEqual(TAGS.map((t) => at(g, t)), [10n, 40n, 50n]);
 });
 
+test("a read that asks for its own block: the operator that named the higher one is asked for the lower, and must show it alike", async () => {
+  const fine = { finalized: 10n, safe: 40n, latest: 50n };
+  const target = { chainId: CHAIN, stream: new Uint8Array(20) };
+  const who = [new Uint8Array(20).fill(1)];
+  for (const ahead of [0, 1]) {
+    // The operator ahead holds another block at the lower number than the one the other named.
+    const x = operator("x", { ...fine, safe: 44n, instead: (c) => (tagged(c, "0x28") ? { result: header(40n, " on another fork") } : undefined) });
+    const y = operator("y", fine);
+    const ops: [Operator, Operator] = ahead === 0 ? [x.op, y.op] : [y.op, x.op];
+    await assert.rejects(syncPosters(ops, target, who, [], { blockTag: "safe" }), isSync("operators-disagree", /safe block 40$/));
+    assert.deepEqual([x.asked(), y.asked()], [[["chainId", "safe", "latest"], ["0x28"]], [["chainId", "safe", "latest"]]]);
+    // Showing the same block there, the read goes on to the stream (which these operators do not have).
+    const z = operator("z", { ...fine, safe: 44n });
+    await assert.rejects(syncPosters(ahead === 0 ? [z.op, y.op] : [y.op, z.op], target, who, [], { blockTag: "safe" }), isSync("rpc", /no contract here/));
+    assert.deepEqual(z.requests.slice(0, 2).map((r) => r.length), [3, 1]);
+  }
+});
+
 test("a tag the operators do not agree a block for fails as its own read would, and leaves the other tags' blocks standing", async () => {
   const fine = { finalized: 10n, safe: 40n, latest: 50n };
   const other = (t: string): View["instead"] => (c) => (tagged(c, t) ? { result: header(BigInt(fine[t as BlockTag]), " on another fork") } : undefined);
