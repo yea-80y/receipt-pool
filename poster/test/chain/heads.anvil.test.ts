@@ -245,6 +245,16 @@ test("blocks are held only while young: a read that finds them older asks for ne
   const s = none.tick().signal;
   for (const tag of TAGS) await none.read(tag, s);
   assert.deepEqual(none.x.blocks(), [FIRST, FIRST, FIRST]);
+  // With no time given: five seconds, half the freshness window the engine has when none is given.
+  const usual = await setup();
+  const u = usual.tick().signal;
+  await usual.read("latest", u);
+  await pause(4_000);
+  await usual.read("safe", u);
+  assert.deepEqual(usual.x.blocks(), [FIRST]);
+  await pause(1_100);
+  await usual.read("latest", u);
+  assert.deepEqual(usual.x.blocks(), [FIRST, FIRST]);
 });
 
 test("operators that show the agreed latest block with different base fees give no base fee: an error, and the send operator is not asked instead", async () => {
@@ -262,6 +272,11 @@ test("operators that show the agreed latest block with different base fees give 
   await assert.rejects(p.chain.baseFee(ctl.signal), { name: "Stopped" });
   p.forget();
   await assert.rejects(p.read("latest", ctl.signal), { name: "Stopped" });
+  assert.deepEqual([p.x.requests.length, p.y.requests.length], [0, 0]);
+  // Nor is a stopped tick's first read asked its blocks.
+  const early = p.tick();
+  early.abort(new Error("stop"));
+  await assert.rejects(p.read("finalized", early.signal), { name: "Stopped" });
   assert.deepEqual([p.x.requests.length, p.y.requests.length], [0, 0]);
 });
 
