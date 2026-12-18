@@ -353,6 +353,8 @@ test("mirror mode, the program: 64 batches, then page 0, through a Bee over HTTP
       ],
       dataDir: join(dir, "mirror"),
       tickSeconds: 1,
+      // A local node sets no rate limit (JSON carries no Infinity).
+      rpc: { callsPerSecond: 1000 },
     }),
   );
   const program = spawn(process.execPath, ["--import", "tsx", "src/main.ts", config], { cwd: fileURLToPath(new URL("../..", import.meta.url)) });

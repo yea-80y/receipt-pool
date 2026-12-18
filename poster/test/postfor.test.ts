@@ -317,6 +317,35 @@ test("a broadcast is null when the send operator takes it or already holds it; a
   }
 });
 
+test("pacing per origin: an operator's own calls a second take the place of rpc's; the send operator's calls count in its origin's pace and never wait", async () => {
+  const at = { number: 7n, hash: new Uint8Array(32).fill(3) };
+  const times = { a: [] as number[], b: [] as number[], send: [] as number[] };
+  const counting = (x: number[], result: string) => () => (x.push(performance.now()), { result });
+  const a = await operator(new Map<string, Answer>([["eth_getTransactionCount", counting(times.a, "0x1")], ["eth_sendRawTransaction", counting(times.send, `0x${"00".repeat(32)}`)]]));
+  const b = await operator(new Map<string, Answer>([["eth_getTransactionCount", counting(times.b, "0x1")]]));
+  try {
+    const cfg: ChainConfig = { ...CFG, operators: [{ name: "a", url: a.url, callsPerSecond: 2 }, { name: "b", url: b.url }], sendUrl: a.url, rpc: { callsPerSecond: 1000 } };
+    const chain = new RpcChain(cfg, { poster: POSTER, gas: GAS });
+    for (let k = 0; k < 4; k++) assert.equal(await chain.nonce(1, at), 1);
+    assert.ok(times.a[2]! - times.a[0]! >= 950, `a's third call waits for a second after its first: ${times.a.map((t) => Math.round(t - times.a[0]!))}`);
+    assert.ok(times.a[1]! - times.a[0]! < 300 && times.a[3]! - times.a[2]! < 300, "two a second");
+    assert.ok(times.b[1]! - times.b[0]! < 300, "b keeps rpc's pace");
+    // a's second is full: a transaction to its origin goes at once all the same.
+    const raw = (await chain.signCancel(0, 0, { ...FEES, gas: 21_000n })).raw;
+    const sent = performance.now();
+    assert.equal(await chain.broadcast(raw), null);
+    assert.ok(times.send[0]! - sent < 300, `a send never waits for the pace: ${Math.round(times.send[0]! - sent)} ms`);
+    const keys = { poster: POSTER, gas: GAS };
+    const op = (o: object) => ({ ...CFG, operators: [{ name: "a", url: a.url, ...o }, { name: "b", url: b.url }] }) as ChainConfig;
+    assert.throws(() => new RpcChain(op({ callsPerSecond: 0 }), keys), /operator a: callsPerSecond/);
+    assert.throws(() => new RpcChain(op({ callsPerSecond: 2, callsPerBatch: 3 }), keys), /operator a: callsPerBatch/);
+    assert.throws(() => new RpcChain({ ...CFG, rpc: { callsPerSecond: -1 } }, keys), /rpc.callsPerSecond/);
+  } finally {
+    a.close();
+    b.close();
+  }
+});
+
 test("a poster set's keys pair one to one, and no key is listed twice in either role", () => {
   assert.throws(() => new RpcChain(CFG, { poster: POSTER, gas: [GAS[0]!] }), /one gas key per poster key/);
   assert.throws(() => new RpcChain(CFG, { poster: [], gas: [] }), /at least one poster key/);

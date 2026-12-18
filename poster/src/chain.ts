@@ -13,10 +13,19 @@ import { checkPosterSet, type PosterSetKeys } from "./keys.ts";
 import type { MirrorChain } from "./mirror.ts";
 import type { SignedTx } from "./store.ts";
 
+/** A reading operator; its own limits, when given, take the place of `rpc`'s for its origin. */
+export interface OperatorConfig {
+  name: string;
+  url: string;
+  noLogs?: boolean;
+  callsPerSecond?: number;
+  callsPerBatch?: number;
+}
+
 export interface ChainConfig {
   chainId: bigint;
   stream: Hex;
-  operators: [{ name: string; url: string; noLogs?: boolean }, { name: string; url: string; noLogs?: boolean }];
+  operators: [OperatorConfig, OperatorConfig];
   /** The one operator every transaction goes to (SPEC §9: one operator, never one that shows its pool). */
   sendUrl: string;
   /**
@@ -33,36 +42,59 @@ export interface ChainConfig {
  */
 export interface RpcLimits {
   /**
-   * Most calls to one origin in any one second (default 10 for a poster, 5 for a mirror). Base's public endpoint
-   * answers 25 a second whole: a main, a standby and a mirror on one machine stay at 25.
+   * Most calls to one origin in any one second (default 10 for a poster, 3 for a mirror). Base's public endpoint
+   * answers 25 a second whole. Processes that share one address share that limit, and their pacing windows do not
+   * line up: keep their sum below 25 (a main, a standby and a mirror on one machine: 10 + 10 + 3). In production they
+   * normally run on separate machines.
    */
   callsPerSecond?: number;
   /** Most calls in one request (default: callsPerSecond, at most 10). */
   callsPerBatch?: number;
   /** A read request's limit in ms, its pace wait and rate-limit retries included (default 4,000; mirror 10,000). */
   readTimeoutMs?: number;
-  /** A request to the send operator's limit in ms (default 2,500). Sends never wait for the pace; they count in it. */
+  /**
+   * A request to the send operator's limit in ms (default 2,500). Every call to the send operator counts in its
+   * origin's pace but never waits for it: a cancel must not queue behind reads.
+   */
   sendTimeoutMs?: number;
 }
 
 export const RPC_DEFAULTS = { callsPerSecond: 10, readTimeoutMs: 4_000, sendTimeoutMs: 2_500 } as const;
-export const MIRROR_RPC_DEFAULTS = { callsPerSecond: 5, readTimeoutMs: 10_000 } as const;
+export const MIRROR_RPC_DEFAULTS = { callsPerSecond: 3, readTimeoutMs: 10_000 } as const;
 
-/** A transport factory for one process: one pace per origin. */
-function transports(limits: RpcLimits | undefined, defaults: { callsPerSecond: number; readTimeoutMs: number; sendTimeoutMs?: number }) {
-  const perSecond = limits?.callsPerSecond ?? defaults.callsPerSecond;
-  const perBatch = limits?.callsPerBatch ?? Math.min(10, perSecond);
-  if (!(perSecond > 0)) throw new Error("rpc.callsPerSecond must be above 0");
-  if (!Number.isSafeInteger(perBatch) || perBatch < 1 || perBatch > perSecond) throw new Error("rpc.callsPerBatch must be a whole number from 1 to callsPerSecond");
+const perSecondOk = (v: number, what: string) => {
+  if (!(typeof v === "number" && v > 0)) throw new Error(`${what}: a number of calls above 0`);
+  return v;
+};
+const perBatchOk = (v: number, perSecond: number, what: string) => {
+  if (!Number.isSafeInteger(v) || v < 1 || v > perSecond) throw new Error(`${what}: a whole number from 1 to its callsPerSecond`);
+  return v;
+};
+
+/** A transport factory for one process: one pace per origin, at the lowest calls per second given for it. */
+function transports(limits: RpcLimits | undefined, defaults: { callsPerSecond: number; readTimeoutMs: number; sendTimeoutMs?: number }, operators: readonly OperatorConfig[]) {
+  const perSecond = perSecondOk(limits?.callsPerSecond ?? defaults.callsPerSecond, "rpc.callsPerSecond");
+  const perBatch = perBatchOk(limits?.callsPerBatch ?? Math.min(10, perSecond), perSecond, "rpc.callsPerBatch");
+  const originOf = (url: string) => new URL(url).origin;
+  const own = new Map<string, number>();
+  for (const o of operators) {
+    if (o.callsPerSecond === undefined) continue;
+    const v = perSecondOk(o.callsPerSecond, `operator ${o.name}: callsPerSecond`);
+    own.set(originOf(o.url), Math.min(own.get(originOf(o.url)) ?? Infinity, v));
+  }
   const paces = new Map<string, Pace>();
   const paceFor = (url: string) => {
-    const origin = new URL(url).origin;
+    const origin = originOf(url);
     let p = paces.get(origin);
-    if (!p) paces.set(origin, (p = new Pace(perSecond)));
+    if (!p) paces.set(origin, (p = new Pace(own.get(origin) ?? perSecond)));
     return p;
   };
   return {
-    read: (url: string) => httpTransport(url, { pace: paceFor(url), callsPerBatch: perBatch, timeoutMs: limits?.readTimeoutMs ?? defaults.readTimeoutMs }),
+    read: (o: OperatorConfig) => {
+      const pace = paceFor(o.url);
+      const batch = o.callsPerBatch === undefined ? Math.min(perBatch, pace.callsPerSecond) : perBatchOk(o.callsPerBatch, pace.callsPerSecond, `operator ${o.name}: callsPerBatch`);
+      return httpTransport(o.url, { pace, callsPerBatch: batch, timeoutMs: limits?.readTimeoutMs ?? defaults.readTimeoutMs });
+    },
     send: (url: string) =>
       httpTransport(url, { pace: paceFor(url), passPace: true, callsPerBatch: perBatch, timeoutMs: limits?.sendTimeoutMs ?? defaults.sendTimeoutMs ?? RPC_DEFAULTS.sendTimeoutMs }),
   };
@@ -97,10 +129,10 @@ export class RpcChain implements ChainPort {
     this.gas = keys.gas.map((k) => privateKeyToAccount(k));
     this.keyCount = keys.poster.length;
     this.ctx = { chainId: cfg.chainId, pool: fromHex(cfg.stream, 20) };
-    const t = transports(cfg.rpc, RPC_DEFAULTS);
+    const t = transports(cfg.rpc, RPC_DEFAULTS, cfg.operators);
     this.ops = [
-      { name: cfg.operators[0].name, transport: t.read(cfg.operators[0].url), noLogs: cfg.operators[0].noLogs ?? false },
-      { name: cfg.operators[1].name, transport: t.read(cfg.operators[1].url), noLogs: cfg.operators[1].noLogs ?? false },
+      { name: cfg.operators[0].name, transport: t.read(cfg.operators[0]), noLogs: cfg.operators[0].noLogs ?? false },
+      { name: cfg.operators[1].name, transport: t.read(cfg.operators[1]), noLogs: cfg.operators[1].noLogs ?? false },
     ];
     this.send = t.send(cfg.sendUrl);
   }
@@ -258,10 +290,10 @@ export class RpcChain implements ChainPort {
 
 /** The finalised stream from two operators, for a mirror: no keys, nothing sent. */
 export function finalStream(cfg: Omit<ChainConfig, "sendUrl">): MirrorChain {
-  const t = transports(cfg.rpc, MIRROR_RPC_DEFAULTS);
+  const t = transports(cfg.rpc, MIRROR_RPC_DEFAULTS, cfg.operators);
   const ops: [Operator, Operator] = [
-    { name: cfg.operators[0].name, transport: t.read(cfg.operators[0].url), noLogs: cfg.operators[0].noLogs ?? false },
-    { name: cfg.operators[1].name, transport: t.read(cfg.operators[1].url), noLogs: cfg.operators[1].noLogs ?? false },
+    { name: cfg.operators[0].name, transport: t.read(cfg.operators[0]), noLogs: cfg.operators[0].noLogs ?? false },
+    { name: cfg.operators[1].name, transport: t.read(cfg.operators[1]), noLogs: cfg.operators[1].noLogs ?? false },
   ];
   const stream = Buffer.from(cfg.stream.slice(2), "hex");
   return { stream: (tag, from, opts) => syncStream(ops, { chainId: cfg.chainId, stream }, { blockTag: tag, from, ...opts }) };
