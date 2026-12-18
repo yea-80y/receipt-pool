@@ -1015,11 +1015,10 @@ test("with every read failing past the margin, the clock's step sends the journa
     const post = p.chain.pooledPosts()[0]!;
     for (const tag of ["finalized", "safe", "latest"] as const) p.chain.failReads.add(tag);
     p.at(0, 270);
-    if (how !== "dropped") {
-      let once = true;
-      p.chain.lose = (tx) => (tx.kind === "cancel" && once ? ((once = false), "connection reset") : null);
-    }
+    // Lost on every look of the tick that signs it.
+    if (how !== "dropped") p.chain.lose = (tx) => (tx.kind === "cancel" ? "connection reset" : null);
     assert.equal((await p.engine.tick()).cancelled.length, 1, "the clock's cancel is signed");
+    p.chain.lose = null;
     if (how === "dropped") {
       // A node restart, or an eviction: the cancel is gone and the post (which the sequencer also held) is back.
       p.chain.forget(p.chain.pooled(0, 0)!.hash);
@@ -1384,12 +1383,17 @@ test("the clock's distance from the latest block is an alarm past the lower of (
   for (const s of [11, 14]) {
     const ahead = await offBy(s);
     assert.equal(ahead.r.vetoed, true);
-    assert.match(ahead.line ?? "", new RegExp(`^clock: the machine's clock is ${s} s from the latest block's time \\(alarm past 10 s\\)`));
+    assert.match(ahead.line ?? "", new RegExp(`^clock: the machine's clock is ${s} s from the latest block's time \\(alarm past 10 s ahead, 3 s behind\\)`));
   }
   const behind = await offBy(-11);
   assert.deepEqual([behind.r.clockOffset, behind.r.vetoed], [-11, true]);
   assert.match(behind.line ?? "", /clock is -11 s from/);
-  assert.deepEqual([(await offBy(0)).line, (await offBy(-10)).line], [null, null]);
+  // Behind is the side that costs margin (the clock alone cancels late), so its alarm is close: past 3 s, where
+  // nothing is held yet.
+  const [in3, past3] = [await offBy(-3), await offBy(-4)];
+  assert.deepEqual([(await offBy(0)).line, in3.line], [null, null]);
+  assert.match(past3.line ?? "", /clock is -4 s from the latest block's time \(alarm past 10 s ahead, 3 s behind\)/);
+  assert.equal(past3.r.vetoed, false, "an alarm only: sends go on");
   const roomy = { freshnessSeconds: 20 };
   assert.deepEqual([(await offBy(14, roomy)).line, (await offBy(14, roomy)).r.clockAlarmAt], [null, 14], "a looser veto: (30 - 2) / 2 is the lower");
   assert.match((await offBy(15, roomy)).line ?? "", /alarm past 14 s/);
