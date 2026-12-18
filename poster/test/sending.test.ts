@@ -1633,8 +1633,9 @@ test("a reorg of the unsafe head unlands a post with a later one of its key behi
 test("cancels go highest nonce first and stop at the first broadcast not taken: a lower cancel only once every cancel above it is in the pool", async () => {
   // The higher cancel's request fails once ("connection reset"), or its nonce is already spent ("nonce too low", in
   // the words a public Base Sepolia send operator used, which counts as taken: the cancel below it goes on).
+  // A send with no answer is not taken either, whatever the words of the failure happen to hold.
   const spent = "nonce too low: next nonce 17, tx nonce 16";
-  for (const answer of ["connection reset", spent]) {
+  for (const answer of ["connection reset", "no answer: eth_sendRawTransaction: no answer in 2500 ms", "no answer: eth_sendRawTransaction: 502 from a proxy: nonce too low", spent]) {
     const p = await setup(1);
     p.store.add(entry(), TILL, T0);
     const [item] = book(p.store, T0S + 2n, 1);

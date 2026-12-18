@@ -384,8 +384,18 @@ export class Engine {
   private signal: AbortSignal | undefined;
   private onLook: (() => void) | undefined;
   /** What the tick is doing, for the line a cut tick leaves. */
-  private step = "idle";
+  private stepName = "idle";
+  private stepSince = 0;
   private lookedAt = 0;
+  /** The step that took longest since the last look: a stretch is named by where its time went, not where it ended. */
+  private longest = { ms: 0, step: "" };
+  private get step(): string {
+    return this.stepName;
+  }
+  private set step(name: string) {
+    this.endStep();
+    this.stepName = name;
+  }
   /** Keys whose last walk of cancels this tick ended on one the operator did not take: the next look walks them again. */
   private readonly unsettled = new Set<number>();
   /** Per key, the cancel its last walk this tick got no answer for. */
@@ -528,8 +538,9 @@ export class Engine {
     this.onLook = opts.onLook;
     this.unsettled.clear();
     this.silent.clear();
-    this.step = "the start";
-    this.lookedAt = this.clock();
+    this.lookedAt = this.stepSince = this.clock();
+    this.longest = { ms: 0, step: "" };
+    this.stepName = "the start";
     try {
       await this.run(report);
       this.endStretch(report);
@@ -543,10 +554,18 @@ export class Engine {
     }
   }
 
-  private endStretch(report: TickReport): void {
+  private endStep(): void {
     const now = this.clock();
-    if (now - this.lookedAt >= report.stretch.ms) report.stretch = { ms: now - this.lookedAt, step: this.step };
+    if (now - this.stepSince >= this.longest.ms) this.longest = { ms: now - this.stepSince, step: this.stepName };
+    this.stepSince = now;
+  }
+
+  private endStretch(report: TickReport): void {
+    this.endStep();
+    const now = this.clock();
+    if (now - this.lookedAt >= report.stretch.ms) report.stretch = { ms: now - this.lookedAt, step: this.longest.step };
     this.lookedAt = now;
+    this.longest = { ms: 0, step: "" };
   }
 
   /**
@@ -659,17 +678,23 @@ export class Engine {
 
     // (4) Each key's posts in flight, whatever the turn: what is pending is sent again, raised or cancelled. What
     // every key's upkeep must first be told (the base fee, its nonce at the latest block, its receipts) is asked for
-    // all keys at once, one answer never waiting for another key's; the sending then goes key by key.
+    // all keys at once, one answer never waiting for another key's; the sending then goes key by key. A question
+    // with no answer costs only what needed it: without the base fee nothing can be priced, so nothing more is sent
+    // this tick; without a key's nonce that key is left as it is, and takes no new post.
     await this.look(report, true);
     this.step = "the keys' nonces and receipts";
-    const [fee, ...told] = await all<bigint | Told>([
-      this.net.baseFee(),
+    const [fee, ...told] = await all<bigint | Told | null>([
+      this.net.baseFee().catch((e: unknown) => this.unasked("the base fee", e, report)),
       ...Array.from({ length: this.chain.keyCount }, (_, k) => this.survey(k, lat, latestRoots, safeRoots, report)),
     ]);
+    if (fee === null) return;
     const baseFee = fee as bigint;
     this.step = "the upkeep";
     const lanes: LaneState[] = [];
-    for (let k = 0; k < this.chain.keyCount; k++) lanes.push(await this.upkeep(k, told[k] as Told, lat, latestRoots, fresh, baseFee, report));
+    for (let k = 0; k < this.chain.keyCount; k++) {
+      const known = told[k] as Told | null;
+      lanes.push(known === null ? { free: false, resign: null } : await this.upkeep(k, known, lat, latestRoots, fresh, baseFee, report));
+    }
 
     // (5) The turn (SPEC §9, Turns): the right to post for a window from the safe read (its block time and the main
     // set's batches as of that same block), the time left from the latest. No turn: no new Post this tick, so a
@@ -1066,12 +1091,20 @@ export class Engine {
     return this.lane(k, spent === next, settled);
   }
 
+  /** A question that got no answer: said in the report, and null to whoever asked. A stop is never that. */
+  private unasked(what: string, e: unknown, report: TickReport): null {
+    if (e instanceof Stopped) throw e;
+    report.failed.push(`${what}: ${(e as Error).message}`);
+    return null;
+  }
+
   /**
    * What key k's upkeep is told before it sends: the key's nonce at the latest block, and from its receipts which of
    * its batches are public and which landings are its own. Asked for every key at once; nothing here sends.
    */
-  private async survey(k: number, lat: PostersSync, landedNow: ReadonlyMap<Hex, number>, safeRoots: ReadonlySet<Hex>, report: TickReport): Promise<Told> {
-    const spent = await this.net.nonce(k, lat.block);
+  private async survey(k: number, lat: PostersSync, landedNow: ReadonlyMap<Hex, number>, safeRoots: ReadonlySet<Hex>, report: TickReport): Promise<Told | null> {
+    const spent = await this.net.nonce(k, lat.block).catch((e: unknown) => this.unasked(`the nonce of gas key ${k}`, e, report));
+    if (spent === null) return null;
     const next = this.store.nextNonce(k);
     if (spent > next) throw new Error(`gas key ${k} has sent ${spent} transactions, the journal holds ${next}`);
     const settled = new Set<Hex>();

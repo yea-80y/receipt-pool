@@ -211,6 +211,40 @@ test("the keys' cancels go at once, one key's slow send never holding another's;
   assert.deepEqual(most, { sends: 2, asks: 3 }, "both cancels in flight together; both nonces and the base fee together");
 });
 
+test("a key whose nonce gets no answer is left as it is for the tick, and says so; the other keys go on, and the new post takes one of them", async () => {
+  const p = await setup(2);
+  p.store.add(entry(), TILL, T0);
+  p.hooks.around = async (name, args, go) => (name === "nonce" && args[0] === 0 ? Promise.reject(new Error("eth_getTransactionCount: rate limit exceeded")) : go());
+  const { r } = await p.tick();
+  assert.deepEqual([r.failed, r.posted, p.chain.sent.map((s) => s.key)], [["the nonce of gas key 0: eth_getTransactionCount: rate limit exceeded"], ["w:1000"], [1]]);
+  assert.deepEqual(alarms(r), ["read failed: the nonce of gas key 0: eth_getTransactionCount: rate limit exceeded"]);
+  // The key with a post out and no nonce this tick: nothing of it is sent again, raised or cancelled by the upkeep.
+  p.chain.censorPosts = true;
+  p.hooks.around = async (name, args, go) => (name === "nonce" && args[0] === 1 ? Promise.reject(new Error("no answer")) : go());
+  p.advance(31); // a re-send is due
+  const again = await p.tick();
+  assert.deepEqual([again.r.failed.length, again.calls.includes("broadcast"), again.r.skipped.length], [1, false, 0]);
+  p.hooks.around = null;
+  p.advance(1);
+  assert.equal((await p.tick()).calls.filter((c) => c === "broadcast").length, 1, "its nonce known again: the re-send goes");
+});
+
+test("with no base fee nothing can be priced: the tick sends nothing more and says so, its reads, its cancels and its other alarms all done", async () => {
+  const p = await setup(1);
+  await pending(p);
+  const [x] = p.store.openBatches();
+  p.at(0, 270);
+  p.hooks.around = async (name, _args, go) => (name === "baseFee" ? Promise.reject(new Error("eth_getBlockByNumber: no answer in 2500 ms")) : go());
+  const { r, calls } = await p.tick();
+  assert.deepEqual(r.failed, ["the base fee: eth_getBlockByNumber: no answer in 2500 ms"]);
+  assert.deepEqual([r.cancelled, p.chain.pooled(0, 0)!.kind], [[x!.root], "cancel"], "the clock's cancel went before");
+  assert.deepEqual(calls.slice(calls.indexOf("baseFee")), ["baseFee", "nonce"], "nothing after the questions");
+  assert.equal(typeof r.clockOffset, "number", "the report is whole");
+  // A gas key that has sent what the journal never held is no failed question: the tick still refuses.
+  p.hooks.around = async (name, args, go) => (name === "nonce" && args[1] !== "pending" ? 7 : go());
+  await assert.rejects(p.tick(), /gas key 0 has sent 7 transactions, the journal holds 1/);
+});
+
 test("a tick asks for one budget of payloads: half for the finalised read, oldest first, then what is left for the safe and the latest, newest first", async () => {
   const run = async (cfg: Partial<EngineConfig>, asked: Record<BlockTag, number>) => {
     const p = await setup(1, cfg);
