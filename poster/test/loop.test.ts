@@ -122,6 +122,14 @@ test("the next tick waits for the cut one to end; one still running when its tim
   assert.deepEqual([r.result, r.cut], ["late", true], "what it returned is the caller's to ignore: it was cut");
   await h.clock.advance(60_000);
   assert.equal(h.stuck(), 1);
+  // Cut by its deadline and then stopped too: cut once, by the first, and stuck once.
+  const twice = harness();
+  const never = runTick(() => new Promise<string>(() => {}), twice.stop.signal, twice.limits);
+  void never;
+  await twice.clock.advance(8_500);
+  twice.stop.abort();
+  await twice.clock.advance(60_000);
+  assert.equal(twice.stuck(), 1);
   // One that ends inside its time is not stuck.
   const g = harness();
   const slow = (t: TickHandle) => new Promise<string>((r) => t.signal.addEventListener("abort", () => void g.clock.sleep(1_500, new AbortController().signal).then(() => r("ended")), { once: true }));

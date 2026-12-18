@@ -109,6 +109,12 @@ function start(url: string, cfg: Record<string, unknown>) {
     io,
     dataDir,
     exit,
+    /** Holds the whole program still for `ms`, as a machine that sleeps or a disk that hangs does. */
+    hold: async (ms: number) => {
+      child.kill("SIGSTOP");
+      await new Promise((r) => setTimeout(r, ms));
+      child.kill("SIGCONT");
+    },
     stop: () => {
       stoppedAt = performance.now();
       child.kill("SIGTERM");
@@ -199,6 +205,20 @@ test("a send operator silent at the start is asked again in the same process, wh
   const ended = await q.stop();
   assert.deepEqual([ended.code, existsSync(q.dataDir)], [0, false], q.io.out + q.io.err);
   assert.ok(ended.afterStopMs! < 2_000);
+});
+
+test("a program whose one thread was held past a second says for how long, at the end of the tick that found it", async () => {
+  const op = await operator();
+  const p = start(op.url, { tickSeconds: 0.2, rpc: { callsPerSecond: 1000 } });
+  await until(() => /poster: 1 poster keys/.test(p.io.out), p, "the start");
+  await new Promise((r) => setTimeout(r, 500));
+  assert.doesNotMatch(p.io.out, /thread was held/, "not said of a thread that was not");
+  await p.hold(1_600);
+  const said = / slow: the program's one thread was held for (\d+) ms \(alarm past 1000 ms\): every timer waited, the tick's deadline too; check the disk$/m;
+  await until(() => said.test(p.io.out), p, "the held thread said");
+  const ms = Number(said.exec(p.io.out)![1]);
+  assert.ok(ms >= 1_400 && ms < 5_000, `held ${ms} ms`);
+  assert.equal((await stopped(p)).code, 0);
 });
 
 test("a stop while a question of the start is out ends the program at once, long before the question's own time limit", async () => {
