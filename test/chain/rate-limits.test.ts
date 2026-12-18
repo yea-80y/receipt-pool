@@ -132,3 +132,35 @@ test("an operator that refuses whole requests with HTTP 429 past a count over a 
   assert.deepEqual(missing, [], `payloads missing for batches ${missing.join(" ")} (requests refused: ${x.refused()} + ${y.refused()})`);
   assert.deepEqual(s.batches.map((b) => toHex(b.payload!)), want.map(toHex));
 });
+
+test("a payload call one operator fails is that operator giving nothing for that batch, by logs or by blocks: the other gives it", async () => {
+  const want = await postMany(6);
+  /** An operator that answers each call `fails` picks with an error of its own (no rate limit), the rest as the chain does. */
+  const failing = (fails: (c: Call) => boolean) =>
+    listen(
+      async (body) => {
+        const calls = (Array.isArray(body) ? body : [body]) as Call[];
+        const answers = (await forward(a.url, calls)) as { id: unknown }[];
+        const out = answers.map((r) => {
+          const c = calls.find((q) => q.id === r.id)!;
+          return fails(c) ? { jsonrpc: "2.0", id: r.id, error: { code: -32000, message: `${c.method} is down here` } } : r;
+        });
+        return { status: 200, body: Array.isArray(body) ? out : out[0] };
+      },
+      () => 0,
+    );
+  const cases: [string, (c: Call) => boolean, boolean][] = [
+    ["by logs", (c) => c.method === "eth_getLogs", false],
+    // A block with its transactions: the tag reads ask for blocks too, without them.
+    ["by blocks", (c) => c.method === "eth_getBlockByNumber" && c.params[1] === true, true],
+  ];
+  for (const [what, fails, noLogs] of cases) {
+    const x = await failing(fails);
+    const ops: [Operator, Operator] = [
+      { name: "x", transport: httpTransport(x.url), noLogs },
+      { name: "y", transport: httpTransport(a.url), noLogs },
+    ];
+    const s = await syncStream(ops, { chainId: TEST_CHAIN_ID, stream: TEST_POOL });
+    assert.deepEqual(s.batches.map((b) => toHex(b.payload!)), want.map(toHex), what);
+  }
+});
