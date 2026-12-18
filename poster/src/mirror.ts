@@ -57,10 +57,11 @@ export interface MirrorReport {
   /** The next record page to write: page k holds the records of batches 64k .. 64k + 63. */
   page: number;
   /**
-   * The finalised block both operators show is below the one the mirror's points were read at: an operator lags (a
-   * load-balanced backend's finalised block can step back). Nothing was read past it; the mirror waits, no alarm.
+   * Why this tick's read gave nothing, when it is only waiting (no alarm): "behind", the finalised block both
+   * operators show is below the one the mirror's points were read at (a load-balanced backend's finalised block can
+   * step back); "block-unavailable", an operator could not find the block the read was made at. Else null.
    */
-  behind: boolean;
+  noRead: "behind" | "block-unavailable" | null;
 }
 
 export class MirrorError extends Error {
@@ -114,13 +115,14 @@ export class Mirror {
   }
 
   async tick(): Promise<MirrorReport> {
-    const behind = (paged: number): MirrorReport => ({ stored: 0, count: this.point.count, head: this.point.count, waitingFor: null, paged, page: this.pagePoint.count / RECORDS_PER_PAGE, behind: true });
+    const waiting = (paged: number, noRead: MirrorReport["noRead"]): MirrorReport => ({ stored: 0, count: this.point.count, head: this.point.count, waitingFor: null, paged, page: this.pagePoint.count / RECORDS_PER_PAGE, noRead });
     // Pages first, from batches already stored: a page that is due never waits behind a batch not storable yet.
     let paged: number;
     try {
       paged = await this.writePages();
     } catch (e) {
-      if (isBehind(e)) return behind(0);
+      const on = waitingOn(e);
+      if (on) return waiting(0, on);
       throw e;
     }
     let s: StreamSync;
@@ -128,7 +130,8 @@ export class Mirror {
       // Payloads only for the batches this tick can store: a long catch-up asks for each once, as it gets to it.
       s = await this.chain.stream("finalized", this.point, { ...this.since(), payloadBudget: { max: this.cfg.maxPerTick } });
     } catch (e) {
-      if (isBehind(e)) return behind(paged);
+      const on = waitingOn(e);
+      if (on) return waiting(paged, on);
       throw e;
     }
     let stored = 0;
@@ -146,7 +149,7 @@ export class Mirror {
       this.save({ count: b.index + 1, acc: accNext(this.point.acc, b) }, this.pagePoint, s.block.number);
       stored++;
     }
-    return { stored, count: this.point.count, head: s.head.count, waitingFor, paged, page: this.pagePoint.count / RECORDS_PER_PAGE, behind: false };
+    return { stored, count: this.point.count, head: s.head.count, waitingFor, paged, page: this.pagePoint.count / RECORDS_PER_PAGE, noRead: null };
   }
 
   /** The block the points were read at, for a read to compare its own with. */
@@ -214,8 +217,10 @@ export class Mirror {
   }
 }
 
-function isBehind(e: unknown): boolean {
-  return e instanceof SyncError && e.kind === "behind-checkpoint";
+/** A read that gave nothing only because an operator lags: what it waits on, or null for any other failure. */
+function waitingOn(e: unknown): MirrorReport["noRead"] {
+  if (!(e instanceof SyncError)) return null;
+  return e.kind === "behind-checkpoint" ? "behind" : e.kind === "block-unavailable" ? "block-unavailable" : null;
 }
 
 /** A Bee over HTTP. The batch id is the mirror's own postage batch; the address check is the caller's. */

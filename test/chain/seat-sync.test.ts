@@ -1464,3 +1464,37 @@ test("resume: operators whose finalised block is below the checkpoint's are behi
   door.view = d2.view;
   assert.equal(door.scan(qr(ev, 14, K.holderC), t2).reason, "on-chain");
 });
+
+test("seat sales: an operator that cannot find the read's block is passed over; both, block-unavailable; another failure is shown instead", async () => {
+  const { ev, sales } = await standardSales();
+  /** An operator whose answers to `sig` say the read's block was not found, as a lagging public backend's do. */
+  const notFound = (sig: string): Transport => {
+    const inner = httpTransport(a.url, LOCAL);
+    return {
+      async send(body, signal) {
+        const reqs = body as Req[];
+        const real = (await inner.send(body, signal)) as { id: number }[];
+        return real.map((res) => {
+          const r = reqs.find((q) => q.id === res.id)!;
+          return isCall(r, sig) ? { jsonrpc: "2.0", id: res.id, error: { code: -32000, message: "block not found: canonical hash 0x01" } } : res;
+        });
+      },
+    };
+  };
+  for (const sig of ["events(bytes32)", "soldBlocks(bytes32,uint32,uint32)"]) {
+    for (const which of [0, 1]) {
+      const r = await syncSeatSales(which === 0 ? ops(notFound(sig)) : ops(undefined, notFound(sig)), target(ev));
+      assert.deepEqual(r.sales, sales, `${sig} at operator ${which}`);
+    }
+    await fails(syncSeatSales(ops(notFound(sig), notFound(sig)), target(ev)), "block-unavailable", "block not found");
+  }
+  // The other gives no logs and there is no source, or its logs do not prove: that failure is the read's.
+  await fails(syncSeatSales(ops(notFound("events(bytes32)"), undefined, [false, true]), target(ev)), "sales-not-proven", "gives no logs");
+  const noLogs = lie((req, result) => (req.method === "eth_getLogs" ? [] : result));
+  for (const order of [0, 1]) {
+    const pair = order === 0 ? ops(notFound("events(bytes32)"), noLogs) : ops(noLogs, notFound("events(bytes32)"));
+    await fails(syncSeatSales(pair, target(ev)), "sales-not-proven");
+  }
+  // The book's head, asked of both alike: one not finding the block is the read's block-unavailable.
+  await fails(syncSeatSales(ops(notFound("headOf(bytes32)")), target(ev)), "block-unavailable");
+});

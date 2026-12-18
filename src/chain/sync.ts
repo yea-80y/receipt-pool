@@ -17,7 +17,7 @@ import type { BatchRecord } from "../stream.ts";
 import type { Checkpoint } from "../checkpoint.ts";
 import type { SlotOpening } from "../slots.ts";
 import { CALLS, DECODE, AbiError, OWN_FINGERPRINT_SIZE, PAYLOAD_SIZE, POSTED_TOPIC, payloadOfCalldata } from "./abi.ts";
-import { RpcError, Stopped, batch, batchSettled, checkSignal, data, hex, hexQuantity, quantity, untilStopped, type Call, type Outcome, type Transport } from "./rpc.ts";
+import { RpcError, Stopped, batchSettled, checkSignal, data, hex, hexQuantity, quantity, untilStopped, type Call, type Outcome, type Transport } from "./rpc.ts";
 
 export interface Operator {
   name: string;
@@ -147,7 +147,14 @@ export type SyncFailure =
    * sync takes the lower). Nothing was read and nothing contradicts the checkpoint: not an alarm. Keep the view and
    * the checkpoint, and try again later.
    */
-  | "behind-checkpoint";
+  | "behind-checkpoint"
+  /**
+   * An operator's own answer to a call pinned to the read's block by hash said it could not find that block, and no
+   * operator gave what was asked: its backend may lag the one that showed the block, or the block may no longer be
+   * canonical. Nothing is concluded from the read: not that a record or batch does not exist, nor that the chain
+   * contradicts anything. Never in place of another failure of the same read. Try again later.
+   */
+  | "block-unavailable";
 
 export class SyncError extends Error {
   constructor(
@@ -183,7 +190,7 @@ function block(v: unknown, what: string): Block {
  */
 export async function send(op: Operator, calls: Call[]): Promise<unknown[]> {
   try {
-    return await batch(op.transport, calls);
+    return await batchOf(op.transport, calls);
   } catch (e) {
     // A stop is the caller's, never the operator's failure: no other source is tried after it.
     if (e instanceof Stopped) throw e;
@@ -191,19 +198,70 @@ export async function send(op: Operator, calls: Call[]): Promise<unknown[]> {
   }
 }
 
+/**
+ * The operator's own answer to a call pinned to the read's block by hash said it could not find that block: its
+ * backend may lag the one that showed the block, or the block may no longer be canonical (an operator need not say
+ * which). An RpcError, so a read that falls back to the other operator still does. Internal.
+ */
+export class BlockUnavailable extends RpcError {
+  constructor(e: RpcError) {
+    super(e.message, { ...(e.code === undefined ? {} : { code: e.code }), answered: true });
+    this.name = "BlockUnavailable";
+  }
+}
+
+/** The calls' results, or the first failed call's error, as `batch` gives it; a block not found is BlockUnavailable. */
+async function batchOf(t: Transport, calls: Call[]): Promise<unknown[]> {
+  const got = await batchSettled(t, calls);
+  const k = got.findIndex((o) => !o.ok);
+  if (k < 0) return got.map((o) => (o as { result: unknown }).result);
+  const e = (got[k] as { error: RpcError }).error;
+  throw e.answered && pinnedByHash(calls[k]!) && /block not found/i.test(e.message) ? new BlockUnavailable(e) : e;
+}
+
+/** A call made at a block named by its hash (EIP-1898), as every call at an agreed block is. */
+function pinnedByHash(c: Call): boolean {
+  const at = c.method === "eth_call" ? c.params[1] : undefined;
+  return typeof at === "object" && at !== null && "blockHash" in at;
+}
+
 /** Runs one batch of calls on an operator; any failure of that operator is an "rpc" sync failure. */
 async function ask(op: Operator, calls: Call[]): Promise<unknown[]> {
   try {
-    return await batch(op.transport, calls);
+    return await batchOf(op.transport, calls);
   } catch (e) {
     if (e instanceof Stopped) throw e;
+    if (e instanceof BlockUnavailable) throw new SyncError("block-unavailable", `${op.name}: ${e.message}`);
     throw new SyncError("rpc", `${op.name}: ${(e as Error).message}`);
   }
 }
 
-/** Asks both operators the same calls; returns each answer's bytes once they agree byte for byte. Internal. */
+const isUnavailable = (e: unknown) => e instanceof SyncError && e.kind === "block-unavailable";
+
+/**
+ * Asks both operators the same calls; returns each answer's bytes once they agree byte for byte. A failure is thrown
+ * as it comes, except an operator not finding the block: then the other's answer decides, since a failure of its own
+ * is the one to show. Internal.
+ */
 export async function agreed(ops: [Operator, Operator], calls: Call[], what: (k: number) => string): Promise<Bytes[]> {
-  const [a, b] = await Promise.all(ops.map((op) => ask(op, calls)));
+  const [a, b] = await new Promise<unknown[][]>((resolve, reject) => {
+    const got: unknown[][] = [];
+    let unavailable: unknown = null;
+    let settled = 0;
+    ops.forEach((op, k) =>
+      ask(op, calls).then(
+        (v) => {
+          got[k] = v;
+          if (++settled === 2) (unavailable === null ? resolve(got) : reject(unavailable));
+        },
+        (e: unknown) => {
+          if (!isUnavailable(e)) return reject(e);
+          unavailable ??= e;
+          if (++settled === 2) reject(unavailable);
+        },
+      ),
+    );
+  });
   return calls.map((_, k) => {
     let x: Bytes, y: Bytes;
     try {
@@ -316,6 +374,7 @@ async function recordsToHead(
   if (head.count < from.count) {
     throw new SyncError("head-below-checkpoint", `the stream shows ${head.count} batches, the checkpoint read ${from.count}`);
   }
+  let unavailable = 0;
   for (const op of ops) {
     try {
       const got: BatchRecord[] = [];
@@ -329,8 +388,10 @@ async function recordsToHead(
       if (verifyRecordsFrom(from, got, head)) return got;
     } catch (e) {
       if (!(e instanceof RpcError || e instanceof AbiError)) throw e;
+      if (e instanceof BlockUnavailable) unavailable++;
     }
   }
+  if (unavailable === ops.length) throw new SyncError("block-unavailable", "no operator could find the read's block for the records");
   throw new SyncError(
     "records-do-not-reach-head",
     from.count === 0 ? "no operator gave records that reach the head" : "the checkpoint does not continue to the head",
@@ -644,12 +705,16 @@ async function ownRecordsToHead(
       failures.push(new SyncError("own-records-do-not-reach-head", `${op.name}: the records do not fold to the poster's fingerprint`));
     } catch (e) {
       if (e instanceof SyncError) failures.push(new SyncError(e.kind, `${op.name}: ${e.message.slice(e.kind.length + 2)}`));
+      else if (e instanceof BlockUnavailable) failures.push(new SyncError("block-unavailable", `${op.name}: ${e.message}`));
       else if (e instanceof RpcError || e instanceof AbiError) failures.push(new SyncError("own-records-do-not-reach-head", `${op.name}: ${e.message}`));
       else throw e;
     }
   }
   const lie = failures.find((f) => f.kind === "own-record-out-of-place");
   if (lie) throw lie;
+  if (failures.every(isUnavailable)) {
+    throw new SyncError("block-unavailable", `poster ${toHex(poster)}: no operator could find the read's block for its records`);
+  }
   throw new SyncError(
     "own-records-do-not-reach-head",
     `poster ${toHex(poster)}: ${from.count === 0 ? "no operator gave records that reach its head" : "its checkpoint does not continue to its head"}`,

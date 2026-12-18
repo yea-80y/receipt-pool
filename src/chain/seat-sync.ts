@@ -24,6 +24,7 @@ import { AbiError, CALLS, DECODE } from "./abi.ts";
 import { RpcError, Stopped, checkSignal, data, hex, hexQuantity, quantity, untilStopped } from "./rpc.ts";
 import { SEAT_CALLS, SEAT_DECODE, SOLD_TOPIC, SalesProofError, blocksOfSales, salesFromLogs, type SoldLogAt, type SoldSeat } from "./seat-abi.ts";
 import {
+  BlockUnavailable,
   OWN_START,
   SyncError,
   agreed,
@@ -238,6 +239,7 @@ async function salesAt(
 
   const failures: string[] = [];
   const triedBlocks: bigint[][] = [];
+  let unavailable = 0;
   for (const op of ops) {
     // An operator that gives no logs is still asked where the sales are when a caller's source may give the logs.
     if (op.noLogs && limits.sources.length === 0) {
@@ -248,6 +250,7 @@ async function salesAt(
     try {
       blocks = await blocksFrom(op, ab, book, eventKey, from.count, limits);
     } catch (e) {
+      if (e instanceof BlockUnavailable) unavailable++;
       failures.push(`${op.name}: ${reason(e)}`);
       continue;
     }
@@ -272,6 +275,8 @@ async function salesAt(
       failures.push(`${op.name}: ${reason(e)}`);
     }
   }
+  // Every operator failed only at finding the read's block: nothing about the sales was learnt from either.
+  if (unavailable === ops.length) throw new SyncError("block-unavailable", `event ${toHex(eventKey)}: ${failures.join("; ")}`);
   throw new SyncError("sales-not-proven", `event ${toHex(eventKey)}: ${failures.join("; ")}`);
 }
 
