@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -29,6 +30,8 @@ async function operator() {
     silentFor: 0,
     /** Reads of the stream (anything but the start's questions) get no answer at all. */
     hangReads: false,
+    /** The gas keys' nonces get no answer at all. */
+    hangNonces: false,
     /** Every answer waits this long. */
     delayMs: 0,
   };
@@ -43,6 +46,7 @@ async function operator() {
       if (state.silentFor > 0) return void state.silentFor--;
       const start = list.every((m) => m.method.startsWith("txpool_") || m.method === "eth_getTransactionCount");
       if (state.hangReads && !start) return;
+      if (state.hangNonces && list.some((m) => m.method === "eth_getTransactionCount")) return;
       const out = list.map((m) =>
         m.method === "eth_getTransactionCount" ? { jsonrpc: "2.0", id: m.id, result: "0x0" } : { jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } },
       );
@@ -113,6 +117,22 @@ function start(url: string, cfg: Record<string, unknown>) {
   };
 }
 
+/** Stops the program and waits for its end; fails when it is still running `ms` later. */
+async function stopped(p: ReturnType<typeof start>, ms = 6_000) {
+  const ended = await Promise.race([p.stop(), new Promise<null>((r) => setTimeout(() => r(null), ms).unref())]);
+  if (ended === null) assert.fail(`still running ${ms} ms after the stop:\n${p.io.out}\n${p.io.err}`);
+  return ended;
+}
+
+/** A port nothing listens on. */
+async function freePort(): Promise<number> {
+  const s = createServer();
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  const a = s.address();
+  await new Promise((r) => s.close(r));
+  return typeof a === "object" && a ? a.port : 0;
+}
+
 /** Waits until `seen` holds, or fails with what the program printed. */
 async function until(seen: () => boolean, p: { io: { out: string; err: string } }, what: string, ms = 20_000): Promise<void> {
   const began = performance.now();
@@ -179,6 +199,59 @@ test("a send operator silent at the start is asked again in the same process, wh
   const ended = await q.stop();
   assert.deepEqual([ended.code, existsSync(q.dataDir)], [0, false], q.io.out + q.io.err);
   assert.ok(ended.afterStopMs! < 2_000);
+});
+
+test("a stop while a question of the start is out ends the program at once, long before the question's own time limit", async () => {
+  // A send limit of 20 s (and a margin that allows it): only the stop can end these inside the test.
+  const slow = { tickSeconds: 0.2, marginSeconds: 90, rpc: { callsPerSecond: 1000, sendTimeoutMs: 20_000 } };
+  // The check of the send operator, unanswered.
+  const silent = await operator();
+  silent.state.silentFor = Infinity;
+  const p = start(silent.url, slow);
+  await until(() => silent.asked.length > 0, p, "the start's first question");
+  await new Promise((r) => setTimeout(r, 100));
+  const first = await stopped(p);
+  assert.deepEqual([first.code, existsSync(p.dataDir)], [0, false], p.io.out + p.io.err);
+  assert.ok(first.afterStopMs! < 2_000, `ended ${Math.round(first.afterStopMs!)} ms after the stop`);
+  // The check answered, the gas keys' nonces not.
+  const half = await operator();
+  half.state.hangNonces = true;
+  const q = start(half.url, slow);
+  await until(() => half.asked.includes("eth_getTransactionCount"), q, "the nonces asked");
+  await new Promise((r) => setTimeout(r, 100));
+  const second = await stopped(q);
+  assert.equal(second.code, 0, q.io.out + q.io.err);
+  assert.ok(second.afterStopMs! < 2_000, `ended ${Math.round(second.afterStopMs!)} ms after the stop`);
+  assert.doesNotMatch(q.io.out, /poster: 1 poster keys/, "it never started");
+});
+
+test("a stopped poster ends though a client of its inbox holds a connection open", async () => {
+  const op = await operator();
+  const port = await freePort();
+  const p = start(op.url, { tickSeconds: 0.2, rpc: { callsPerSecond: 1000 }, inbox: { host: "127.0.0.1", port, openPerMinute: 10 } });
+  await until(() => /poster: 1 poster keys/.test(p.io.out), p, "the start");
+  // A request begun and never finished: the inbox waits for the rest of its body.
+  const client = connect(port, "127.0.0.1");
+  closers.push(() => client.destroy());
+  await new Promise<void>((r) => client.once("connect", () => r()));
+  client.write("POST /entries HTTP/1.1\r\nHost: inbox\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n{");
+  await new Promise((r) => setTimeout(r, 200));
+  const ended = await stopped(p);
+  assert.deepEqual([ended.code, ended.signal], [0, null], p.io.out + p.io.err);
+  assert.ok(ended.afterStopMs! < 2_000, `ended ${Math.round(ended.afterStopMs!)} ms after the stop`);
+  assert.match(p.io.out, / stopped\n$/);
+});
+
+test("a stopped mirror gives its tick the time a cut tick gets and then ends, though the tick's read never answers", async () => {
+  const op = await operator();
+  op.state.silentFor = Infinity;
+  const p = start(op.url, { mode: "mirror", tickSeconds: 0.2, bee: { url: op.url, batchId: "ab".repeat(32) }, rpc: { callsPerSecond: 1000, readTimeoutMs: 60_000 } });
+  await until(() => /mirror: from batch 0/.test(p.io.out) && op.asked.length > 0, p, "the mirror's first read");
+  await new Promise((r) => setTimeout(r, 100));
+  const ended = await stopped(p);
+  assert.deepEqual([ended.code, ended.signal], [0, null], p.io.out + p.io.err);
+  assert.ok(ended.afterStopMs! >= 1_900 && ended.afterStopMs! < 4_000, `ended ${Math.round(ended.afterStopMs!)} ms after the stop`);
+  assert.match(p.io.out, / stopped\n$/);
 });
 
 test("a tick, a deadline or a send limit that could make the clock's cancel late is refused before anything is asked or opened", async () => {

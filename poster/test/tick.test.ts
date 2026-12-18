@@ -5,13 +5,13 @@
 
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { buildBatch, chunkAddress, entryAt, equal, fromHex, toHex, type Bytes } from "../../src/index.ts";
-import { SyncError, type BlockTag } from "../../src/chain/index.ts";
-import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, alarms, type ChainPort, type EngineConfig } from "../src/engine.ts";
+import { Stopped, SyncError, type BlockTag } from "../../src/chain/index.ts";
+import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, TickCut, alarms, type ChainPort, type EngineConfig } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
 import { FakeChain, TILL, TILLS, posterAddress } from "./fake-chain.ts";
@@ -58,6 +58,7 @@ async function setup(keys = 1, cfg: Partial<EngineConfig> = {}) {
   await engine.init();
   calls.length = 0;
   return {
+    dir: d,
     chain,
     clock,
     calls,
@@ -144,16 +145,24 @@ test("a later look sends only what is owed: a journaled cancel goes once a tick,
   assert.deepEqual(until(next.calls, "baseFee"), ["broadcast", "posters finalized", "posters safe", "posters latest"], "the journal's cancel once, at the tick's start");
 });
 
-test("a cancel whose send got no answer is sent once more at once; one the operator answered is not", async () => {
-  for (const [answer, sends] of [["no answer: eth_sendRawTransaction: no answer in 2500 ms", 2], ["replacement transaction underpriced", 1]] as const) {
+test("a cancel whose send got no answer is sent once more at once; one the operator answered is not, and its refusal is never taken for silence", async () => {
+  const NO = "no answer: eth_sendRawTransaction: no answer in 2500 ms";
+  const REFUSED = "replacement transaction underpriced";
+  // The answer, how many sends get it, the sends before the tick's first read, and why the tick ends with no alarm.
+  for (const [answer, lost, sends, why] of [
+    [NO, 1, 2, "taken at the second send"],
+    [NO, 2, 2, "lost twice at the first look and taken at the next: the alarm is for a cancel still unanswered"],
+    [REFUSED, 1, 1, "taken at the next look"],
+    [REFUSED, Infinity, 1, "never taken, and answered every time: the operator's own words are not its silence"],
+  ] as const) {
     const p = await setup(1);
     await pending(p);
     p.at(0, 270);
-    let lost = 1;
-    p.hooks.around = async (name, _args, go) => (name === "broadcast" && lost-- > 0 ? answer : go());
+    let left: number = lost;
+    p.hooks.around = async (name, _args, go) => (name === "broadcast" && left-- > 0 ? answer : go());
     const { r, calls } = await p.tick();
-    assert.deepEqual(until(calls, "posters finalized"), ["signCancel", ...Array<string>(sends).fill("broadcast")], answer);
-    assert.equal(alarms(r).some((l) => l.startsWith("cancel not sent")), false, "it was taken in the end: no alarm");
+    assert.deepEqual(until(calls, "posters finalized"), ["signCancel", ...Array<string>(sends).fill("broadcast")], `${answer}, ${lost} times`);
+    assert.deepEqual([r.silentCancels, alarms(r).some((l) => l.startsWith("cancel not sent"))], [[], false], why);
   }
 });
 
@@ -243,6 +252,84 @@ test("with no base fee nothing can be priced: the tick sends nothing more and sa
   // A gas key that has sent what the journal never held is no failed question: the tick still refuses.
   p.hooks.around = async (name, args, go) => (name === "nonce" && args[1] !== "pending" ? 7 : go());
   await assert.rejects(p.tick(), /gas key 0 has sent 7 transactions, the journal holds 1/);
+});
+
+/** Two keys, each with a post out and past its margin. */
+async function twoDue(): Promise<P> {
+  const p = await setup(2);
+  const start = Math.floor(T0 / 1000) + 2;
+  p.store.addBooking(makeBooking(start - 3600, start, 18 * 12, TILL) as Booking, T0);
+  await pending(p);
+  p.advance(2);
+  await p.tick();
+  assert.deepEqual(p.store.openBatches().map((x) => x.key).sort(), [0, 1]);
+  p.at(0, 270);
+  return p;
+}
+
+test("calls made at once have all ended when the tick ends, whichever failed first; a cut among them ends the tick as cut, whatever failed beside it", async () => {
+  // One key's signing fails at once while the other key's send is still out.
+  const p = await twoDue();
+  let out = 0;
+  let failed = false;
+  p.hooks.around = async (name, _args, go) => {
+    if (name === "signCancel" && !failed) {
+      failed = true;
+      throw new Error("the signer failed");
+    }
+    if (name !== "broadcast") return go();
+    out++;
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    out--;
+    return go();
+  };
+  await assert.rejects(p.tick(), /the signer failed/);
+  assert.equal(out, 0, "nothing of the tick still running behind its error");
+  // The same failure, and the tick cut while the other key's send is out.
+  const q = await twoDue();
+  const ctl = new AbortController();
+  failed = false;
+  q.hooks.around = async (name, _args, go) => {
+    if (name === "signCancel" && !failed) {
+      failed = true;
+      throw new Error("the signer failed");
+    }
+    if (name === "broadcast") ctl.abort(new Stopped("deadline"));
+    return go();
+  };
+  const e = await q.engine.tick({ signal: ctl.signal }).then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(e instanceof TickCut, String(e));
+  assert.equal(e.step, "the clock's cancels");
+});
+
+test("a request the port never ends is ended by the cut all the same: the tick ends there and names its step", async () => {
+  const p = await setup(1);
+  const ctl = new AbortController();
+  // A port that does not watch the signal, in front of an operator that never answers.
+  p.hooks.around = (name, args, go) => (name === "posters" && args[0] === "safe" ? new Promise(() => {}) : go());
+  const tick = p.engine.tick({ signal: ctl.signal }).then(
+    () => "ended whole",
+    (e: unknown) => e,
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  ctl.abort(new Stopped("deadline"));
+  const got = await Promise.race([tick, new Promise((r) => setTimeout(() => r("still waiting 500 ms after the cut"), 500))]);
+  assert.ok(got instanceof TickCut, String(got));
+  assert.equal(got.step, "the safe read");
+});
+
+test("the longest a tick went without a look is named by the step its time went in, not the step it ended in", async () => {
+  const p = await setup(1);
+  p.hooks.around = async (name, args, go) => {
+    const got = await go();
+    if (name === "posters" && args[0] === "latest") p.clock.t += 6_000;
+    return got;
+  };
+  // Between the look before the latest read and the next: that read, then the cancels the read calls for.
+  assert.deepEqual((await p.tick()).r.stretch, { ms: 6_000, step: "the latest read" });
 });
 
 test("a tick asks for one budget of payloads: half for the finalised read, oldest first, then what is left for the safe and the latest, newest first", async () => {
@@ -335,6 +422,10 @@ test("a batch a read shows without its bytes: its root is journaled and alarmed 
   const shown = await p.tick();
   unread(shown.r, says(", 0 of them in no block now"));
   assert.deepEqual([shown.r.filler, [...p.store.unread]], [true, [root]], "while a read shows it so, filler only; and its root is kept");
+  p.advance(2);
+  unread((await p.tick()).r, says(", 0 of them in no block now"));
+  const notes = readFileSync(join(p.dir, "journal"), "utf8").split("\n").filter((l) => l.includes('"t":"unread"'));
+  assert.equal(notes.length, 1, "written once, however many reads show it so");
   // The block that held it is replaced: no read shows it now, and nothing but the journal knows it stood there.
   p.chain.reorg(1);
   p.advance(2);
@@ -388,10 +479,36 @@ test("a batch without its bytes is not noted when it is final already, or one of
   s.advance(1);
   const taken = await s.tick();
   assert.deepEqual([taken.r.finalised, [...s.store.unread]], [1, []]);
+  // Its bytes bound from an earlier read: a later read that shows it without them takes nothing away.
+  const b = await setup(1);
+  b.chain.external(payload, OTHER);
+  await b.tick();
+  b.chain.hidden.add(root);
+  b.advance(1);
+  const hid = await b.tick();
+  assert.deepEqual([[...b.store.unread], alarms(hid.r).some((l) => l.startsWith("unread"))], [[], false]);
+  // Every place it carries final in another batch by the time its bytes are read: nothing is left to bind, and the
+  // note ends all the same, in the journal too.
+  const f = await setup(1);
+  const es = Array.from({ length: 25 }, entry);
+  const again = buildBatch([...es].reverse());
+  const noted = toHex(chunkAddress(again)) as Hex;
+  f.chain.external(buildBatch(es), OTHER);
+  f.chain.finalise();
+  f.chain.hidden.add(noted);
+  f.chain.external(again, OTHER);
+  await f.tick();
+  assert.deepEqual([...f.store.unread], [noted]);
+  f.chain.hidden.clear();
+  f.advance(1);
+  await f.tick();
+  assert.deepEqual([...f.store.unread], []);
+  await f.restart();
+  assert.deepEqual([...f.store.unread], []);
 });
 
-test("a place of a batch of ours, retired and in no block, handed in again: said once, on the next tick; nothing when the batch stands in a block", async () => {
-  for (const stands of [false, true]) {
+test("a place of a batch of ours, retired and in no block, handed in again: said once, on the next tick; nothing when the batch stands in a block, ours or the other set's", async () => {
+  for (const how of ["in no block", "posted by the other set", "still open"] as const) {
     const p = await setup(1);
     await p.tick(); // nothing queued: filler only
     const [x] = p.store.openBatches();
@@ -399,17 +516,19 @@ test("a place of a batch of ours, retired and in no block, handed in again: said
     p.advance(1);
     await p.tick();
     assert.equal(x!.public, true);
-    if (!stands) {
+    if (how !== "still open") {
       // A reorg drops it; dead at a safe block past its deadline with no entry waiting: retired.
       p.chain.reorg(1);
       p.at(0, 305);
       p.chain.makeSafe();
       assert.deepEqual((await p.tick()).r.retired, [x!.root]);
     }
+    // The same bytes in a block again, from the other set: the place lands with them.
+    if (how === "posted by the other set") p.chain.external(fromHex(x!.payload), OTHER);
     assert.equal(p.store.add(entryAt(fromHex(x!.payload), 5), "open", p.clock.t), "duplicate");
     p.advance(1);
     const line = `duplicate not kept: an entry handed in is bound to ${x!.root}, a batch of ours retired and in no block; it lands only if the other set posts those bytes`;
-    assert.deepEqual(alarms((await p.tick()).r).filter((l) => l.startsWith("duplicate")), stands ? [] : [line]);
+    assert.deepEqual(alarms((await p.tick()).r).filter((l) => l.startsWith("duplicate")), how === "in no block" ? [line] : [], how);
     p.advance(1);
     assert.deepEqual(alarms((await p.tick()).r).filter((l) => l.startsWith("duplicate")), [], "once");
   }

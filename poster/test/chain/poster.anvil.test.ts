@@ -292,6 +292,28 @@ test("through operators that lag or forget: a finalised block below the points' 
   }
 });
 
+test("a read on a real node keeps to the payload budget it is given: the newest batch's bytes first, the rest shown without theirs until a later read", async () => {
+  const W0 = await aWindow();
+  await blocksAt(W0 + 1n, W0 + 2n);
+  const other = new Uint8Array(randomBytes(20));
+  const key = toHex(other) as Hex;
+  const { chain, store } = await poster(1, { ...CFG, otherKeys: [key] });
+  await nextAt(W0 + 3n);
+  await post(a, other, new Uint8Array(randomBytes(4000)));
+  await nextAt(W0 + 4n);
+  await post(a, other, new Uint8Array(randomBytes(4000)));
+  await blocksAt(W0 + 5n);
+  const read = async (payloadBudget?: { max: number; first: "oldest" | "newest" }) => {
+    const got = await chain.posters("latest", [key], [store.pointOf(key)], store.finalAt, payloadBudget ? { payloadBudget } : {});
+    return { bytes: got.posters[0]!.batches.map((b) => b.payload !== null), asked: got.payloadsAsked, left: got.payloadsLeft };
+  };
+  assert.deepEqual(await read({ max: 0, first: "newest" }), { bytes: [false, false], asked: 0, left: 2 });
+  assert.deepEqual(await read({ max: 1, first: "newest" }), { bytes: [false, true], asked: 1, left: 1 });
+  // What a read got stays known: the next budget goes to the other.
+  assert.deepEqual(await read({ max: 1, first: "newest" }), { bytes: [true, true], asked: 1, left: 0 });
+  assert.deepEqual(await read(), { bytes: [true, true], asked: 0, left: 0 });
+});
+
 test("the mirror on a real node: page 0 is the stream's records(0, 64) byte for byte, once batch 63 is final", async () => {
   const from = new Uint8Array(20).fill(0x42);
   for (let i = 0; i < 63; i++) await post(a, from, new Uint8Array(randomBytes(4000)));

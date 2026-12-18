@@ -4,6 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { CLOCK_ALLOWANCE_SECONDS, Range, checkTiming, pause, runTick, stepZeroBound, stepZeroBudget, type TickHandle } from "../src/loop.ts";
 
 class HandClock {
@@ -135,6 +136,9 @@ test("a tick that fails is no cut: its error comes back, and the stop is no long
   const h = harness();
   const r = await runTick(async () => Promise.reject(new Error("gas key 0 has sent 3 transactions")), h.stop.signal, h.limits);
   assert.deepEqual([r.cut, (r.error as Error).message, h.clock.waiting], [false, "gas key 0 has sent 3 transactions", 0]);
+  // A poster runs for months, a tick every few seconds: none may leave anything on the one stop signal.
+  for (let k = 0; k < 20; k++) await runTick(async () => "done", h.stop.signal, h.limits);
+  assert.equal(getEventListeners(h.stop.signal, "abort").length, 0);
   h.stop.abort();
   await h.clock.advance(60_000);
   assert.equal(h.stuck(), 0);

@@ -445,6 +445,22 @@ test("a signal ends every question to an operator at once, and what it ends with
       await assert.rejects(ask(ctl.signal), { name: "Stopped" }, what);
       assert.equal(op.asked(), none, `${what}: nothing asked after the stop`);
     }
+    // One operator has shown a receipt and the other is still out: the stop ends the question all the same, and
+    // what the first showed is no verdict.
+    const shows = await operator(new Map([["eth_getTransactionReceipt", { result: { status: "0x1", blockNumber: "0x5" } }]]));
+    try {
+      const mixed = new RpcChain({ ...cfg, operators: [{ name: "a", url: shows.url }, { name: "b", url: op.url }] }, { poster: POSTER, gas: GAS });
+      const ctl = new AbortController();
+      setTimeout(() => ctl.abort(new Error("stop")), 100);
+      const got = await mixed.mined(hashes, ctl.signal).then(
+        (v) => `answered ${v}`,
+        (e: Error) => e.name,
+      );
+      assert.equal(got, "Stopped");
+      assert.equal(shows.calls.length, 1, "the first had answered");
+    } finally {
+      shows.close();
+    }
   } finally {
     op.close();
   }

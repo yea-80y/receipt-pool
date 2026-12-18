@@ -225,9 +225,11 @@ for (const scene of SCENES) {
         let asked = 0;
         const lose = p.chain.lose;
         p.chain.lose = (tx) => (asked++, lose?.(tx) ?? null);
+        let stepAtCut = "";
         p.cut.onCut = () => {
           lines = journal(p).length;
           sent = asked;
+          stepAtCut = (p.engine as unknown as { stepName: string }).stepName;
         };
         const e = await p.cutTick(i, mode).then(
           () => null,
@@ -238,6 +240,7 @@ for (const scene of SCENES) {
         // its own and went on.
         assert.equal(e?.name, "TickCut", `${where}: ${e?.message}`);
         assert.ok(typeof e!.step === "string" && e!.step.length > 0 && e!.message.includes(e!.step), `${where}: names its step`);
+        assert.equal(e!.step, stepAtCut, `${where}: the step the cut fell in, not one the tick went on to`);
         // Nothing asked of an operator from the cut on, and nothing sent.
         assert.deepEqual(p.cut.afterCut, [], `${where}: no request after the cut`);
         assert.equal(asked, sent, `${where}: no send after the cut`);
