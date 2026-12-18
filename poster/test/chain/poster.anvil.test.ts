@@ -314,6 +314,55 @@ test("a read on a real node keeps to the payload budget it is given: the newest 
   assert.deepEqual(await read(), { bytes: [true, true], asked: 0, left: 0 });
 });
 
+test("poster mode, the program, for a minute on a real node: the minute's line gives the ticks' times, the longest without a look, the clock's distance from the chain at both ends, and how long the thread was held", async () => {
+  const set = keySet(1).set;
+  for (const k of set.gas) await a.fund(Buffer.from(privateKeyToAccount(k).address.slice(2), "hex"));
+  const files = { poster: join(dir, "poster-keys.json"), gas: join(dir, "gas-keys.json") };
+  writeFileSync(files.poster, JSON.stringify(set.poster), { mode: 0o600 });
+  writeFileSync(files.gas, JSON.stringify(set.gas), { mode: 0o600 });
+  const config = join(dir, "poster.json");
+  writeFileSync(
+    config,
+    JSON.stringify({
+      mode: "poster",
+      chainId: String(TEST_CHAIN_ID),
+      stream: toHex(TEST_POOL),
+      operators: [
+        { name: "a", url: a.url },
+        { name: "b", url: a.url },
+      ],
+      sendUrl: a.url,
+      // Anvil shows its pool; here it is the poster's own node.
+      sendPrivate: true,
+      posterKeysFile: files.poster,
+      gasKeysFile: files.gas,
+      tills: [],
+      dataDir: join(dir, "program"),
+      marginSeconds: 30,
+      tickSeconds: 2,
+      schedule: { feeCeilingWei: String(10n ** 18n) },
+      inbox: { host: "127.0.0.1", port: 0, openPerMinute: 10 },
+      rpc: { callsPerSecond: 1000 },
+    }),
+  );
+  const program = spawn(process.execPath, ["--import", "tsx", "src/main.ts", config], { cwd: fileURLToPath(new URL("../..", import.meta.url)) });
+  let out = "";
+  program.stdout.on("data", (d: Buffer) => (out += d.toString()));
+  program.stderr.on("data", (d: Buffer) => (out += d.toString()));
+  try {
+    for (let k = 0; k < 750 && !out.includes(" last minute: "); k++) await new Promise((r) => setTimeout(r, 100));
+    const line = /last minute: tick (\d+)\.\.(\d+) ms, longest without a look (\d+)\.\.(\d+) ms, clock less chain (-?\d+)\.\.(-?\d+) s, thread held (\d+)\.\.(\d+) ms\n/.exec(out);
+    assert.ok(line, out);
+    const [tickLo, tickHi, lookLo, lookHi, offLo, offHi, heldLo, heldHi] = line.slice(1).map(Number) as [number, number, number, number, number, number, number, number];
+    assert.ok(tickLo <= tickHi && lookLo <= lookHi && lookHi <= tickHi + 1 && heldLo <= heldHi, line[0]);
+    // No block is mined while it runs, so the chain's time stands still and the clock goes on: both ends are there.
+    assert.ok(offHi - offLo >= 30, line[0]);
+    assert.doesNotMatch(out, /tick failed|tick cut/);
+  } finally {
+    program.kill();
+  }
+});
+
 test("the mirror on a real node: page 0 is the stream's records(0, 64) byte for byte, once batch 63 is final", async () => {
   const from = new Uint8Array(20).fill(0x42);
   for (let i = 0; i < 63; i++) await post(a, from, new Uint8Array(randomBytes(4000)));
