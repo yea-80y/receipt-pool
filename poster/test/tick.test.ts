@@ -597,5 +597,11 @@ test("a read whose block an operator no longer serves is quiet, as one behind th
     assert.deepEqual((await p.tick()).r.noRead.map((n) => n.tag), ["safe"]);
     p.advance(1740);
     assert.deepEqual((await p.tick()).r.noRead.map((n) => [n.tag, n.seconds]), [["finalized", 1801], ["safe", 1801]]);
+    // A tag that has given no read since the poster started is counted from its first try.
+    const q = await setup(1);
+    q.hooks.around = async (name, args, go) => (name === "posters" && args[0] === "safe" ? Promise.reject(new SyncError(kind as never, "no answer at its hash")) : go());
+    assert.deepEqual((await q.tick()).r.noRead, []);
+    q.advance(61);
+    assert.deepEqual((await q.tick()).r.noRead.map((n) => [n.tag, n.seconds]), [["safe", 61]]);
   }
 });
