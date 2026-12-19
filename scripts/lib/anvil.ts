@@ -5,7 +5,6 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { decodeFunctionResult, encodeAbiParameters, encodeFunctionData, keccak256, toHex, toRlp, type Abi, type Hex } from "viem";
@@ -37,14 +36,30 @@ export const STREAM = artifact("Stream");
 export const REGISTRY = artifact("Registry");
 export const SEAT_BOOK = artifact("SeatBook");
 
-async function freePort(): Promise<number> {
+/**
+ * The port a process bound itself, from its own "Listening on 127.0.0.1:<port>" line. Refused when the process exits
+ * (or `ms` pass) first. Its output is drained after the line, so a full pipe never stops it.
+ */
+export function listeningPort(proc: ChildProcess, ms = 20_000): Promise<number> {
   return new Promise((resolve, reject) => {
-    const s = createServer();
-    s.once("error", reject);
-    s.listen(0, "127.0.0.1", () => {
-      const port = (s.address() as { port: number }).port;
-      s.close(() => resolve(port));
-    });
+    let seen = "";
+    const done = (f: () => void) => {
+      clearTimeout(timer);
+      proc.off("exit", onExit);
+      proc.stdout?.off("data", onData);
+      proc.stdout?.resume();
+      f();
+    };
+    const onData = (c: Buffer) => {
+      seen = (seen + c.toString("utf8")).slice(-4096);
+      const m = /Listening on 127\.0\.0\.1:(\d+)/.exec(seen);
+      if (m) done(() => resolve(Number(m[1])));
+    };
+    const onExit = (code: number | null, signal: string | null) => done(() => reject(new Error(`anvil exited (${code ?? signal}) before it listened`)));
+    const timer = setTimeout(() => done(() => reject(new Error("anvil did not say where it listens"))), ms);
+    proc.stdout?.on("data", onData);
+    proc.stderr?.resume();
+    proc.once("exit", onExit);
   });
 }
 
@@ -126,13 +141,25 @@ export class Anvil {
   }
 }
 
-export async function startAnvil(): Promise<Anvil> {
-  const port = await freePort();
-  const proc = spawn("anvil", ["--host", "127.0.0.1", "--port", String(port), "--optimism", "--slots-in-an-epoch", "1", "--silent"], {
-    stdio: "ignore",
+/**
+ * Starts anvil on a port it picks itself (`--port 0`), read from its own "Listening on" line. A port chosen by a probe
+ * that is then closed can be drawn by two test files at once; the second anvil then fails to bind, and a readiness
+ * check that takes any answer at the address is answered by the first file's chain (two files mining one chain).
+ */
+export async function startAnvil(extra: readonly string[] = []): Promise<Anvil> {
+  const proc = spawn("anvil", ["--host", "127.0.0.1", "--port", "0", "--optimism", "--slots-in-an-epoch", "1", ...extra], {
+    stdio: ["ignore", "pipe", "pipe"],
   });
+  let port: number;
+  try {
+    port = await listeningPort(proc);
+  } catch (e) {
+    proc.kill();
+    throw e;
+  }
   const a = new Anvil(`http://127.0.0.1:${port}`, proc);
   for (let k = 0; k < 100; k++) {
+    if (proc.exitCode !== null || proc.signalCode !== null) break;
     try {
       await a.rpc("eth_chainId");
       return a;
