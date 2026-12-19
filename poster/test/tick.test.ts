@@ -816,6 +816,23 @@ test("the clock's distance from the chain is taken as the latest block was named
   assert.equal((await slow(0, 4, undefined)).offset, 4);
 });
 
+test("the freshness veto at its edges, to the millisecond: a latest block exactly the window from the clock is fresh, one millisecond more is not, the clock ahead or behind", async () => {
+  const vetoedAt = async (fromBlockMs: number) => {
+    const p = await setup(1);
+    p.advance(60);
+    p.chain.mineEmpty(1);
+    p.chain.heartbeat = false;
+    p.clock.t = Number(p.chain["head"].time) * 1000 + fromBlockMs;
+    const { r } = await p.tick();
+    return r.vetoed;
+  };
+  const F = CFG.freshnessSeconds * 1000;
+  const edges = [0, F, F + 1, -F, -F - 1];
+  const got: boolean[] = [];
+  for (const ms of edges) got.push(await vetoedAt(ms));
+  assert.deepEqual(got, [false, false, true, false, true]);
+});
+
 test("a read whose block an operator no longer serves is quiet, as one behind the points is; either is an alarm once its tag has given no read for too long", async () => {
   for (const kind of ["block-unavailable", "behind-checkpoint"] as const) {
     const p = await setup(1);

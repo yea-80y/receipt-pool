@@ -341,6 +341,34 @@ test("the engine on a real node, its ticks named: a batch lands from one request
   assert.deepEqual([vetoed.vetoed, vetoed.posted.length], [true, 0]);
 });
 
+test("the freshness veto on a tick whose first blocks aged past the hold: its later reads ask again, and the tick judges the block now latest, not the one held", async () => {
+  // Held 1 s, half a 2 s freshness window, as the program sets it.
+  const p = await setup(1_000);
+  const clock = { base: 0, since: 0 };
+  const now = () => clock.base + (performance.now() - clock.since);
+  const mineAt = async (t: bigint) => {
+    await a.rpc("anvil_setNextBlockTimestamp", [Number(t)]);
+    await a.rpc("evm_mine", []);
+  };
+  const W0 = ((await a.time()) / L + 2n) * L;
+  await mineAt(W0 + 1n);
+  clock.base = Number(await a.time()) * 1000 + 100;
+  clock.since = performance.now();
+  const engine = new Engine(Store.open(join(dir, "engine")), p.chain, { ...CFG, freshnessSeconds: 2 }, now);
+  await engine.init();
+  // The finalised read is slow: 2.5 s after the tick's blocks were named, a block 2 s later than the one named has come.
+  let slowed = false;
+  p.x.mode.delay = (b) => (b.some(isHead) && !slowed ? ((slowed = true), 2_500) : 0);
+  const mined = pause(1_000).then(() => mineAt(W0 + 3n));
+  p.forget();
+  const r = await engine.tick({ signal: p.tick().signal });
+  await mined;
+  // The block judged is the new one, about 0.6 s from the clock, not the one held, 2.6 s from it: named once at the
+  // start and once more after the hold.
+  assert.equal(r.vetoed, false);
+  assert.deepEqual(p.x.blocks(), [FIRST, FIRST]);
+});
+
 test("the program names each tick: one request for the blocks a tick, held for half the freshness window and no longer", async () => {
   const run = async (freshnessSeconds: number | undefined, sub: string, slow: number): Promise<string[]> => {
     const [x, y] = [await proxy(), await proxy()];
