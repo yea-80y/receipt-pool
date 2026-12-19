@@ -790,14 +790,15 @@ test("a tick cut before its latest read still says what is unread: what the jour
     if (safe) p.chain.makeSafe();
     return { p, root };
   };
-  const cutAt = async (p: P, tag: BlockTag) => {
+  /** One tick, cut at the read of `at` (a tag), or at the base fee's question. */
+  const cutAt = async (p: P, at: BlockTag | "baseFee") => {
     const ctl = new AbortController();
-    p.hooks.around = async (name, args, go) => (name === "posters" && args[0] === tag ? (ctl.abort(new Stopped("deadline")), new Promise<never>(() => {})) : go());
+    p.hooks.around = async (name, args, go) => ((at === "baseFee" ? name === at : name === "posters" && args[0] === at) ? (ctl.abort(new Stopped("deadline")), new Promise<never>(() => {})) : go());
     const e = await ending(p.engine.tick({ signal: ctl.signal }));
     p.hooks.around = null;
     return e as TickCut;
   };
-  const says = (root: Hex) => `unread: 1 batch(es) a read showed in a block without their bytes (first ${root}): an entry one carries could go out in another payload`;
+  const says = (root: Hex, gone = "") => `unread: 1 batch(es) a read showed in a block without their bytes${gone} (first ${root}): an entry one carries could go out in another payload`;
   const unreadLines = (e: TickCut) => alarms(reportOf(e)).filter((l) => l.startsWith("unread: "));
   // Noted by an earlier tick; this one cut at its first read: the journal's note, where it stands unknown.
   const held = await shownWithout(false);
@@ -809,6 +810,12 @@ test("a tick cut before its latest read still says what is unread: what the jour
   const fresh = await shownWithout(true);
   const latest = await cutAt(fresh.p, "latest");
   assert.deepEqual([latest.step, [...fresh.p.store.unread], unreadLines(latest)], ["the latest read", [fresh.root], [says(fresh.root)]]);
+  // Cut after its latest read judged them: that judgement stands, where they stand included.
+  const judged = await shownWithout(false);
+  await judged.p.tick();
+  judged.p.advance(2);
+  const upkeep = await cutAt(judged.p, "baseFee");
+  assert.deepEqual([upkeep.step, unreadLines(upkeep)], ["the keys' nonces and receipts", [says(judged.root, ", 0 of them in no block now")]]);
 });
 
 test("a batch without its bytes is not noted when it is final already, or one of ours; taken in as final, a note ends", async () => {
