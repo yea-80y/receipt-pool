@@ -1193,6 +1193,25 @@ the start, on any failure: another format, another event or registry, another de
 or content whose pinned state is not of the binding's event or whose count or atBlock differ from the header's.
 Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
 
+**Door file (0x24, sealed 0x25)** (PROVISIONAL). For a door reopened without the network: the checkpoint and the kept
+data of the sync that wrote it, under one seal. The kept data is what a view needs beyond the states: each version's
+terms and time (the states hold only their pins), and the sync's times.
+```
+door file (0x24)
+               0x24, u32 length, the checkpoint bytes (0x22 ...), u32 #versions (one per version of the shown state,
+               the pinned one when there is none), each: u32 length, terms, time u64,
+               syncTime u64, deviceTimeAtSync u64, maybe latestBlockTime u64
+sealed (0x25)  as 0x23 with header 0x25 || salt || count u64 || atBlock u64 and
+               info = "receipt-pool/door-file/v2" || 0x00 || claimSecret
+```
+A decoder refuses what a checkpoint decoder refuses, and a version whose `versionPin(terms, fromBatch, time)` is not
+the state's pin. `doorViewAtCheckpoint(pins, checkpoint, kept, claimSecret)` rebuilds the registry snapshot from the
+states and the kept versions and resumes both reads at the checkpoint's own count and block, with no batch or sale
+after it: under the same pins every code gets the verdict it got under the view the sync returned. Under pins that
+accept part of what the checkpoint showed it throws `CheckpointNotResumable`: the door syncs before it scans. A
+device reopened writes nothing new into the file; its admissions it keeps itself (§7.6 step 9). Covered by
+`test/door-file.test.ts`.
+
 ## 8. Flows (informative)
 
 - **Create.** On the organiser's device: k_E, the claim key, the class table and its root; copies of k_E kept where

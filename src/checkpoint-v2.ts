@@ -7,7 +7,7 @@
 // secret only this device holds, never from the claim secret alone.
 
 import { assertLength, concat, equal, readU32BE, readUintBE, uintBE, utf8, type Bytes } from "./bytes.ts";
-import type { AccountKey, SlotStatus } from "./reader.ts";
+import { versionPin, type AccountKey, type RegistryVersion, type SlotStatus } from "./reader.ts";
 import type { ReaderStateV2, SaleResult, SaleVerdict, TicketStateV2, VersionStateV2 } from "./reader-v2.ts";
 import { SALES_FINGERPRINT_SIZE, type SalesHead } from "./seatbook.ts";
 
@@ -364,14 +364,14 @@ function bindingBytes(b: CheckpointBinding): Bytes {
  * and the label and claim secret as info. A fresh salt makes a fresh key per file, so the nonce is derived too and
  * never repeats under a key. A device secret given as a CryptoKey (HKDF, made non-extractable) never leaves it.
  */
-async function fileKey(deviceSecret: Bytes | CryptoKey, claimSecret: Bytes, salt: Bytes): Promise<{ key: CryptoKey; iv: Bytes }> {
+async function fileKey(deviceSecret: Bytes | CryptoKey, claimSecret: Bytes, salt: Bytes, label: Bytes = SEAL_LABEL): Promise<{ key: CryptoKey; iv: Bytes }> {
   assertLength(claimSecret, 32, "claim secret");
   let base: CryptoKey;
   if (deviceSecret instanceof Uint8Array) {
     if (deviceSecret.length < 32) throw new Error("the device secret must be at least 32 bytes");
     base = await crypto.subtle.importKey("raw", new Uint8Array(deviceSecret), "HKDF", false, ["deriveBits"]);
   } else base = deviceSecret;
-  const info = concat(SEAL_LABEL, new Uint8Array([0]), claimSecret);
+  const info = concat(label, new Uint8Array([0]), claimSecret);
   const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(salt), info: new Uint8Array(info) }, base, (32 + 12) * 8));
   const key = await crypto.subtle.importKey("raw", bits.slice(0, 32), "AES-GCM", false, ["encrypt", "decrypt"]);
   return { key, iv: bits.slice(32) };
@@ -385,14 +385,60 @@ async function fileKey(deviceSecret: Bytes | CryptoKey, claimSecret: Bytes, salt
  */
 export async function sealCheckpointV2(c: CheckpointV2, binding: CheckpointBinding, deviceSecret: Bytes | CryptoKey, claimSecret: Bytes): Promise<Bytes> {
   if (!sameEvent(c.pinned, binding)) throw new Error("the checkpoint is of another event than the binding");
-  const plain = encodeCheckpointV2(c);
+  return sealAs(SEALED_FORMAT, SEAL_LABEL, encodeCheckpointV2(c), c.pinned, binding, deviceSecret, claimSecret);
+}
+
+/** header = format, fresh salt, count, block; the content is sealed with header and binding as associated data. */
+async function sealAs(
+  format: number,
+  label: Bytes,
+  plain: Bytes,
+  point: { count: number; atBlock: bigint },
+  binding: CheckpointBinding,
+  deviceSecret: Bytes | CryptoKey,
+  claimSecret: Bytes,
+): Promise<Bytes> {
   const salt = crypto.getRandomValues(new Uint8Array(SALT_SIZE));
-  const header = concat(new Uint8Array([SEALED_FORMAT]), salt, u64(c.pinned.count, "count"), u64(c.pinned.atBlock, "atBlock"));
-  const { key, iv } = await fileKey(deviceSecret, claimSecret, salt);
+  const header = concat(new Uint8Array([format]), salt, u64(point.count, "count"), u64(point.atBlock, "atBlock"));
+  const { key, iv } = await fileKey(deviceSecret, claimSecret, salt, label);
   const sealed = new Uint8Array(
     await crypto.subtle.encrypt({ name: "AES-GCM", iv: new Uint8Array(iv), additionalData: new Uint8Array(concat(header, bindingBytes(binding))) }, key, new Uint8Array(plain)),
   );
   return concat(header, sealed);
+}
+
+function pointAs(format: number, sealed: Bytes): { count: number; atBlock: bigint } | null {
+  if (!(sealed instanceof Uint8Array) || sealed.length < HEADER_SIZE + TAG_SIZE || sealed[0] !== format) return null;
+  const count = readUintBE(sealed, 1 + SALT_SIZE, 8);
+  if (count > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  return { count: Number(count), atBlock: readUintBE(sealed, 1 + SALT_SIZE + 8, 8) };
+}
+
+/** The opened content and the point its header states; null when it does not open. */
+async function openAs(
+  format: number,
+  label: Bytes,
+  sealed: Bytes,
+  binding: CheckpointBinding,
+  deviceSecret: Bytes | CryptoKey,
+  claimSecret: Bytes,
+): Promise<{ plain: Bytes; point: { count: number; atBlock: bigint } } | null> {
+  const point = pointAs(format, sealed);
+  if (point === null) return null;
+  const header = sealed.slice(0, HEADER_SIZE);
+  const { key, iv } = await fileKey(deviceSecret, claimSecret, header.slice(1, 1 + SALT_SIZE), label);
+  try {
+    const plain = new Uint8Array(
+      await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: new Uint8Array(iv), additionalData: new Uint8Array(concat(header, bindingBytes(binding))) },
+        key,
+        new Uint8Array(sealed.slice(HEADER_SIZE)),
+      ),
+    );
+    return { plain, point };
+  } catch {
+    return null;
+  }
 }
 
 function sameEvent(s: ReaderStateV2, b: CheckpointBinding): boolean {
@@ -407,10 +453,7 @@ function sameEvent(s: ReaderStateV2, b: CheckpointBinding): boolean {
  * one), never a wrong answer, since every resume is judged against the chain.
  */
 export function sealedCheckpointPoint(sealed: Bytes): { count: number; atBlock: bigint } | null {
-  if (!(sealed instanceof Uint8Array) || sealed.length < HEADER_SIZE + TAG_SIZE || sealed[0] !== SEALED_FORMAT) return null;
-  const count = readUintBE(sealed, 1 + SALT_SIZE, 8);
-  if (count > BigInt(Number.MAX_SAFE_INTEGER)) return null;
-  return { count: Number(count), atBlock: readUintBE(sealed, 1 + SALT_SIZE + 8, 8) };
+  return pointAs(SEALED_FORMAT, sealed);
 }
 
 /**
@@ -419,23 +462,120 @@ export function sealedCheckpointPoint(sealed: Bytes): { count: number; atBlock: 
  * binding's event at the count and block the header states.
  */
 export async function openCheckpointV2(sealed: Bytes, binding: CheckpointBinding, deviceSecret: Bytes | CryptoKey, claimSecret: Bytes): Promise<CheckpointV2 | null> {
-  const point = sealedCheckpointPoint(sealed);
-  if (point === null) return null;
-  const header = sealed.slice(0, HEADER_SIZE);
-  const { key, iv } = await fileKey(deviceSecret, claimSecret, header.slice(1, 1 + SALT_SIZE));
-  let plain: Bytes;
-  try {
-    plain = new Uint8Array(
-      await crypto.subtle.decrypt(
-        { name: "AES-GCM", iv: new Uint8Array(iv), additionalData: new Uint8Array(concat(header, bindingBytes(binding))) },
-        key,
-        new Uint8Array(sealed.slice(HEADER_SIZE)),
-      ),
-    );
-  } catch {
-    return null;
-  }
+  const got = await openAs(SEALED_FORMAT, SEAL_LABEL, sealed, binding, deviceSecret, claimSecret);
+  if (got === null) return null;
+  const { plain, point } = got;
   const c = decodeCheckpointV2(plain);
   if (c === null || !sameEvent(c.pinned, binding) || c.pinned.count !== point.count || c.pinned.atBlock !== point.atBlock) return null;
   return c;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The door file (PROVISIONAL): a checkpoint and the kept data of the sync that made it, under one seal. With it a door
+// reopened without the network builds the view the sync returned (`doorViewAtCheckpoint`): the checkpoint holds the
+// reads' states, the kept data what a view needs beyond them, the terms bytes and time of each version (the states
+// hold only their pins) and the sync's times.
+//
+//   plain  = 0x24 || u32 length || checkpoint bytes (0x22 ...) || u32 versions || per version (u32 length || terms ||
+//            u64 time) || u64 syncTime || u64 deviceTimeAtSync || maybe(u64 latestBlockTime)
+//   sealed = 0x25 || salt (32) || u64 count || u64 atBlock || AES-256-GCM(plain), as a sealed checkpoint (0x23) under
+//            its own label: the key from HKDF-SHA256(device secret, salt, "receipt-pool/door-file/v2" || 0x00 || claim
+//            secret), header and binding as associated data.
+
+const DOOR_FILE_FORMAT = 0x24;
+const SEALED_DOOR_FILE_FORMAT = 0x25;
+const DOOR_FILE_LABEL = utf8("receipt-pool/door-file/v2");
+
+/** What a door keeps from a sync beside its checkpoint. */
+export interface DoorKeptV2 {
+  /** One per version the checkpoint's states hold (the shown state's when there is one), in order. */
+  versions: { terms: Bytes; time: bigint }[];
+  syncTime: bigint;
+  deviceTimeAtSync: bigint;
+  latestBlockTime: bigint | null;
+}
+
+function checkKept(c: CheckpointV2, k: DoorKeptV2): void {
+  checkCheckpoint(c);
+  const held = (c.shown ?? c.pinned).versions;
+  if (!Array.isArray(k.versions) || k.versions.length !== held.length) throw new Error("the kept versions must be one per version the checkpoint holds");
+  for (const [j, v] of k.versions.entries()) {
+    const h = held[j]!;
+    if (!(v.terms instanceof Uint8Array) || typeof v.time !== "bigint" || v.time < 0n || !equal(versionPin({ terms: v.terms, fromBatch: h.fromBatch, time: v.time }), h.pin)) {
+      throw new Error(`the kept versions must be the ones the checkpoint pins (version ${j})`);
+    }
+  }
+  if (c.shown !== null) {
+    const p = c.pinned.versions;
+    if (p.length > held.length || p.some((v, j) => !equal(v.pin, held[j]!.pin) || v.fromBatch !== held[j]!.fromBatch)) {
+      throw new Error("the pinned read's versions must lead the shown read's");
+    }
+  }
+}
+
+/** The kept data of a sync whose view gave `checkpoint`: its event's versions and its times. */
+export function keptOfSync(sync: { event: { versions: RegistryVersion[] }; syncTime: bigint; deviceTimeAtSync: bigint; latestBlockTime: bigint | null }, checkpoint: CheckpointV2): DoorKeptV2 {
+  const kept: DoorKeptV2 = {
+    versions: sync.event.versions.map((v) => ({ terms: v.terms.slice(), time: v.time })),
+    syncTime: sync.syncTime,
+    deviceTimeAtSync: sync.deviceTimeAtSync,
+    latestBlockTime: sync.latestBlockTime,
+  };
+  checkKept(checkpoint, kept);
+  return kept;
+}
+
+export function encodeDoorFileV2(c: CheckpointV2, k: DoorKeptV2): Bytes {
+  checkKept(c, k);
+  const cp = encodeCheckpointV2(c);
+  const parts: Bytes[] = [new Uint8Array([DOOR_FILE_FORMAT]), u32(cp.length, "checkpoint length"), cp, u32(k.versions.length, "versions")];
+  for (const v of k.versions) parts.push(u32(v.terms.length, "terms length"), v.terms, u64(v.time, "version time"));
+  parts.push(u64(k.syncTime, "syncTime"), u64(k.deviceTimeAtSync, "deviceTimeAtSync"), maybe(k.latestBlockTime, (t) => u64(t, "latestBlockTime")));
+  return concat(...parts);
+}
+
+/** Strict: refuses leftover bytes and whatever `encodeDoorFileV2` refuses to write. Null on failure. */
+export function decodeDoorFileV2(b: Bytes): { checkpoint: CheckpointV2; kept: DoorKeptV2 } | null {
+  if (!(b instanceof Uint8Array)) return null;
+  try {
+    const r = new Reader(b);
+    if (r.byte() !== DOOR_FILE_FORMAT) return null;
+    const checkpoint = decodeCheckpointV2(r.take(r.u32()));
+    if (checkpoint === null) return null;
+    const versions: DoorKeptV2["versions"] = [];
+    for (let n = r.count(); n > 0; n--) versions.push({ terms: r.take(r.u32()), time: r.u64() });
+    const kept: DoorKeptV2 = { versions, syncTime: r.u64(), deviceTimeAtSync: r.u64(), latestBlockTime: r.maybe(() => r.u64()) };
+    if (!r.done()) return null;
+    checkKept(checkpoint, kept);
+    return { checkpoint, kept };
+  } catch {
+    return null;
+  }
+}
+
+/** Seals a door file as a checkpoint is sealed (same keys, its own label and format). */
+export async function sealDoorFileV2(c: CheckpointV2, k: DoorKeptV2, binding: CheckpointBinding, deviceSecret: Bytes | CryptoKey, claimSecret: Bytes): Promise<Bytes> {
+  if (!sameEvent(c.pinned, binding)) throw new Error("the checkpoint is of another event than the binding");
+  return sealAs(SEALED_DOOR_FILE_FORMAT, DOOR_FILE_LABEL, encodeDoorFileV2(c, k), c.pinned, binding, deviceSecret, claimSecret);
+}
+
+/** The count and block a sealed door file states in the clear; unauthenticated until it opens, as for a checkpoint. */
+export function sealedDoorFilePoint(sealed: Bytes): { count: number; atBlock: bigint } | null {
+  return pointAs(SEALED_DOOR_FILE_FORMAT, sealed);
+}
+
+/** Opens a sealed door file. Null when it cannot be used (as `openCheckpointV2`): the door then syncs before it scans. */
+export async function openDoorFileV2(
+  sealed: Bytes,
+  binding: CheckpointBinding,
+  deviceSecret: Bytes | CryptoKey,
+  claimSecret: Bytes,
+): Promise<{ checkpoint: CheckpointV2; kept: DoorKeptV2 } | null> {
+  const got = await openAs(SEALED_DOOR_FILE_FORMAT, DOOR_FILE_LABEL, sealed, binding, deviceSecret, claimSecret);
+  if (got === null) return null;
+  const file = decodeDoorFileV2(got.plain);
+  if (file === null) return null;
+  const s = file.checkpoint.pinned;
+  if (!sameEvent(s, binding) || s.count !== got.point.count || s.atBlock !== got.point.atBlock) return null;
+  return file;
 }

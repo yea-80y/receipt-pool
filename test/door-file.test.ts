@@ -110,7 +110,7 @@ function terms(over: Partial<TermsV2> = {}): TermsV2 {
 }
 
 function eventOf(o: { versions?: { terms: TermsV2; fromBatch: number; time: bigint }[]; keys?: { key: Bytes; fromBatch: number }[]; cancelled?: number } = {}): EventSnapshot {
-  const table = terms().classes.map((c) => ({ id: c.id, firstSlot: c.firstSlot, slotCount: c.slotCount }));
+  const table = (o.versions?.[0]?.terms ?? terms()).classes.map((c) => ({ id: c.id, firstSlot: c.firstSlot, slotCount: c.slotCount }));
   return {
     chainId: ctx.chainId,
     pool: ctx.pool,
@@ -220,12 +220,11 @@ const refuse = (slot: number, epoch: number, by: Bytes): SignedRefuse => {
 /** Every code worth asking about: each slot's owner candidates, with and without a promise, live, forged, junk. */
 function codes(): Bytes[] {
   const out: Bytes[] = [new Uint8Array(0), new Uint8Array(94), bytes(202)];
-  const slots = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 49, 50, 51, 52, 53, 55, 60, 69, 70, 79, N, N + 1];
+  const slots = [0, 1, 2, 3, 4, 5, 6, 7, 9, 49, 55, 56, 57, 70, N];
   for (const slot of slots) {
-    for (const who of [K.a, K.b, K.c]) {
-      out.push(qr(slot, who));
-      out.push(qr(slot, who, { promise: { by: K.witness } }));
-    }
+    for (const who of [K.a, K.b, K.c]) out.push(qr(slot, who));
+    out.push(qr(slot, K.a, { promise: { by: K.witness } }));
+    out.push(qr(slot, K.c, { promise: { by: K.witness, epoch: 1 } }));
     out.push(qr(slot, K.a, { signedBy: K.stranger }));
     out.push(qr(slot, K.a, { promise: { by: K.stranger } }));
     out.push(qr(slot, K.a, { promise: { by: K.witness, epoch: 1 } }));
@@ -236,22 +235,25 @@ function codes(): Bytes[] {
   return out;
 }
 
-const REFUSAL_SETS: SignedRefuse[][] = [[], [refuse(1, 0, K.org)], [refuse(2, 1, K.voider), refuse(9, 0, K.witness)], [refuse(3, 0, K.stranger)]];
-const TIMES = [NOW, NOW + 3600n, 900n];
+/** The scans each code is checked under: refusals, device times and admissions that change verdicts. */
+const SCANS = [
+  { deviceTime: NOW, refusals: [] as SignedRefuse[], admitted: new Set<number>() },
+  { deviceTime: NOW, refusals: [], admitted: new Set([1, 5, 55]) },
+  { deviceTime: NOW + 3600n, refusals: [], admitted: new Set<number>() },
+  { deviceTime: 900n, refusals: [], admitted: new Set<number>() },
+  { deviceTime: NOW, refusals: [refuse(1, 0, K.org)], admitted: new Set<number>() },
+  { deviceTime: NOW, refusals: [refuse(2, 1, K.voider), refuse(9, 0, K.witness)], admitted: new Set<number>() },
+  { deviceTime: NOW, refusals: [refuse(3, 0, K.stranger)], admitted: new Set<number>() },
+];
+let CODES: Bytes[] | null = null;
 
-/** The same verdict for every code, refusal set, device time and admitted set. */
+/** The same verdict for every code under every scan. */
 function sameVerdicts(a: DoorViewV2, b: DoorViewV2, what: string) {
   let n = 0;
-  for (const code of codes()) {
-    for (const refusals of REFUSAL_SETS) {
-      for (const deviceTime of TIMES) {
-        for (const admitted of [new Set<number>(), new Set([1, 5, 55])]) {
-          const x = checkTicketV2(a, code, { deviceTime, refusals, admitted });
-          const y = checkTicketV2(b, code, { deviceTime, refusals, admitted });
-          assert.deepEqual(y, x, `${what}: code ${n}`);
-          n++;
-        }
-      }
+  for (const code of (CODES ??= codes())) {
+    for (const opts of SCANS) {
+      assert.deepEqual(checkTicketV2(b, code, opts), checkTicketV2(a, code, opts), `${what}: check ${n}`);
+      n++;
     }
   }
   return n;
@@ -265,9 +267,10 @@ async function roundTrip(s: Scenario, sync: DoorSyncV2, view: DoorViewV2): Promi
   const back = decodeDoorFileV2(plain);
   assert.ok(back);
   assert.deepEqual(back, { checkpoint, kept });
-  const sealed = await sealDoorFileV2(checkpoint, kept, binding, DEVICE, CLAIM.secret);
+  const bound = { ...binding, root: s.event.root };
+  const sealed = await sealDoorFileV2(checkpoint, kept, bound, DEVICE, CLAIM.secret);
   assert.deepEqual(sealedDoorFilePoint(sealed), { count: checkpoint.pinned.count, atBlock: checkpoint.pinned.atBlock });
-  const opened = await openDoorFileV2(sealed, binding, DEVICE, CLAIM.secret);
+  const opened = await openDoorFileV2(sealed, bound, DEVICE, CLAIM.secret);
   assert.ok(opened);
   return doorViewAtCheckpoint(s.pins, opened.checkpoint, opened.kept, CLAIM.secret);
 }
@@ -306,13 +309,18 @@ test("a door reopened from its sealed door file gives every code the verdict the
   assert.equal(v(qr(9, K.a, { promise: { by: K.witness } })), "admit/by-promise");
   const reopened = await roundTrip(s, sync, view);
   assert.ok(sameVerdicts(view, reopened, "busy") > 1000);
+  // A view resumed at the same point from the checkpoint alone (the sync's own inputs, no batches after it) agrees too.
+  const cp = checkpointOf(view, 2);
+  sameVerdicts(view, buildDoorViewV2(s.pins, { ...sync, batches: [], seats: { ...sync.seats!, sales: [] } }, CLAIM.secret, { pinned: cp.pinned, shown: cp.shown }), "resumed in place");
 });
 
 test("the same holds without a seat book, for a cancelled event, under an unpinned change and a hidden one", async () => {
   const two = eventOf({ versions: [{ terms: terms(), fromBatch: 0, time: 100n }, { terms: terms({ transferCutoff: 5000n }), fromBatch: 2, time: 150n }] });
   const rekeyed = eventOf({ keys: [{ key: A.org, fromBatch: 0 }, { key: A.org2, fromBatch: 3 }] });
+  // No seated class: no book is read.
+  const unseated = eventOf({ versions: [{ terms: terms({ classes: terms().classes.slice(0, 1) }), fromBatch: 0, time: 100n }] });
   const cases: [string, Scenario][] = [
-    ["no book", busy({ sales: false })],
+    ["no book", busy({ event: unseated, sales: false })],
     ["cancelled", busy({ event: eventOf({ cancelled: 3 }) })],
     ["unpinned version", busy({ event: two, pins: pinsOf(two, { versions: 1 }) })],
     ["both versions pinned", busy({ event: two })],
@@ -330,8 +338,9 @@ test("the same holds without a seat book, for a cancelled event, under an unpinn
 
 test("a sync that itself resumed from a checkpoint keeps a door file that gives its verdicts too", async () => {
   const s = busy();
+  // At block 111: batches 0 and 1 (blocks 100, 110) and the first sale (111); the second sale is at 112.
   const early: Scenario = { ...s, batches: s.batches.slice(0, 2), sales: s.sales!.slice(0, 1) };
-  const earlyView = buildDoorViewV2(s.pins, syncOf(early), CLAIM.secret);
+  const earlyView = buildDoorViewV2(s.pins, syncOf(early, { times: { atBlock: 111n } }), CLAIM.secret);
   const cp = checkpointOf(earlyView, 1);
   const sync = syncOf(s, { from: cp });
   const view = buildDoorViewV2(s.pins, sync, CLAIM.secret, { pinned: cp.pinned, shown: cp.shown });

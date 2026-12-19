@@ -15,6 +15,7 @@
 // A view can resume from a checkpoint (checkpoint-v2.ts): then the sync holds only what came after it.
 
 import { equal, toHex, type Bytes } from "./bytes.ts";
+import { encodeDoorFileV2, type CheckpointV2, type DoorKeptV2 } from "./checkpoint-v2.ts";
 import { classOfSlot, type ClassRange } from "./classes.ts";
 import {
   CLOCK_WARNING_SECONDS,
@@ -276,6 +277,47 @@ export function buildDoorViewV2(pins: DoorPins, sync: DoorSyncV2, claimSecret: B
     deviceTimeAtSync: sync.deviceTimeAtSync,
     latestBlockTime: sync.latestBlockTime,
   };
+}
+
+/**
+ * The door's view at its checkpoint, without the network: what `buildDoorViewV2` gave for the sync that left the
+ * checkpoint, from the checkpoint and that sync's kept data (`keptOfSync`), both opened from the door file's seal.
+ * Every code then gets the verdict it got under the view the sync returned (with the same pins), since a resumed read
+ * gives the full read's result. The registry snapshot is rebuilt from the states (the event, its keys, each version's
+ * first batch and verdict) and the kept data (each version's terms and time); no batch or sale is read beyond them.
+ *
+ * Under pins changed since (a new pass), the view is the one a sync at the checkpoint's block would give under them:
+ * CheckpointNotResumable when they accept part of what the checkpoint showed (the door then syncs before it scans).
+ */
+export function doorViewAtCheckpoint(pins: DoorPins, checkpoint: CheckpointV2, kept: DoorKeptV2, claimSecret: Bytes): DoorViewV2 {
+  // Checks the kept data against the states (and the checkpoint itself) before anything is rebuilt from it.
+  encodeDoorFileV2(checkpoint, kept);
+  const s = checkpoint.shown ?? checkpoint.pinned;
+  const event: EventSnapshot = {
+    chainId: s.chainId,
+    pool: s.pool.slice(),
+    eventKey: s.eventKey.slice(),
+    N: s.N,
+    root: s.root.slice(),
+    cancelled: s.cancelled,
+    cancelledFromBatch: s.cancelledFromBatch,
+    versions: s.versions.map((v, j) => ({ terms: kept.versions[j]!.terms.slice(), fromBatch: v.fromBatch, time: kept.versions[j]!.time })),
+    keys: s.keys.map((k) => ({ key: k.key.slice(), fromBatch: k.fromBatch })),
+  };
+  const sync: DoorSyncV2 = {
+    event,
+    count: s.count,
+    atBlock: s.atBlock,
+    // Every batch below the count is in the states, and there is none after it.
+    batches: [],
+    covered: null,
+    // The sales the states judged are every sale up to their block: none after it.
+    seats: s.book === null ? null : { book: s.book.slice(), versionBlocks: s.versions.map((v) => v.block), sales: [] },
+    syncTime: kept.syncTime,
+    deviceTimeAtSync: kept.deviceTimeAtSync,
+    latestBlockTime: kept.latestBlockTime,
+  };
+  return buildDoorViewV2(pins, sync, claimSecret, { pinned: checkpoint.pinned, shown: checkpoint.shown });
 }
 
 function sameState(a: SlotState, b: SlotState): boolean {
