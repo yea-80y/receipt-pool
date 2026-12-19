@@ -25,6 +25,36 @@ test("pad(q) is the smallest of 2, 4, 8, 12 that holds q; an order holds 1 to 10
     [2, 2, 4, 4, 8, 8, 8, 8, 12, 12],
   );
   for (const q of [0, 11, -1, 1.5, Number.NaN]) assert.throws(() => padSize(q), /order of 1 to 10 tickets/, String(q));
+  // The steps are the rule's, not a caller's to change.
+  assert.ok(Object.isFrozen(PAD_STEPS));
+  assert.throws(() => (PAD_STEPS as number[]).push(16));
+});
+
+test("a draw in the uneven top of the 32-bit range is drawn again, so no place is likelier", () => {
+  // q = 3: three claims, one decoy, then the Fisher-Yates draws below 4, below 3, below 2. Below 3, 0xffffffff is in
+  // the top part that 3 does not divide evenly (2^32 = 3 x 1431655765 + 1): it is drawn again, never taken mod 3.
+  const draws = [0, 0xffffffff, 1, 0];
+  let decoyGiven = false;
+  const source = (n: number): Bytes => {
+    if (n === ENTRY_SIZE && !decoyGiven) {
+      decoyGiven = true;
+      return new Uint8Array(ENTRY_SIZE).fill(0xaa);
+    }
+    assert.equal(n, 4);
+    const x = draws.shift();
+    assert.ok(x !== undefined, "more draws than the shuffle needs");
+    return new Uint8Array([x >>> 24, (x >>> 16) & 255, (x >>> 8) & 255, x & 255]);
+  };
+  const [c0, c1, c2] = claims(3) as [Bytes, Bytes, Bytes];
+  const d = new Uint8Array(ENTRY_SIZE).fill(0xaa);
+  // [c0 c1 c2 d] -> j=3,k=0: [d c1 c2 c0] -> j=2: 0xffffffff again, then k=1: [d c2 c1 c0] -> j=1,k=0: [c2 d c1 c0]
+  assert.deepEqual(padOrder([c0, c1, c2], source), [c2, d, c1, c0]);
+  assert.deepEqual(draws, []);
+});
+
+test("a random source that gives fewer or more bytes than asked is refused, never padded with a short decoy", () => {
+  assert.throws(() => padOrder(claims(1), (n) => new Uint8Array(n - 1).fill(7)), /random source gave 159 bytes/);
+  assert.throws(() => padOrder(claims(3), (n) => new Uint8Array(n + 1).fill(7)), /random source gave 161 bytes/);
 });
 
 test("the set holds every claim exactly once and decoys for the rest, every entry 160 bytes and no two alike", () => {

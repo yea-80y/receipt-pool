@@ -93,6 +93,20 @@ test("a witness's Paid and promise for a slot of its range, in time, pass: with 
   const long = check(sale(5, { expiresAt: 9_000n }));
   assert.ok(long.ok);
   assert.equal(long.promiseUntil, 2_000n);
+  // A witness listed twice for the slot: its latest notAfter still in time is the one that counts, in either order.
+  for (const twice of [
+    [{ key: A.w1, notAfter: 1_800n, firstSlot: 0, slotCount: 20 }, { key: A.w1, notAfter: 2_500n, firstSlot: 0, slotCount: 10 }],
+    [{ key: A.w1, notAfter: 2_500n, firstSlot: 0, slotCount: 10 }, { key: A.w1, notAfter: 1_800n, firstSlot: 0, slotCount: 20 }],
+  ]) {
+    const r2 = check(sale(5, { expiresAt: 9_000n }), NOW, terms({ witnesses: twice }));
+    assert.ok(r2.ok);
+    assert.equal(r2.postBy, 2_500n);
+    assert.equal(r2.promiseUntil, 2_500n);
+    // Past the later listing's range only the other one holds.
+    const r3 = check(sale(15, { expiresAt: 9_000n }), NOW, terms({ witnesses: twice }));
+    assert.ok(r3.ok);
+    assert.equal(r3.postBy, 1_800n);
+  }
 });
 
 test("the Paid must be the device's own ticket: event, tag, owner, ref and flags as sent", () => {
@@ -130,6 +144,10 @@ test("the Paid signer must be a witness listed for that slot, in its time; never
   assert.equal(reason(check(sale(5, { paidBy: K.stranger, promiseBy: K.w1 }))), "not-a-witness");
   assert.equal(reason(check(sale(5, { paidBy: K.issuer, promiseBy: K.w1 }))), "not-a-witness");
   assert.equal(reason(check(sale(25, { paidBy: K.w1 }))), "not-a-witness", "w1 past its range");
+  // The range's edges: its last slot is w1's, the next (still hidden claims, in class 1) is not.
+  assert.equal(reason(check(sale(19, { paidBy: K.w1 }))), "ok", "w1's last slot");
+  assert.equal(reason(check(sale(20, { paidBy: K.w1 }))), "not-a-witness", "one past w1's range");
+  assert.equal(reason(check(sale(20, { paidBy: K.w2, promiseBy: K.w1 }))), "promise-not-a-witness", "a promise one past w1's range");
   assert.equal(reason(check(sale(5), 2_001n)), "not-a-witness", "past notAfter");
   assert.equal(reason(check(sale(5, { expiresAt: 2_000n }), 2_000n)), "ok", "at notAfter is in time");
   const s = sale(5);

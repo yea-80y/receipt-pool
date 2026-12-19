@@ -735,6 +735,10 @@ test("a door's admissions come out as records and go back in: a reopened door re
   // The records are copies: changing them changes nothing in the door.
   door.admissions().pop();
   assert.equal(door.admissions().length, 2);
+  const handed = door.admissions()[0]!;
+  handed.at = 0n;
+  handed.reason = "by-promise";
+  assert.deepEqual(door.admissions()[0], { slot: 7, at: NOW, reason: "on-chain" });
 
   // Closed and reopened on the same view (or a newer one): its admissions come back in.
   const again = new DoorV2(view, undefined, door.admissions());
