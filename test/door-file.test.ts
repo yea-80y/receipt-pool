@@ -24,6 +24,7 @@ import {
   decodeDoorFileV2,
   doorViewAtCheckpoint,
   emptyTermsV2,
+  encodeCheckpointV2,
   encodeDoorFileV2,
   encodeTermsV2,
   encodeTicketQr,
@@ -363,6 +364,46 @@ test("the kept data is the sync's own: versions as the states pin them, and the 
   assert.throws(() => encodeDoorFileV2(cp, { ...kept, versions: [{ ...kept.versions[0]!, time: 101n }] }), /versions/);
   assert.throws(() => encodeDoorFileV2(cp, { ...kept, syncTime: -1n }), /syncTime/);
   assert.throws(() => encodeDoorFileV2(cp, { ...kept, latestBlockTime: 1n << 64n }), /latestBlockTime/);
+  // A view is never built from kept data the checkpoint does not pin: other terms bytes, or a version short.
+  const otherTerms = { ...kept, versions: [{ terms: encodeTermsV2(terms({ transferCutoff: 999n })), time: kept.versions[0]!.time }, ...kept.versions.slice(1)] };
+  assert.throws(() => doorViewAtCheckpoint(s.pins, cp, otherTerms, CLAIM.secret), /versions/);
+  assert.throws(() => doorViewAtCheckpoint(s.pins, cp, { ...kept, versions: kept.versions.slice(1) }, CLAIM.secret), /versions/);
+
+  // The plain layout as the spec states it, written here on its own; the decoder judges the kept data it reads.
+  const be = (x: bigint, n: number) => Uint8Array.from({ length: n }, (_, k) => Number((x >> BigInt(8 * (n - 1 - k))) & 255n));
+  const plainOf = (c: CheckpointV2, k: DoorKeptV2) => {
+    const cpBytes = encodeCheckpointV2(c);
+    return concat(
+      new Uint8Array([0x24]),
+      be(BigInt(cpBytes.length), 4),
+      cpBytes,
+      be(BigInt(k.versions.length), 4),
+      ...k.versions.flatMap((v) => [be(BigInt(v.terms.length), 4), v.terms, be(v.time, 8)]),
+      be(k.syncTime, 8),
+      be(k.deviceTimeAtSync, 8),
+      k.latestBlockTime === null ? new Uint8Array([0]) : concat(new Uint8Array([1]), be(k.latestBlockTime, 8)),
+    );
+  };
+  assert.deepEqual(plainOf(cp, kept), encodeDoorFileV2(cp, kept));
+  assert.deepEqual(plainOf(cp, { ...kept, latestBlockTime: 77n }), encodeDoorFileV2(cp, { ...kept, latestBlockTime: 77n }));
+  assert.equal(decodeDoorFileV2(plainOf(cp, otherTerms)), null);
+  assert.equal(decodeDoorFileV2(plainOf(cp, { ...kept, versions: [{ ...kept.versions[0]!, time: 101n }] })), null);
+
+  // Under a change the pins do not cover the checkpoint holds two reads: the pinned one's versions must lead the shown
+  // one's, or the file is refused.
+  const two = eventOf({ versions: [{ terms: terms(), fromBatch: 0, time: 100n }, { terms: terms({ transferCutoff: 5000n }), fromBatch: 2, time: 150n }] });
+  const s2 = busy({ event: two, pins: pinsOf(two, { versions: 1 }) });
+  const sync2 = syncOf(s2);
+  const cp2 = checkpointOf(buildDoorViewV2(s2.pins, sync2, CLAIM.secret), 2);
+  assert.ok(cp2.shown !== null);
+  const kept2 = keptOfSync(sync2, cp2);
+  assert.deepEqual(decodeDoorFileV2(encodeDoorFileV2(cp2, kept2)), { checkpoint: cp2, kept: kept2 });
+  const pv = cp2.pinned.versions[0]!;
+  for (const pinnedVersions of [[{ ...pv, pin: keccakString("another version") }], [{ ...pv, fromBatch: pv.fromBatch + 1 }], [...cp2.shown.versions, pv]]) {
+    const bad = { ...cp2, pinned: { ...cp2.pinned, versions: pinnedVersions } };
+    assert.throws(() => encodeDoorFileV2(bad, kept2), /lead/);
+    assert.equal(decodeDoorFileV2(plainOf(bad, kept2)), null);
+  }
 });
 
 test("a door file is strict: another format, a cut, a byte more or a changed byte does not decode or open", async () => {
@@ -397,6 +438,37 @@ test("a door file is strict: another format, a cut, a byte more or a changed byt
   const relabelled = sealed.slice();
   relabelled[0] = 0x23;
   assert.equal(await openCheckpointV2(relabelled, binding, DEVICE, CLAIM.secret), null);
+
+  // The seal as the spec states it, derived here on its own: HKDF-SHA256(device secret, salt, "receipt-pool/door-file/v2"
+  // || 0x00 || claim secret) gives the AES-256-GCM key (32) and iv (12); AAD = header || binding; header = 0x25 || salt
+  // || count u64 || atBlock u64.
+  const be = (x: bigint, n: number) => Uint8Array.from({ length: n }, (_, k) => Number((x >> BigInt(8 * (n - 1 - k))) & 255n));
+  const header = sealed.slice(0, 49);
+  assert.deepEqual(header.slice(33), concat(be(BigInt(cp.pinned.count), 8), be(cp.pinned.atBlock, 8)));
+  const bindingBytes = concat(be(binding.chainId, 32), binding.pool, binding.registry, binding.eventKey, be(BigInt(binding.N), 4), binding.root);
+  const ikm = await crypto.subtle.importKey("raw", new Uint8Array(DEVICE), "HKDF", false, ["deriveBits"]);
+  const info = new Uint8Array(concat(new TextEncoder().encode("receipt-pool/door-file/v2"), new Uint8Array([0]), CLAIM.secret));
+  const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(header.slice(1, 33)), info }, ikm, 44 * 8));
+  const aes = await crypto.subtle.importKey("raw", bits.slice(0, 32), "AES-GCM", false, ["decrypt"]);
+  const opened = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bits.slice(32), additionalData: new Uint8Array(concat(header, bindingBytes)) }, aes, new Uint8Array(sealed.slice(49)));
+  assert.deepEqual(new Uint8Array(opened), plain);
+
+  // Sealed here the same way, a file opens; one whose clear count or block is not its content's is refused even
+  // though it opens (only a holder of the key can write one, and it is still not used).
+  const sealAt = async (count: bigint, atBlock: bigint) => {
+    const h = concat(new Uint8Array([0x25]), header.slice(1, 33), be(count, 8), be(atBlock, 8));
+    const enc = await crypto.subtle.importKey("raw", bits.slice(0, 32), "AES-GCM", false, ["encrypt"]);
+    return concat(h, new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: bits.slice(32), additionalData: new Uint8Array(concat(h, bindingBytes)) }, enc, new Uint8Array(plain))));
+  };
+  const count = BigInt(cp.pinned.count);
+  assert.deepEqual(await openDoorFileV2(await sealAt(count, cp.pinned.atBlock), binding, DEVICE, CLAIM.secret), { checkpoint: cp, kept });
+  assert.equal(await openDoorFileV2(await sealAt(count + 1n, cp.pinned.atBlock), binding, DEVICE, CLAIM.secret), null);
+  assert.equal(await openDoorFileV2(await sealAt(count, cp.pinned.atBlock - 1n), binding, DEVICE, CLAIM.secret), null);
+
+  // A file is sealed only to its own event's binding.
+  for (const other of [{ ...binding, eventKey: keccakString("another event") }, { ...binding, root: keccakString("another root") }, { ...binding, N: N + 1 }, { ...binding, chainId: 1n }]) {
+    await assert.rejects(sealDoorFileV2(cp, kept, other, DEVICE, CLAIM.secret), /another event/);
+  }
 });
 
 test("reopened under a pass that accepts part of what the checkpoint showed: read from the start, never a guess", () => {
