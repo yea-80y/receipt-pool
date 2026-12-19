@@ -398,10 +398,12 @@ test("a tick, a deadline or a send limit that could make the clock's cancel late
     [{ tickSeconds: 12 }, /could be 21.5 s late/],
     [{ rpc: { sendTimeoutMs: 4_000 } }, /could be 22 s late .* more than the 18 s the margin leaves/],
     [{ marginSeconds: 20 }, /more than the 8 s the margin leaves \(marginSeconds 20 - blockSeconds 2 - 10 s for the clock\)/],
+    [{ tickDeadlineSeconds: 4, rpc: { sendTimeoutMs: 3_000 } }, /a look's walk of cancels could take 9 s/],
   ] as const) {
     const p = start(op.url, cfg);
     const ended = await p.exit;
-    assert.equal(ended.code, 1, JSON.stringify(cfg));
+    // A refused start: the same config is refused again, so the supervisor must not restart it (the README).
+    assert.equal(ended.code, 2, JSON.stringify(cfg));
     assert.match(p.io.err, said);
     assert.deepEqual([op.asked, existsSync(p.dataDir)], [[], false], "nothing asked, nothing opened");
   }

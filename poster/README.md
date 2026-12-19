@@ -10,8 +10,12 @@ Beside the program, three things are the operator's:
 - **A supervisor that restarts it at once.** A tick cut at its deadline that has not ended 2 s later ends the
   program with exit code 1 and the line `a cut tick did not end within 2000 ms: exiting; ...`. Nothing is sent
   while it is down; a restart replays the journal and starts with the clock's cancels. Exit code 0 is a stop
-  (SIGINT or SIGTERM); restart on every other exit. With systemd: `Restart=on-failure` and `RestartSec=0`, and
-  `StartLimitIntervalSec=0` under `[Unit]`, or it gives up after 5 starts in 10 s.
+  (SIGINT or SIGTERM). Exit code 2 is a refused start, its line on stderr beginning `refused to start:`: its
+  configuration or key files, its journal against the chain (a gas key that has sent what the journal does not
+  hold), an inbox port another program holds, or a send operator that shows its pool. The same start is refused
+  again, so it must not be restarted: a person must look. Restart on every other exit. With systemd:
+  `Restart=on-failure`, `RestartSec=0` and `RestartPreventExitStatus=2`, and `StartLimitIntervalSec=0` under
+  `[Unit]`, or it gives up after 5 starts in 10 s. The code is the main process's: `npm start` passes it on.
 - **A watchdog outside the process.** Every timer of the program, the tick's deadline included, runs on its one
   thread: a thread held (a hung disk, a paused machine) holds the deadline too, so nothing inside the program cuts
   that tick. It says so only afterwards (`slow: the program's one thread was held for ... ms`). While it ticks it

@@ -78,6 +78,17 @@ interface FileConfig {
 
 const LOOP_DELAY_ALARM_MS = 1_000;
 
+/**
+ * The exit code of a refused start: anything that ends the start before the first tick, other than the send
+ * operator's own answer. Its configuration, its key files, its journal against the chain, an inbox port another
+ * program holds, or a send operator that shows its pool: the same start is refused again, so a supervisor must not
+ * restart it (systemd: `RestartPreventExitStatus=2`, see the README). Exit code 1 is the rest: a cut tick that did not
+ * end, or an error the send operator answered at the start, which its next answer may not repeat. 0 is a stop.
+ */
+const REFUSED_EXIT = 2;
+/** Set once the start is over and the first tick is next: an error after it is no refusal. */
+let running = false;
+
 async function main() {
   const path = process.argv[2];
   if (!path) throw new Error("usage: main.ts <config.json>");
@@ -151,8 +162,13 @@ async function main() {
   const server = createServer(
     inbox(store, { tills: new Set(tills.keys()), openPerMinute: c.inbox.openPerMinute, ...(c.inbox.maxActiveBookings ? { maxActiveBookings: c.inbox.maxActiveBookings } : {}) }),
   );
-  await new Promise<void>((r) => server.listen(c.inbox.port, c.inbox.host, r));
+  // A port another program holds ends the start as a refusal, not as an error no one handles.
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(c.inbox.port, c.inbox.host, () => (server.off("error", reject), resolve()));
+  });
   console.log(`${c.mode}: ${keys.poster.length} poster keys, inbox on ${c.inbox.host}:${c.inbox.port}, window ${schedule.windowSeconds} s`);
+  running = true;
 
   let lastState: string | null = null;
   const limits = {
@@ -229,6 +245,7 @@ async function runMirror(c: FileConfig): Promise<void> {
     maxPerTick: c.mirror?.maxPerTick ?? 50,
   });
   console.log(`mirror: from batch ${mirror.mirrored.count}`);
+  running = true;
   // A stop ends the wait between ticks at once, and a tick in flight is given the time a cut tick gets before the
   // program exits: the mirror sends nothing, and what it has stored is found again at its next start.
   const stop = new AbortController();
@@ -264,6 +281,7 @@ async function runMirror(c: FileConfig): Promise<void> {
 main().catch((e) => {
   // Stopped while starting: nothing was running yet.
   if (e instanceof Stopped) process.exit(0);
-  console.error((e as Error).message);
-  process.exit(1);
+  const refused = !running && !(e instanceof RpcError);
+  console.error(`${refused ? "refused to start: " : ""}${(e as Error).message}`);
+  process.exit(refused ? REFUSED_EXIT : 1);
 });
