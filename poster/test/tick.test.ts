@@ -390,51 +390,87 @@ test("a send operator that answers slowly cuts every walk part way when the walk
   assert.deepEqual(await run(8_000, 2_400, 1), { ends: ["whole"], pooled: ["cancel", "cancel"], refused: [] });
 });
 
-test("the upkeep still sends a cancel it signs anew for a key whose walk got no answer this tick: the re-price of the silent one, and before it the re-price of one above it", async () => {
-  // The market passes every cancel's price by the upkeep, and the operator, silent at every look for one nonce's
-  // cancel, answers by then: what the upkeep re-prices is another transaction, and goes.
-  const MARKET = 10n ** 12n;
-  const run = async (p: P, silentNonce: number) => {
-    let looking = true;
-    const sent: { at: "look" | "upkeep"; nonce: number; raw: Hex }[] = [];
-    p.hooks.around = async (name, args, go) => {
-      if (name === "baseFee") {
-        looking = false; // the tick's last look is over: its next sends are the upkeep's
-        p.chain.baseFeeWei = MARKET;
-      }
-      if (name !== "broadcast") return go();
-      const raw = args[0] as Hex;
-      const { nonce } = p.chain.txOf(raw)!;
-      sent.push({ at: looking ? "look" : "upkeep", nonce, raw });
-      return looking && nonce === silentNonce ? "no answer: eth_sendRawTransaction: fetch failed" : go();
-    };
-    await p.tick();
-    p.hooks.around = null;
-    const cancel = (n: number) => p.store.lane(0).find((a) => a.nonce === n)!.cancel!;
-    const silentRaw = sent.find((s) => s.nonce === silentNonce)!.raw;
-    return {
-      sent: sent.map((s) => [s.at, s.nonce, s.raw === silentRaw ? "silent" : s.raw === cancel(s.nonce).raw ? "re-priced" : "first"]),
-      pooled: [0, 1].filter((n) => p.chain.pooled(0, n) !== null).map((n) => [p.chain.pooled(0, n)!.hash === cancel(n).hash, cancel(n).maxFeePerGas >= MARKET]),
-    };
+/** A market above every cancel's price by the upkeep, so the upkeep re-prices each cancel it sends. */
+const MARKET = 10n ** 12n;
+
+/**
+ * One tick in which the operator gives no answer for nonce `silentNonce`'s cancel at every look and the market passes
+ * every cancel's price before the upkeep. The upkeep's send of that nonce's re-price gets `upkeep` (taken by default);
+ * every other send is answered. What was sent, at the look or the upkeep, as the silent cancel, a re-price or a first
+ * cancel; whether each nonce's journaled cancel is the one in the pool, at the market; and the tick's alarm.
+ */
+async function afterSilentWalk(p: P, silentNonce: number, upkeep: string | null = null) {
+  let looking = true;
+  const sent: { at: "look" | "upkeep"; nonce: number; raw: Hex }[] = [];
+  p.hooks.around = async (name, args, go) => {
+    if (name === "baseFee") {
+      looking = false; // the tick's last look is over: its next sends are the upkeep's
+      p.chain.baseFeeWei = MARKET;
+    }
+    if (name !== "broadcast") return go();
+    const raw = args[0] as Hex;
+    const { nonce } = p.chain.txOf(raw)!;
+    sent.push({ at: looking ? "look" : "upkeep", nonce, raw });
+    if (nonce !== silentNonce) return go();
+    if (looking) return noAnswer("eth_sendRawTransaction: fetch failed");
+    return upkeep ?? go();
   };
+  const { r } = await p.tick();
+  p.hooks.around = null;
+  const cancel = (n: number) => p.store.lane(0).find((a) => a.nonce === n)!.cancel!;
+  const silentRaw = sent.find((s) => s.nonce === silentNonce)!.raw;
+  return {
+    sent: sent.map((s) => [s.at, s.nonce, s.raw === silentRaw ? "silent" : s.raw === cancel(s.nonce).raw ? "re-priced" : "first"]),
+    pooled: [0, 1].filter((n) => p.chain.pooled(0, n) !== null).map((n) => [p.chain.pooled(0, n)!.hash === cancel(n).hash, cancel(n).maxFeePerGas >= MARKET]),
+    alarm: [r.silentCancels.map((c) => c.root), r.sendSilentSeconds, cancelNotSent(r).length],
+  };
+}
+
+/** One post of key 0 past its margin. */
+async function onePastMargin(): Promise<{ p: P; root: Hex }> {
+  const p = await setup(1);
+  await pending(p);
+  p.at(0, 270);
+  return { p, root: p.store.openBatches()[0]!.root };
+}
+
+test("the upkeep still sends a cancel it signs anew for a key whose walk got no answer this tick: the re-price of the silent one, and before it the re-price of one above it; once taken, the tick says no cancel unsent", async () => {
+  // The market passes every cancel's price by the upkeep, and the operator, silent at every look for one nonce's
+  // cancel, answers by then: what the upkeep re-prices is another transaction, and goes. It is in the pool when the
+  // tick ends, so the tick does not page for it.
   // One post past its margin: its cancel twice at each of the four looks, no answer; in the upkeep its re-price.
-  const one = await setup(1);
-  await pending(one);
-  one.at(0, 270);
-  assert.deepEqual(await run(one, 0), {
+  const { p: one } = await onePastMargin();
+  assert.deepEqual(await afterSilentWalk(one, 0), {
     sent: [...Array.from({ length: 8 }, () => ["look", 0, "silent"]), ["upkeep", 0, "re-priced"]],
     pooled: [[true, true]],
+    alarm: [[], null, 0],
   });
   // Two: nonce 1's cancel taken at every look, nonce 0's then twice with no answer; in the upkeep both re-priced and
   // sent, highest first.
   const { p: two } = await twoOnOneKey();
-  assert.deepEqual(await run(two, 0), {
+  assert.deepEqual(await afterSilentWalk(two, 0), {
     sent: [...Array.from({ length: 4 }, () => [["look", 1, "first"], ["look", 0, "silent"], ["look", 0, "silent"]]).flat(), ["upkeep", 1, "re-priced"], ["upkeep", 0, "re-priced"]],
     pooled: [
       [true, true],
       [true, true],
     ],
+    alarm: [[], null, 0],
   });
+});
+
+test("the alarm for a cancel the looks got no answer for stands unless the upkeep's send of that cancel is taken: not when it is refused or unanswered, nor when only a cancel above it is taken", async () => {
+  for (const [upkeep, why] of [
+    ["replacement transaction underpriced", "refused: not in the pool"],
+    [noAnswer("eth_sendRawTransaction: fetch failed"), "no answer again"],
+  ] as const) {
+    const { p, root } = await onePastMargin();
+    const got = await afterSilentWalk(p, 0, upkeep);
+    assert.deepEqual([got.sent.at(-1), got.pooled, got.alarm], [["upkeep", 0, "re-priced"], [[false, true]], [[root], 0, 1]], why);
+  }
+  // The cancel above it re-priced and taken, its own re-price with no answer: the alarm is the silent one's still.
+  const { p, roots } = await twoOnOneKey();
+  const got = await afterSilentWalk(p, 0, noAnswer("eth_sendRawTransaction: fetch failed"));
+  assert.deepEqual([got.sent.slice(-2), got.alarm], [[["upkeep", 1, "re-priced"], ["upkeep", 0, "re-priced"]], [[roots[0]], 0, 1]]);
 });
 
 test("a tick cut or failed after its clock's step got no answer for a cancel hands back its report so far, the alarm in it", async () => {
