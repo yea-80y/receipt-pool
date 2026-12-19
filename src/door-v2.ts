@@ -479,16 +479,70 @@ export function checkTicketV2(
   return verdict("refuse", "no-ticket", slot);
 }
 
-/** One lead device: keeps its own admissions, one per slot. */
+/** One admission a door made: the slot, the device time of the scan and why it was green. */
+export interface AdmissionV2 {
+  slot: number;
+  at: bigint;
+  reason: "on-chain" | "by-promise";
+}
+
+/**
+ * One lead device: keeps its own admissions, one per slot.
+ *
+ * THE RULE: an admission is written to the device's store before green is shown. A door that shows green first and
+ * is closed (a crash, a flat battery, the app swiped away) before it writes reopens without that admission, and the
+ * same code is green again. `scanAndKeep` does it in that order; a caller of `scan` must write the admission (it is
+ * the last of `admissions()`) before it shows the verdict. A reopened door is given its stored admissions back.
+ */
 export class DoorV2 {
-  private admitted = new Set<number>();
+  private admitted = new Map<number, AdmissionV2>();
   constructor(
     public view: DoorViewV2,
     public policy: DoorPolicy = DEFAULT_DOOR_POLICY,
-  ) {}
+    admitted: Iterable<AdmissionV2> = [],
+  ) {
+    for (const a of admitted) {
+      if (
+        !Number.isInteger(a.slot) ||
+        a.slot < 0 ||
+        a.slot >= view.pins.N ||
+        typeof a.at !== "bigint" ||
+        (a.reason !== "on-chain" && a.reason !== "by-promise")
+      ) {
+        // A store that holds something else is not "nobody in yet": refuse it rather than admit a second time.
+        throw new Error(`not an admission of this event: slot ${String(a.slot)}`);
+      }
+      if (!this.admitted.has(a.slot)) this.admitted.set(a.slot, { slot: a.slot, at: a.at, reason: a.reason });
+    }
+  }
+
+  /** Every admission, in the order made (those given back first), as fresh records. */
+  admissions(): AdmissionV2[] {
+    return [...this.admitted.values()].map((a) => ({ ...a }));
+  }
+
+  /** Checks a code and records a green in memory only: see the rule above. */
   scan(qr: Bytes, deviceTime: bigint, refusals: SignedRefuse[] = []): Verdict {
-    const v = checkTicketV2(this.view, qr, { deviceTime, refusals, admitted: this.admitted, policy: this.policy });
-    if (v.result === "admit" && v.slot !== null) this.admitted.add(v.slot);
+    const v = checkTicketV2(this.view, qr, { deviceTime, refusals, admitted: new Set(this.admitted.keys()), policy: this.policy });
+    if (v.result === "admit" && v.slot !== null) this.admitted.set(v.slot, { slot: v.slot, at: deviceTime, reason: v.reason as AdmissionV2["reason"] });
+    return v;
+  }
+
+  /**
+   * Checks a code and, when it is green, has `keep` write the admission before the verdict is returned. The slot is
+   * taken at once, so a second scan of the same code while the write runs says "already in". If `keep` fails, the
+   * slot is given back and the error is thrown: no verdict, so no green. A non-green verdict writes nothing.
+   */
+  async scanAndKeep(qr: Bytes, deviceTime: bigint, refusals: SignedRefuse[], keep: (a: AdmissionV2) => Promise<void> | void): Promise<Verdict> {
+    const v = this.scan(qr, deviceTime, refusals);
+    if (v.result !== "admit" || v.slot === null) return v;
+    const a = this.admitted.get(v.slot)!;
+    try {
+      await keep({ ...a });
+    } catch (e) {
+      this.admitted.delete(v.slot);
+      throw e;
+    }
     return v;
   }
 }

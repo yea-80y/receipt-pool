@@ -1081,7 +1081,9 @@ order; every failure names its reason.
    "by promise" (or "already in"); with one, the change is hidden or it holds under the pinned or the shown terms ->
    grey "event changed".
 8. Otherwise: owned -> red "another owner"; a hidden change -> grey "event changed"; else red "no ticket".
-9. One admission per slot: the device records a slot when it shows green.
+9. One admission per slot: the device writes the admission (slot, device time, "on chain" or "by promise") to its own
+   store **before** it shows green, and a store write that fails shows no green. A door reopened after it was closed
+   reads its stored admissions back before its first scan (`DoorV2`, `scanAndKeep`).
 10. Live codes (door policy, §7.7): when the policy asks for live codes, a code that is static ("live code needed"),
    or live with `at` more than the tolerance from the device clock either way ("code out of date"), is held back
    (amber, "show the code again") wherever it would be admitted or grey. An amber answer is not an admission attempt.
