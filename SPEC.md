@@ -1348,13 +1348,15 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
   of the current period, so a ticket can move once a period with no account and no request that names it. Sales and
   moves use the same passes: a poster cannot tell a sale from a gift or a decoy. At least 18 places a batch go to
   entries with a pass; at most 6 to an open, pass-less route (rate-limited, at most two different entries a tag).
-- **Padding** *(not yet built)*. `pad(q)` = the smallest of (P) 2, 4, 8, 12 that is >= q; an order holds at most (P) 10
-  tickets. The device submits exactly `pad(q)` entries: its claims, and uniform random 160-byte decoys for the rest.
+- **Padding**. `pad(q)` = the smallest of (P) 2, 4, 8, 12 that is >= q; an order holds at most (P) 10 tickets. The
+  device submits exactly `pad(q)` entries: its claims, and uniform random 160-byte decoys for the rest, in uniformly
+  random order, no two alike (`padOrder`). It makes the set once and keeps it before the first send: a retry sends the
+  same bytes, since fresh decoys would show which entries stayed (the claims).
 - **Filler.** The poster fills every place that has no entry with 160 uniform random bytes.
 - **Booking.** An announced on-sale books `ceil(2S / 18)` extra batches (S = its announced supply, N if none), posted
   evenly through its first hour; booked at least an hour ahead from public facts only; never extended, cut or
   reshaped; never by the count left. (The built poster books ceil(S / 18); the factor 2 follows the padding rule,
-  not yet built.)
+  which the poster does not count yet.)
 - **Rate levels** *(not yet built)*. Level k posts `8^k` batches every window (P), full or not. At a window's end the
   poster moves to the lowest level that would clear its queue within one window; it never moves up for less. A level
   is held for at least (P) 36 windows and then drops one level at a time while the queue is empty. Levels and their

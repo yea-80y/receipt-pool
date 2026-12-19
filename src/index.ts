@@ -25,6 +25,7 @@ export * from "./door-v2.ts";
 export * from "./claim.ts";
 export * from "./seat-sale.ts";
 export * from "./seatbook.ts";
+export * from "./order.ts";
 // Only the hidden-key API: the file's field helpers (P, mod, sqrt, ...) have names too generic for the top level.
 export {
   hiddenKeyPair,
