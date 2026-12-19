@@ -1260,8 +1260,9 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
     read of it showed a batch of the other set carrying it, when its post was in a block before a read showed that
     batch, or a third party landed it after the replacement went out. A batch not yet final that a read shows without
     its bytes (no source gave them, or the poster has not asked for them yet) binds nothing. While a read shows it so,
-    the poster's batches carry filler only, and it keeps the batch's root and raises an alarm on every tick until the
-    batch is final or a read shows it with its bytes. If the batch leaves the chain first, nothing holds its entries:
+    the poster's batches carry filler only, and it keeps the batch's root and raises an alarm on every tick until a
+    read shows the batch with its bytes, or the poster takes it in as final, which needs its bytes too: a batch final
+    without them stays noted. If the batch leaves the chain first, nothing holds its entries:
     the poster may place one in a new payload, and whoever kept the replaced block can set the two side by side.
     Signing the same batch again with the same seq needs no such wait: of two posts with one seq only one can land.
   - **One unlanded post a poster key.** No `Post` is signed for a key while an earlier one of that key has neither
