@@ -48,6 +48,7 @@ import { readResultV2ToJson, readerStateV2ToJson } from "../../scripts/lib/json-
 import { resumeDiffers } from "../../scripts/lib/cut-v2.ts";
 import {
   SOLD_TOPIC,
+  Stopped,
   SyncError,
   httpTransport,
   syncDoorV2,
@@ -80,7 +81,7 @@ import {
   type SeatEvent,
   type SeatPurchase,
 } from "../../scripts/lib/anvil.ts";
-import { flipLast, isCall, lying, sel, type Req } from "./operators.ts";
+import { LOCAL, flipLast, isCall, lying, sel, type Req } from "./operators.ts";
 
 // A fresh chain per test: the contracts, the seat book, and the account's key set before anything else.
 let a: Anvil;
@@ -111,7 +112,7 @@ const ZERO20 = new Uint8Array(20);
 
 /** A transport that writes down each JSON-RPC batch it passes on, as sent. */
 function recording(sends: Req[][], through?: Transport): Transport {
-  const inner = through ?? httpTransport(a.url);
+  const inner = through ?? httpTransport(a.url, LOCAL);
   return {
     async send(body) {
       sends.push(structuredClone(body) as Req[]);
@@ -124,8 +125,8 @@ const lie = (change: Change): Transport => lying(a.url, (req, result) => change(
 
 function ops(x?: Transport, y?: Transport, noLogs: [boolean, boolean] = [false, false]): [Operator, Operator] {
   return [
-    { name: "a", transport: x ?? httpTransport(a.url), noLogs: noLogs[0] },
-    { name: "b", transport: y ?? httpTransport(a.url), noLogs: noLogs[1] },
+    { name: "a", transport: x ?? httpTransport(a.url, LOCAL), noLogs: noLogs[0] },
+    { name: "b", transport: y ?? httpTransport(a.url, LOCAL), noLogs: noLogs[1] },
   ];
 }
 /** Two operators that write down their requests. */
@@ -633,7 +634,7 @@ test("lying operators: a wrong answer from one costs a request, never another li
   const down: Transport = {
     async send(body) {
       if ((body as Req[]).some((q) => q.method === "eth_getLogs")) throw new TypeError("fetch failed");
-      return httpTransport(a.url).send(body);
+      return httpTransport(a.url, LOCAL).send(body);
     },
   };
   assert.deepEqual((await syncSeatSales(ops(down), target(ev))).sales, sales);
@@ -719,6 +720,82 @@ test("sales sources: tried before each operator's logs; one that fails or gives 
     assert.deepEqual(given[1], blocks);
     assert.notDeepEqual(given[0], blocks);
     assert.equal(logRequests(w4.b()).length, 0);
+  }
+});
+
+/** A read's outcome within 2 s: its value, its error, or "hung". */
+async function settle(p: Promise<unknown>): Promise<unknown> {
+  return Promise.race([p.then((v) => ({ value: v }), (e: unknown) => e), new Promise((r) => setTimeout(() => r("hung"), 2_000))]);
+}
+
+test("a stop and the sales sources: one still working is not waited for, none is asked once stopped, and a source's own Stopped ends the read", async () => {
+  const { ev, sales } = await standardSales();
+  const ctl = new AbortController();
+  const cut = new Stopped("cut in a source");
+  const hanging: SalesSource = () => {
+    setTimeout(() => ctl.abort(cut), 10);
+    return new Promise(() => {});
+  };
+  assert.equal(await settle(syncSeatSales(ops(), target(ev), SALES_START, { salesSources: [hanging], signal: ctl.signal })), cut);
+
+  // Stopped between one source and the next, at whichever turn of the work: the next is never asked.
+  let between = 0;
+  for (let hops = 0; hops < 30; hops++) {
+    const c = new AbortController();
+    const stop = new Stopped(`after ${hops}`);
+    const askedStopped: boolean[] = [];
+    const first: SalesSource = async () => {
+      askedStopped.push(c.signal.aborted);
+      let p = Promise.resolve();
+      for (let i = 0; i < hops; i++) p = p.then(() => {});
+      void p.then(() => c.abort(stop));
+      return null;
+    };
+    const second: SalesSource = async () => {
+      askedStopped.push(c.signal.aborted);
+      return null;
+    };
+    const got = await settle(syncSeatSales(ops(), target(ev), SALES_START, { salesSources: [first, second], signal: c.signal }));
+    assert.deepEqual(askedStopped.filter((x) => x), [], `stopped after ${hops} turns: a source asked once stopped`);
+    if (got === stop && askedStopped.length === 1) between++;
+    else assert.ok(got === stop || (got as { value?: { sales: unknown } }).value?.sales !== undefined, `after ${hops} turns: ${String(got)}`);
+  }
+  assert.ok(between > 0, "some stop fell between the two sources");
+
+  // A source that throws a Stopped of its own, with no signal given to the read: that ends the read.
+  const own = new Stopped("the source's own");
+  const stopping: SalesSource = async () => {
+    throw own;
+  };
+  assert.equal(await settle(syncSeatSales(ops(), target(ev), SALES_START, { salesSources: [stopping] })), own);
+  assert.deepEqual((await syncSeatSales(ops(), target(ev), SALES_START, { salesSources: [async () => null] })).sales, sales);
+});
+
+test("a door's read of an event cut at any request ends with the caller's Stopped", async () => {
+  const { ev } = await standardSales();
+  const tgt = { chainId: TEST_CHAIN_ID, stream: TEST_POOL, registry: TEST_REGISTRY, eventKey: ev.eventKey, account: ACCOUNT.addr };
+  const cutAt = (k: number, ctl: AbortController, cut: Stopped) => {
+    const seen = { n: 0 };
+    const inner = httpTransport(a.url, LOCAL);
+    const t: Transport = {
+      send(body, signal) {
+        if (seen.n++ === k) {
+          ctl.abort(cut);
+          return new Promise(() => {});
+        }
+        return inner.send(body, signal);
+      },
+    };
+    return { ops: ops(t, t), seen };
+  };
+  const whole = cutAt(Infinity, new AbortController(), new Stopped());
+  await syncEvent(whole.ops, tgt, 0n);
+  assert.ok(whole.seen.n > 3, `${whole.seen.n} requests`);
+  for (let k = 0; k < whole.seen.n; k++) {
+    const ctl = new AbortController();
+    const cut = new Stopped(`cut at ${k}`);
+    const got = await settle(syncEvent(cutAt(k, ctl, cut).ops, tgt, 0n, { signal: ctl.signal }));
+    assert.equal(got, cut, `cut at request ${k}: ${got instanceof Error ? got.message : String(got)}`);
   }
 });
 
@@ -1463,4 +1540,38 @@ test("resume: operators whose finalised block is below the checkpoint's are behi
   sameAsFull(d2, await syncDoorV2(ops(), pins, ev.claim.secret, t2), cp.pinned.count, codes, t2);
   door.view = d2.view;
   assert.equal(door.scan(qr(ev, 14, K.holderC), t2).reason, "on-chain");
+});
+
+test("seat sales: an operator that cannot find the read's block is passed over; both, block-unavailable; another failure is shown instead", async () => {
+  const { ev, sales } = await standardSales();
+  /** An operator whose answers to `sig` say the read's block was not found, as a lagging public backend's do. */
+  const notFound = (sig: string): Transport => {
+    const inner = httpTransport(a.url, LOCAL);
+    return {
+      async send(body, signal) {
+        const reqs = body as Req[];
+        const real = (await inner.send(body, signal)) as { id: number }[];
+        return real.map((res) => {
+          const r = reqs.find((q) => q.id === res.id)!;
+          return isCall(r, sig) ? { jsonrpc: "2.0", id: res.id, error: { code: -32000, message: "block not found: canonical hash 0x01" } } : res;
+        });
+      },
+    };
+  };
+  for (const sig of ["events(bytes32)", "soldBlocks(bytes32,uint32,uint32)"]) {
+    for (const which of [0, 1]) {
+      const r = await syncSeatSales(which === 0 ? ops(notFound(sig)) : ops(undefined, notFound(sig)), target(ev));
+      assert.deepEqual(r.sales, sales, `${sig} at operator ${which}`);
+    }
+    await fails(syncSeatSales(ops(notFound(sig), notFound(sig)), target(ev)), "block-unavailable", "block not found");
+  }
+  // The other gives no logs and there is no source, or its logs do not prove: that failure is the read's.
+  await fails(syncSeatSales(ops(notFound("events(bytes32)"), undefined, [false, true]), target(ev)), "sales-not-proven", "gives no logs");
+  const noLogs = lie((req, result) => (req.method === "eth_getLogs" ? [] : result));
+  for (const order of [0, 1]) {
+    const pair = order === 0 ? ops(notFound("events(bytes32)"), noLogs) : ops(noLogs, notFound("events(bytes32)"));
+    await fails(syncSeatSales(pair, target(ev)), "sales-not-proven");
+  }
+  // The book's head, asked of both alike: one not finding the block is the read's block-unavailable.
+  await fails(syncSeatSales(ops(notFound("headOf(bytes32)")), target(ev)), "block-unavailable");
 });

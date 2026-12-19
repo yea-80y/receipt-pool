@@ -26,6 +26,9 @@ import { DEFAULT_SCHEDULE } from "../../src/schedule.ts";
 import { Store } from "../../src/store.ts";
 import { TILL, TILLS } from "../fake-chain.ts";
 
+// A local node sets no rate limit: the tests do not pace their calls.
+const LOCAL = { callsPerSecond: Infinity };
+
 type Hex = `0x${string}`;
 let a: Anvil;
 let dir: string;
@@ -102,7 +105,7 @@ async function poster(keys = 2, cfg: EngineConfig = CFG, sub = "", set = keySet(
   // Only the gas keys are funded: a poster key holds nothing and never sends.
   for (const k of set.gas) await a.fund(Buffer.from(privateKeyToAccount(k).address.slice(2), "hex"));
   const chain = new RpcChain(
-    { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: readUrl }, { name: "b", url: readUrl }], sendUrl: a.url },
+    { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: readUrl }, { name: "b", url: readUrl }], sendUrl: a.url, rpc: LOCAL },
     set,
   );
   const store = Store.open(join(dir, sub));
@@ -148,7 +151,7 @@ async function operatorProxy() {
 const entry = () => new Uint8Array(randomBytes(160));
 async function streamEntries(): Promise<Bytes[][]> {
   await settled();
-  const t = httpTransport(a.url);
+  const t = httpTransport(a.url, LOCAL);
   const s = await syncStream([{ name: "a", transport: t }, { name: "b", transport: t }], { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { blockTag: "latest" });
   return s.batches.map((b) => Array.from({ length: 25 }, (_, k) => entryAt(b.payload!, k)));
 }
@@ -186,7 +189,7 @@ test("real transactions: batches land from rotating keys in their turns, entries
   const all = await streamEntries();
   assert.equal(all.length, 2);
   for (const e of es) assert.equal(count(all, e), 1);
-  const posters = (await syncStream([{ name: "a", transport: httpTransport(a.url) }, { name: "b", transport: httpTransport(a.url) }], { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { recordsOnly: true })).batches.map((b) => toHex(b.poster));
+  const posters = (await syncStream([{ name: "a", transport: httpTransport(a.url, LOCAL) }, { name: "b", transport: httpTransport(a.url, LOCAL) }], { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { recordsOnly: true })).batches.map((b) => toHex(b.poster));
   assert.notEqual(posters[0], posters[1], "two windows, two keys");
 });
 
@@ -245,7 +248,7 @@ test("main and standby on a real node, in turns from block times: the standby ta
   await main.engine.tick();
   await sb.engine.tick();
 
-  const t = httpTransport(a.url);
+  const t = httpTransport(a.url, LOCAL);
   const batches = (await syncStream([{ name: "a", transport: t }, { name: "b", transport: t }], { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { blockTag: "finalized" })).batches;
   const of = (addrs: Hex[]) => batches.filter((b) => addrs.includes(toHex(b.poster) as Hex)).map((b) => [b.time / L, b.time % L < HALF]);
   assert.deepEqual(of(m.addresses), [[W0 / L, true], [W2 / L, true]]);
@@ -289,6 +292,77 @@ test("through operators that lag or forget: a finalised block below the points' 
   }
 });
 
+test("a read on a real node keeps to the payload budget it is given: the newest batch's bytes first, the rest shown without theirs until a later read", async () => {
+  const W0 = await aWindow();
+  await blocksAt(W0 + 1n, W0 + 2n);
+  const other = new Uint8Array(randomBytes(20));
+  const key = toHex(other) as Hex;
+  const { chain, store } = await poster(1, { ...CFG, otherKeys: [key] });
+  await nextAt(W0 + 3n);
+  await post(a, other, new Uint8Array(randomBytes(4000)));
+  await nextAt(W0 + 4n);
+  await post(a, other, new Uint8Array(randomBytes(4000)));
+  await blocksAt(W0 + 5n);
+  const read = async (payloadBudget?: { max: number; first: "oldest" | "newest" }) => {
+    const got = await chain.posters("latest", [key], [store.pointOf(key)], store.finalAt, payloadBudget ? { payloadBudget } : {});
+    return { bytes: got.posters[0]!.batches.map((b) => b.payload !== null), asked: got.payloadsAsked, left: got.payloadsLeft };
+  };
+  assert.deepEqual(await read({ max: 0, first: "newest" }), { bytes: [false, false], asked: 0, left: 2 });
+  assert.deepEqual(await read({ max: 1, first: "newest" }), { bytes: [false, true], asked: 1, left: 1 });
+  // What a read got stays known: the next budget goes to the other.
+  assert.deepEqual(await read({ max: 1, first: "newest" }), { bytes: [true, true], asked: 1, left: 0 });
+  assert.deepEqual(await read(), { bytes: [true, true], asked: 0, left: 0 });
+});
+
+test("poster mode, the program, for a minute on a real node: the minute's line gives the ticks' times, the longest without a look, the clock's distance from the chain at both ends, and how long the thread was held", async () => {
+  const set = keySet(1).set;
+  for (const k of set.gas) await a.fund(Buffer.from(privateKeyToAccount(k).address.slice(2), "hex"));
+  const files = { poster: join(dir, "poster-keys.json"), gas: join(dir, "gas-keys.json") };
+  writeFileSync(files.poster, JSON.stringify(set.poster), { mode: 0o600 });
+  writeFileSync(files.gas, JSON.stringify(set.gas), { mode: 0o600 });
+  const config = join(dir, "poster.json");
+  writeFileSync(
+    config,
+    JSON.stringify({
+      mode: "poster",
+      chainId: String(TEST_CHAIN_ID),
+      stream: toHex(TEST_POOL),
+      operators: [
+        { name: "a", url: a.url },
+        { name: "b", url: a.url },
+      ],
+      sendUrl: a.url,
+      // Anvil shows its pool; here it is the poster's own node.
+      sendPrivate: true,
+      posterKeysFile: files.poster,
+      gasKeysFile: files.gas,
+      tills: [],
+      dataDir: join(dir, "program"),
+      marginSeconds: 30,
+      tickSeconds: 2,
+      schedule: { feeCeilingWei: String(10n ** 18n) },
+      inbox: { host: "127.0.0.1", port: 0, openPerMinute: 10 },
+      rpc: { callsPerSecond: 1000 },
+    }),
+  );
+  const program = spawn(process.execPath, ["--import", "tsx", "src/main.ts", config], { cwd: fileURLToPath(new URL("../..", import.meta.url)) });
+  let out = "";
+  program.stdout.on("data", (d: Buffer) => (out += d.toString()));
+  program.stderr.on("data", (d: Buffer) => (out += d.toString()));
+  try {
+    for (let k = 0; k < 750 && !out.includes(" last minute: "); k++) await new Promise((r) => setTimeout(r, 100));
+    const line = /last minute: tick (\d+)\.\.(\d+) ms, longest without a look (\d+)\.\.(\d+) ms, clock less chain (-?\d+)\.\.(-?\d+) s, thread held (\d+)\.\.(\d+) ms\n/.exec(out);
+    assert.ok(line, out);
+    const [tickLo, tickHi, lookLo, lookHi, offLo, offHi, heldLo, heldHi] = line.slice(1).map(Number) as [number, number, number, number, number, number, number, number];
+    assert.ok(tickLo <= tickHi && lookLo <= lookHi && lookHi <= tickHi + 1 && heldLo <= heldHi, line[0]);
+    // No block is mined while it runs, so the chain's time stands still and the clock goes on: both ends are there.
+    assert.ok(offHi - offLo >= 30, line[0]);
+    assert.doesNotMatch(out, /tick failed|tick cut/);
+  } finally {
+    program.kill();
+  }
+});
+
 test("the mirror on a real node: page 0 is the stream's records(0, 64) byte for byte, once batch 63 is final", async () => {
   const from = new Uint8Array(20).fill(0x42);
   for (let i = 0; i < 63; i++) await post(a, from, new Uint8Array(randomBytes(4000)));
@@ -300,7 +374,7 @@ test("the mirror on a real node: page 0 is the stream's records(0, 64) byte for 
       return chunkAddress(c.slice(8));
     },
   };
-  const reader = finalStream({ chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }] });
+  const reader = finalStream({ chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }], rpc: LOCAL });
   const mirror = Mirror.open(dir, reader, swarm, { maxPerTick: 100 });
   const run = async () => {
     const r = await mirror.tick();
@@ -350,6 +424,8 @@ test("mirror mode, the program: 64 batches, then page 0, through a Bee over HTTP
       ],
       dataDir: join(dir, "mirror"),
       tickSeconds: 1,
+      // A local node sets no rate limit (JSON carries no Infinity).
+      rpc: { callsPerSecond: 1000 },
     }),
   );
   const program = spawn(process.execPath, ["--import", "tsx", "src/main.ts", config], { cwd: fileURLToPath(new URL("../..", import.meta.url)) });

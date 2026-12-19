@@ -11,7 +11,7 @@ import { OWN_START, SyncError, foldOwn, httpTransport, syncPosters, syncStream, 
 import { CALLS } from "../../src/chain/abi.ts";
 import { TEST_CHAIN_ID, TEST_POOL, testAddress, testKey } from "../../scripts/lib/fixtures.ts";
 import { headOf, installContracts, post, postCalldata, postFor, signedPostCalldata, startAnvil, type Anvil } from "../../scripts/lib/anvil.ts";
-import { counting, flipLast, isCall, lying, operators, type Req } from "./operators.ts";
+import { LOCAL, counting, flipLast, isCall, lying, operators, type Req } from "./operators.ts";
 
 let a: Anvil;
 beforeEach(async () => {
@@ -302,7 +302,7 @@ test("syncPosters: an operator's records that break a rule or do not fold to the
   }), "own-records-do-not-reach-head");
 
   // A transport that itself fails on the records (a network error, not an RPC error): that operator is passed over.
-  const inner = httpTransport(a.url);
+  const inner = httpTransport(a.url, LOCAL);
   const offline: Transport = {
     send: async (body) => {
       if ((body as Req[]).some((q) => isCall(q, OWN))) throw new TypeError("fetch failed");
@@ -417,6 +417,9 @@ test("syncPosters from points read at a block: an operator below it is behind, a
   // At the block itself the points carry on, and past it.
   const same = await syncPosters(ops(lagTo(readAt)), TARGET, [A, B], points, { fromBlock: readAt });
   assert.deepEqual([same.block.number, same.posters.map((p) => p.batches.length)], [readAt, [0, 0]]);
+  // The whole stream's read keeps the same line: one block below it is behind, the block itself carries on.
+  await assert.rejects(syncStream(ops(lagTo(readAt - 1n)), TARGET, { fromBlock: readAt, recordsOnly: true }), failsWith("behind-checkpoint"));
+  assert.equal((await syncStream(ops(lagTo(readAt)), TARGET, { fromBlock: readAt, recordsOnly: true })).block.number, readAt);
   await post(a, A, payload("from-block/3"));
   await a.finalise();
   const on = await syncPosters(ops(), TARGET, [A, B], points, { fromBlock: readAt });

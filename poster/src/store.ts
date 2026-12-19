@@ -95,6 +95,7 @@ type Rec =
   | { t: "fin"; poster: Hex; index: number; root: Hex; ids: Hex[]; count: number; fp: Hex; block: string; time: string; at: string }
   // No payload for a batch of ours: its freeze record holds the bytes.
   | { t: "bind"; root: Hex; payload?: Hex }
+  | { t: "unread"; root: Hex }
   | { t: "booking"; id: string; start: number; count: number; till: Hex; at: number };
 
 /**
@@ -159,6 +160,17 @@ export class Store {
    */
   readonly bindings = new Map<Hex, { payload: Hex; ids: Hex[] }>();
   private readonly boundTo = new Map<Hex, Hex>();
+  /**
+   * Roots of batches of either set a read showed in a block without their bytes: nothing could be bound to them. One
+   * leaves when a read gives its bytes or it is taken in as final. While one stays, an entry it carries can be placed
+   * in another payload without our knowing, so the engine alarms.
+   */
+  readonly unread = new Set<Hex>();
+  /**
+   * Roots of batches of ours, retired, that an entry handed in since the engine last looked was bound to: that entry
+   * was answered as a duplicate. In memory only: it is a notice, and the engine clears it.
+   */
+  readonly retiredDuplicates = new Set<Hex>();
   readonly batches = new Map<Hex, OurBatch>();
   /** Per poster key, its attempts in gas-nonce order: one nonce, one attempt. */
   private readonly lanes = new Map<number, Attempt[]>();
@@ -327,6 +339,7 @@ export class Store {
           if (b && !b.ids.some((x) => this.boundTo.get(x) === bound)) this.bindings.delete(bound);
         }
         this.bindings.delete(r.root);
+        this.unread.delete(r.root);
         const f = this.finals.get(r.poster) ?? { count: 0, fingerprint: toHex(OWN_START.fingerprint) as Hex, last: -1, times: [] };
         f.count = r.count;
         f.fingerprint = r.fp;
@@ -343,12 +356,16 @@ export class Store {
       case "bind": {
         const payload = r.payload ?? this.batches.get(r.root)?.payload;
         if (payload === undefined) throw new Error(`journal: batch ${r.root} bound without its bytes, and not one of ours`);
+        this.unread.delete(r.root);
         const ids = placeIds(payload).filter((id) => !this.finalIds.has(id));
         if (ids.length === 0) return;
         this.bindings.set(r.root, { payload, ids });
         for (const id of ids) if (!this.boundTo.has(id)) this.boundTo.set(id, r.root);
         return;
       }
+      case "unread":
+        this.unread.add(r.root);
+        return;
     }
   }
 
@@ -375,7 +392,12 @@ export class Store {
     // A place of a batch of ours no longer open is bound to its public bytes, which we never send again: it would wait
     // for good.
     const bound = this.boundTo.get(entryId(entry));
-    if (this.entries.has(hex) || this.openIds.has(entryId(entry)) || (bound !== undefined && this.batches.has(bound))) return "duplicate";
+    if (this.entries.has(hex) || this.openIds.has(entryId(entry))) return "duplicate";
+    if (bound !== undefined && this.batches.has(bound)) {
+      // Not kept by us, and its own set may be gone: said once, so the case is seen if it ever happens.
+      this.retiredDuplicates.add(bound);
+      return "duplicate";
+    }
     if (this.finalIds.has(entryId(entry))) return "in-stream";
     const waiting = this.byTag.get(tagOf(entry));
     if (waiting) {
@@ -433,8 +455,15 @@ export class Store {
 
   /** A batch of either poster set a read showed in a block, with its bytes, unless held already or every place final. */
   bind(root: Hex, payload: Hex): void {
-    if (this.bindings.has(root) || placeIds(payload).every((id) => this.finalIds.has(id))) return;
+    // One noted as shown without its bytes is written even with nothing left to bind: the record ends the note.
+    if (!this.unread.has(root) && (this.bindings.has(root) || placeIds(payload).every((id) => this.finalIds.has(id)))) return;
     this.write(this.batches.has(root) ? { t: "bind", root } : { t: "bind", root, payload });
+  }
+
+  /** A batch of either poster set a read showed in a block without its bytes: noted once, until its bytes or its end. */
+  noteUnread(root: Hex): void {
+    if (this.unread.has(root) || this.bindings.has(root)) return;
+    this.write({ t: "unread", root });
   }
 
   /** The batch whose bytes this id is bound to, if any. */

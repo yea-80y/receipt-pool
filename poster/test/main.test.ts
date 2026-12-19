@@ -4,7 +4,7 @@
 
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -54,6 +54,44 @@ const key = () => `0x${randomBytes(32).toString("hex")}`;
 
 /** Runs main.ts on a config (with key files written owner-only unless `mode` says otherwise). */
 async function run(cfg: Record<string, unknown>, mode = 0o600, stopAfterMs = 60_000): Promise<{ code: number; err: string; out: string; dataDir: string }> {
+  const { path, dataDir } = configured(cfg, mode);
+  return new Promise((resolve) => {
+    execFile(process.execPath, ["--import", "tsx", MAIN, path], { timeout: stopAfterMs }, (e, out, err) => {
+      resolve({ code: e ? ((e as { code?: number }).code ?? -1) : 0, err: String(err), out: String(out), dataDir });
+    });
+  });
+}
+
+const MAIN = new URL("../src/main.ts", import.meta.url).pathname;
+
+/**
+ * The program, stopped once its output shows `done` or at `limitMs`: what a test waits for is a condition, so a loaded
+ * machine makes it wait longer, never fail.
+ */
+async function runUntil(cfg: Record<string, unknown>, done: (out: string) => boolean, limitMs: number): Promise<{ out: string; err: string; done: boolean }> {
+  const { path } = configured(cfg, 0o600);
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, ["--import", "tsx", MAIN, path], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    let reached = false;
+    const limit = setTimeout(() => child.kill(), limitMs);
+    child.stdout.on("data", (d) => {
+      out += String(d);
+      if (!reached && done(out)) {
+        reached = true;
+        child.kill();
+      }
+    });
+    child.stderr.on("data", (d) => (err += String(d)));
+    child.on("close", () => {
+      clearTimeout(limit);
+      resolve({ out, err, done: reached });
+    });
+  });
+}
+
+function configured(cfg: Record<string, unknown>, mode: number): { path: string; dataDir: string } {
   const d = mkdtempSync(join(tmpdir(), "rp-main-"));
   dirs.push(d);
   const posterKeysFile = join(d, "poster-keys.json");
@@ -81,11 +119,7 @@ async function run(cfg: Record<string, unknown>, mode = 0o600, stopAfterMs = 60_
   };
   const path = join(d, "config.json");
   writeFileSync(path, JSON.stringify(full));
-  return new Promise((resolve) => {
-    execFile(process.execPath, ["--import", "tsx", new URL("../src/main.ts", import.meta.url).pathname, path], { timeout: stopAfterMs }, (e, out, err) => {
-      resolve({ code: e ? ((e as { code?: number }).code ?? -1) : 0, err: String(err), out: String(out), dataDir });
-    });
-  });
+  return { path, dataDir };
 }
 
 test("a send operator that shows its pool is refused before the journal is opened, unless the config says it is the poster's own", async () => {
@@ -153,10 +187,14 @@ test("the margin has no default; every other sending setting does", async () => 
 test("a read that fails is logged on every tick it fails, never once for a run of them", async () => {
   nonce = "0x0";
   try {
-    const r = await run({ marginSeconds: 30, tickSeconds: 0.2 }, 0o600, 4_000);
-    const lines = r.out.split("\n").filter((l) => / read failed: finalized: /.test(l));
-    assert.ok(lines.length >= 3, r.out + r.err);
-    for (const tag of ["safe", "latest"]) assert.equal(r.out.split("\n").filter((l) => l.includes(` read failed: ${tag}: `)).length, lines.length);
+    // A local server sets no rate limit: unpaced, ticks come every 0.2 s.
+    const failed = (out: string, tag: string) => out.split("\n").filter((l) => l.includes(` read failed: ${tag}: `)).length;
+    const tags = ["finalized", "safe", "latest"];
+    const r = await runUntil({ marginSeconds: 30, tickSeconds: 0.2, rpc: { callsPerSecond: 1000 } }, (out) => tags.every((t) => failed(out, t) >= 3), 60_000);
+    assert.ok(r.done, r.out + r.err);
+    // Each tick logs all three, so the counts differ only by the tick cut short at the stop.
+    const counts = tags.map((t) => failed(r.out, t));
+    assert.ok(Math.max(...counts) - Math.min(...counts) <= 1, `${counts}`);
   } finally {
     nonce = null;
   }

@@ -192,6 +192,11 @@ test("a receipt for any of a batch's transactions from either reading operator m
     const silent = { error: { code: -32000, message: "unavailable" } };
     /** A receipt for the second transaction alone. */
     const second = (params: unknown[]) => (params[0] === hashes[1] ? receipt : none);
+    /**
+     * The second hash's call failed, the first's answered none: the batch's answer fails whole, never reads as "none
+     * for the second" (a mined batch read as not mined could be taken apart).
+     */
+    const oneSilent = (params: unknown[]) => (params[0] === hashes[1] ? silent : none);
     const cases: [Answer, Answer, boolean | "throws"][] = [
       [none, none, false],
       [receipt, none, true],
@@ -203,6 +208,10 @@ test("a receipt for any of a batch's transactions from either reading operator m
       [none, silent, "throws"],
       [silent, none, "throws"],
       [silent, silent, "throws"],
+      [oneSilent, none, "throws"],
+      [none, oneSilent, "throws"],
+      [oneSilent, receipt, true],
+      [oneSilent, oneSilent, "throws"],
     ];
     for (const [x, y, want] of cases) {
       a.answers.set("eth_getTransactionReceipt", x);
@@ -250,6 +259,9 @@ test("our own post landed its batch only when both reading operators hold a rece
       [refused, silent, "throws"],
       [silent, none, "throws"],
       [silent, silent, "throws"],
+      // One call of a batch failed: the whole answer fails, never "none" for that post.
+      [(p: unknown[]) => (p[0] === hashes[0] ? silent : landed), landed, "throws"],
+      [landed, (p: unknown[]) => (p[0] === hashes[1] ? silent : landed), "throws"],
     ];
     for (const [i, [x, y, want]] of cases.entries()) {
       a.answers.set("eth_getTransactionReceipt", x);
@@ -302,6 +314,155 @@ test("a broadcast is null when the send operator takes it or already holds it; a
     assert.deepEqual(send.calls.at(-1), { method: "eth_sendRawTransaction", params: [raw] });
   } finally {
     send.close();
+  }
+});
+
+test("pacing per origin: an operator's own calls a second take the place of rpc's; the send operator's calls count in its origin's pace and never wait", async () => {
+  const at = { number: 7n, hash: new Uint8Array(32).fill(3) };
+  const times = { a: [] as number[], b: [] as number[], send: [] as number[] };
+  const counting = (x: number[], result: string) => () => (x.push(performance.now()), { result });
+  const a = await operator(new Map<string, Answer>([["eth_getTransactionCount", counting(times.a, "0x1")], ["eth_sendRawTransaction", counting(times.send, `0x${"00".repeat(32)}`)]]));
+  const b = await operator(new Map<string, Answer>([["eth_getTransactionCount", counting(times.b, "0x1")]]));
+  try {
+    const cfg: ChainConfig = { ...CFG, operators: [{ name: "a", url: a.url, callsPerSecond: 2 }, { name: "b", url: b.url }], sendUrl: a.url, rpc: { callsPerSecond: 1000 } };
+    const chain = new RpcChain(cfg, { poster: POSTER, gas: GAS });
+    for (let k = 0; k < 4; k++) assert.equal(await chain.nonce(1, at), 1);
+    assert.ok(times.a[2]! - times.a[0]! >= 950, `a's third call waits for a second after its first: ${times.a.map((t) => Math.round(t - times.a[0]!))}`);
+    assert.ok(times.a[1]! - times.a[0]! < 300 && times.a[3]! - times.a[2]! < 300, "two a second");
+    assert.ok(times.b[1]! - times.b[0]! < 300, "b keeps rpc's pace");
+    // a's second is full: a transaction to its origin goes at once all the same.
+    const raw = (await chain.signCancel(0, 0, { ...FEES, gas: 21_000n })).raw;
+    const sent = performance.now();
+    assert.equal(await chain.broadcast(raw), null);
+    assert.ok(times.send[0]! - sent < 300, `a send never waits for the pace: ${Math.round(times.send[0]! - sent)} ms`);
+    const keys = { poster: POSTER, gas: GAS };
+    const op = (o: object) => ({ ...CFG, operators: [{ name: "a", url: a.url, ...o }, { name: "b", url: b.url }] }) as ChainConfig;
+    assert.throws(() => new RpcChain(op({ callsPerSecond: 0 }), keys), /operator a: callsPerSecond/);
+    assert.throws(() => new RpcChain(op({ callsPerSecond: 2, callsPerBatch: 3 }), keys), /operator a: callsPerBatch/);
+    assert.throws(() => new RpcChain({ ...CFG, rpc: { callsPerSecond: -1 } }, keys), /rpc.callsPerSecond/);
+  } finally {
+    a.close();
+    b.close();
+  }
+});
+
+/** An operator a test tells how to treat every request: hang, drop the connection, or answer with a status and a body. */
+async function awkward() {
+  const state: { how: "hang" | "drop" | { status: number; body: (ids: number[]) => string } } = { how: "hang" };
+  let asked = 0;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      asked++;
+      const how = state.how;
+      if (how === "hang") return;
+      if (how === "drop") return void req.socket.destroy();
+      res.statusCode = how.status;
+      res.setHeader("content-type", "application/json");
+      res.end(how.body((JSON.parse(body) as { id: number }[]).map((m) => m.id)));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const a = server.address();
+  return { url: `http://127.0.0.1:${typeof a === "object" && a ? a.port : 0}`, state, asked: () => asked, close: () => (server.closeAllConnections(), server.close()) };
+}
+
+test("a broadcast that got no answer says so, whatever the reason; what the operator answered itself never does", async () => {
+  const send = await awkward();
+  try {
+    const chain = new RpcChain({ ...CFG, sendUrl: send.url, rpc: { sendTimeoutMs: 300 } }, { poster: POSTER, gas: GAS });
+    const raw = `0x02${"ab".repeat(40)}` as Hex;
+    const each = (f: (id: number) => object) => (ids: number[]) => JSON.stringify(ids.map((id) => ({ jsonrpc: "2.0", id, ...f(id) })));
+    const silent: [string, typeof send.state.how][] = [
+      ["no answer inside the time limit", "hang"],
+      ["the connection lost", "drop"],
+      ["refused for the rate limit, by status", { status: 429, body: () => "slow down" }],
+      ["refused for the rate limit, by code", { status: 200, body: each(() => ({ error: { code: -32005, message: "rate limit exceeded" } })) }],
+      ["an error of the server's", { status: 503, body: () => "upstream unavailable" }],
+      ["an answer that is not JSON", { status: 200, body: () => "<html>" }],
+      ["an answer with neither a result nor an error", { status: 200, body: each(() => ({})) }],
+    ];
+    for (const [what, how] of silent) {
+      send.state.how = how;
+      const began = performance.now();
+      const got = await chain.broadcast(raw);
+      assert.match(got ?? "null", /^no answer: /, `${what}: ${got}`);
+      assert.ok(performance.now() - began < 1_500, `${what}: inside the send's time limit`);
+    }
+    // Its own answers come back in its words, and a duplicate is a yes: none of them is "no answer".
+    const answered: [object, string | null][] = [
+      [{ result: `0x${"cd".repeat(32)}` }, null],
+      [{ error: { code: -32000, message: "already known" } }, null],
+      [{ error: { code: -32000, message: "nonce too low: next nonce 17, tx nonce 16" } }, "eth_sendRawTransaction: nonce too low: next nonce 17, tx nonce 16"],
+      [{ error: { code: -32000, message: "replacement transaction underpriced" } }, "eth_sendRawTransaction: replacement transaction underpriced"],
+    ];
+    for (const [answer, want] of answered) {
+      send.state.how = { status: 200, body: each(() => answer) };
+      assert.equal(await chain.broadcast(raw), want);
+    }
+  } finally {
+    send.close();
+  }
+});
+
+test("a signal ends every question to an operator at once, and what it ends with is the stop, never an answer", async () => {
+  const op = await awkward();
+  try {
+    // Time limits far longer than the test, and no pace to wait for: only the signal ends these.
+    const cfg: ChainConfig = { ...CFG, operators: [{ name: "a", url: op.url }, { name: "b", url: op.url }], sendUrl: op.url, rpc: { callsPerSecond: 1_000, readTimeoutMs: 60_000, sendTimeoutMs: 60_000 } };
+    const chain = new RpcChain(cfg, { poster: POSTER, gas: GAS });
+    const at = { number: 5n, hash: fromHex(`0x${"0b".repeat(32)}`, 32), time: 1_000n };
+    const raw = `0x02${"ab".repeat(40)}` as Hex;
+    const call = { payload: new Uint8Array(4000), seq: 0, deadline: 2_000n, sig: new Uint8Array(64) };
+    const hashes = [`0x${"0c".repeat(32)}` as Hex];
+    const questions: [string, (s: AbortSignal) => Promise<unknown>][] = [
+      ["baseFee", (s) => chain.baseFee(s)],
+      ["nonce, pending", (s) => chain.nonce(0, "pending", s)],
+      ["nonce at a block", (s) => chain.nonce(0, at, s)],
+      ["posters", (s) => chain.posters("latest", chain.addresses, [], null, { signal: s })],
+      ["simulate", (s) => chain.simulate(0, call, at, 250_000n, s)],
+      ["broadcast", (s) => chain.broadcast(raw, s)],
+      ["mined", (s) => chain.mined(hashes, s)],
+      ["landedOwn", (s) => chain.landedOwn(hashes, s)],
+      ["checkSendOperator", (s) => chain.checkSendOperator(s)],
+    ];
+    for (const [what, ask] of questions) {
+      const before = op.asked();
+      const ctl = new AbortController();
+      const began = performance.now();
+      const asked = ask(ctl.signal).then(
+        (v) => ({ v }),
+        (e: Error) => e,
+      );
+      setTimeout(() => ctl.abort(new Error("stop")), 100);
+      const got = await asked;
+      assert.equal(got instanceof Error ? got.name : `answered ${JSON.stringify((got as { v: unknown }).v)}`, "Stopped", what);
+      assert.ok(performance.now() - began < 1_000, `${what}: at once`);
+      assert.ok(op.asked() > before, `${what}: it had been asked`);
+      // Stopped before it is asked: nothing goes to the operator at all.
+      const none = op.asked();
+      await assert.rejects(ask(ctl.signal), { name: "Stopped" }, what);
+      assert.equal(op.asked(), none, `${what}: nothing asked after the stop`);
+    }
+    // One operator has shown a receipt and the other is still out: the stop ends the question all the same, and
+    // what the first showed is no verdict.
+    const shows = await operator(new Map([["eth_getTransactionReceipt", { result: { status: "0x1", blockNumber: "0x5" } }]]));
+    try {
+      const mixed = new RpcChain({ ...cfg, operators: [{ name: "a", url: shows.url }, { name: "b", url: op.url }] }, { poster: POSTER, gas: GAS });
+      const ctl = new AbortController();
+      setTimeout(() => ctl.abort(new Error("stop")), 100);
+      const got = await mixed.mined(hashes, ctl.signal).then(
+        (v) => `answered ${v}`,
+        (e: Error) => e.name,
+      );
+      assert.equal(got, "Stopped");
+      assert.equal(shows.calls.length, 1, "the first had answered");
+    } finally {
+      shows.close();
+    }
+  } finally {
+    op.close();
   }
 });
 

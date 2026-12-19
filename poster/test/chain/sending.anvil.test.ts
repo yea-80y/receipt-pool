@@ -21,6 +21,9 @@ import { RpcChain, type ChainConfig } from "../../src/chain.ts";
 import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, type EngineConfig } from "../../src/engine.ts";
 import { DEFAULT_SCHEDULE } from "../../src/schedule.ts";
 import { Store } from "../../src/store.ts";
+
+// A local node sets no rate limit: the tests do not pace their calls.
+const LOCAL = { callsPerSecond: Infinity };
 import { TILL, TILLS } from "../fake-chain.ts";
 
 type Hex = `0x${string}`;
@@ -55,7 +58,7 @@ const addr = (k: Hex) => privateKeyToAccount(k).address.toLowerCase() as Hex;
 
 async function poster(sub = "p", set = { poster: [fresh()], gas: [fresh()] }) {
   for (const k of set.gas) await a.fund(fromHex(addr(k), 20));
-  const cfg: ChainConfig = { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }], sendUrl: a.url, sendPrivate: true };
+  const cfg: ChainConfig = { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }], sendUrl: a.url, sendPrivate: true, rpc: LOCAL };
   const chain = new RpcChain(cfg, set);
   await chain.checkSendOperator();
   const clock = { t: 0 };
@@ -102,7 +105,7 @@ async function step(clock: { t: number }, s: number | bigint): Promise<void> {
 
 async function stream(tag: "latest" | "finalized" = "latest") {
   await settled();
-  const t = httpTransport(a.url);
+  const t = httpTransport(a.url, LOCAL);
   return (await syncStream([{ name: "a", transport: t }, { name: "b", transport: t }], { chainId: TEST_CHAIN_ID, stream: TEST_POOL }, { blockTag: tag })).batches;
 }
 
@@ -270,7 +273,7 @@ test("a cancelled post a third party lands after the cancel is final, before its
 
 test("the send operator: one that answers txpool_status, txpool_content or txpool_inspect is refused unless it is the poster's own; simulation reads the stream's refusals", async () => {
   const set = { poster: [fresh()], gas: [fresh()] };
-  const base = { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }] as ChainConfig["operators"] };
+  const base = { chainId: TEST_CHAIN_ID, stream: toHex(TEST_POOL) as Hex, operators: [{ name: "a", url: a.url }, { name: "b", url: a.url }] as ChainConfig["operators"], rpc: LOCAL };
   await assert.rejects(new RpcChain({ ...base, sendUrl: a.url }, set).checkSendOperator(), /answers txpool_status, so it shows its pool/);
   await new RpcChain({ ...base, sendUrl: a.url, sendPrivate: true }, set).checkSendOperator();
   // Anvil in front of a gate that passes one txpool method (or none) and answers the others as unknown.

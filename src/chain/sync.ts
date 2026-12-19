@@ -17,7 +17,7 @@ import type { BatchRecord } from "../stream.ts";
 import type { Checkpoint } from "../checkpoint.ts";
 import type { SlotOpening } from "../slots.ts";
 import { CALLS, DECODE, AbiError, OWN_FINGERPRINT_SIZE, PAYLOAD_SIZE, POSTED_TOPIC, payloadOfCalldata } from "./abi.ts";
-import { RpcError, batch, data, hex, hexQuantity, quantity, type Call, type Transport } from "./rpc.ts";
+import { RpcError, Stopped, batchSettled, checkSignal, data, hex, hexQuantity, quantity, untilStopped, type Call, type Outcome, type Transport } from "./rpc.ts";
 
 export interface Operator {
   name: string;
@@ -45,13 +45,46 @@ export const STREAM_START: Readonly<StreamPoint> = Object.freeze({ count: 0, acc
 /** Any other place a payload may come from (a mirror by root). What it returns is checked against the root. */
 export type PayloadSource = (index: number, root: Bytes) => Promise<Bytes | null>;
 
-export interface SyncOptions {
+/** What every read takes. */
+export interface Stoppable {
+  /**
+   * Ends the read as soon as it aborts, with a `Stopped` error (never a SyncError): no request is made after it, one in
+   * flight is abandoned, and a source still working is no longer waited for.
+   */
+  signal?: AbortSignal;
+}
+
+export interface SyncOptions extends Stoppable {
   /** Where the records start: the stream's start, or a checkpoint's (count, acc). */
   from?: StreamPoint;
   /** Tried before the operators, in order. */
   payloadSources?: PayloadSource[];
   /** Records per `records` call. */
   recordsPerCall?: number;
+}
+
+/**
+ * The operators and sources of a read under its signal: every request is made with it, none once it has aborted, and
+ * none is waited for after it, whatever the transport or source does with it. Internal.
+ */
+export function stoppable(ops: [Operator, Operator], sources: readonly PayloadSource[], signal: AbortSignal | undefined): { ops: [Operator, Operator]; sources: PayloadSource[] } {
+  if (!signal) return { ops, sources: [...sources] };
+  const op = (o: Operator): Operator => ({
+    ...o,
+    transport: {
+      send: (body, s) => {
+        checkSignal(signal);
+        return untilStopped(o.transport.send(body, s ? AbortSignal.any([s, signal]) : signal), signal);
+      },
+    },
+  });
+  return {
+    ops: [op(ops[0]), op(ops[1])],
+    sources: sources.map((source) => (index, root) => {
+      checkSignal(signal);
+      return untilStopped(source(index, root), signal);
+    }),
+  };
 }
 
 export interface ChainSync extends DoorSync {
@@ -75,12 +108,12 @@ export type SyncFailure =
   | "not-this-event"
   /**
    * The stream (or a poster) shows fewer batches than the checkpoint already read; or a seat book fewer sales. A
-   * starting point given alone (syncStream's `from`, syncPosters' points without `fromBlock`, syncSeatSales' head)
+   * starting point given alone (syncStream's `from` or syncPosters' points without `fromBlock`, syncSeatSales' head)
    * carries no block, so this is also what an honest operator lagging below the block the point was read at gives
    * (the sync reads at the lower of the two operators' blocks): the same point carries on once both are past it.
    * Such a caller should try again before treating it as a contradiction. syncDoorV2 compares its checkpoint's block
-   * first, and syncPosters the block given as `fromBlock`: each answers a lag with "behind-checkpoint" instead, so
-   * from them this is a contradiction.
+   * first, and syncStream and syncPosters the block given as `fromBlock`: each answers a lag with "behind-checkpoint"
+   * instead, so from them this is a contradiction.
    */
   | "head-below-checkpoint"
   /** No source gave records that continue from the starting pair to the head. */
@@ -114,7 +147,14 @@ export type SyncFailure =
    * sync takes the lower). Nothing was read and nothing contradicts the checkpoint: not an alarm. Keep the view and
    * the checkpoint, and try again later.
    */
-  | "behind-checkpoint";
+  | "behind-checkpoint"
+  /**
+   * An operator's own answer to a call pinned to the read's block by hash said it could not find that block, and no
+   * operator gave what was asked: its backend may lag the one that showed the block, or the block may no longer be
+   * canonical. Nothing is concluded from the read: not that a record or batch does not exist, nor that the chain
+   * contradicts anything. Never in place of another failure of the same read. Try again later.
+   */
+  | "block-unavailable";
 
 export class SyncError extends Error {
   constructor(
@@ -150,24 +190,78 @@ function block(v: unknown, what: string): Block {
  */
 export async function send(op: Operator, calls: Call[]): Promise<unknown[]> {
   try {
-    return await batch(op.transport, calls);
+    return await batchOf(op.transport, calls);
   } catch (e) {
+    // A stop is the caller's, never the operator's failure: no other source is tried after it.
+    if (e instanceof Stopped) throw e;
     throw e instanceof RpcError ? e : new RpcError(e instanceof Error ? e.message : String(e));
   }
+}
+
+/**
+ * The operator's own answer to a call pinned to the read's block by hash said it could not find that block: its
+ * backend may lag the one that showed the block, or the block may no longer be canonical (an operator need not say
+ * which). An RpcError, so a read that falls back to the other operator still does. Internal.
+ */
+export class BlockUnavailable extends RpcError {
+  constructor(e: RpcError) {
+    super(e.message, { ...(e.code === undefined ? {} : { code: e.code }), answered: true });
+    this.name = "BlockUnavailable";
+  }
+}
+
+/** The calls' results, or the first failed call's error, as `batch` gives it; a block not found is BlockUnavailable. */
+async function batchOf(t: Transport, calls: Call[]): Promise<unknown[]> {
+  const got = await batchSettled(t, calls);
+  const k = got.findIndex((o) => !o.ok);
+  if (k < 0) return got.map((o) => (o as { result: unknown }).result);
+  const e = (got[k] as { error: RpcError }).error;
+  throw e.answered && pinnedByHash(calls[k]!) && /block not found/i.test(e.message) ? new BlockUnavailable(e) : e;
+}
+
+/** A call made at a block named by its hash (EIP-1898), as every call at an agreed block is. */
+function pinnedByHash(c: Call): boolean {
+  const at = c.method === "eth_call" ? c.params[1] : undefined;
+  return typeof at === "object" && at !== null && "blockHash" in at;
 }
 
 /** Runs one batch of calls on an operator; any failure of that operator is an "rpc" sync failure. */
 async function ask(op: Operator, calls: Call[]): Promise<unknown[]> {
   try {
-    return await batch(op.transport, calls);
+    return await batchOf(op.transport, calls);
   } catch (e) {
+    if (e instanceof Stopped) throw e;
+    if (e instanceof BlockUnavailable) throw new SyncError("block-unavailable", `${op.name}: ${e.message}`);
     throw new SyncError("rpc", `${op.name}: ${(e as Error).message}`);
   }
 }
 
-/** Asks both operators the same calls; returns each answer's bytes once they agree byte for byte. Internal. */
+const isUnavailable = (e: unknown) => e instanceof SyncError && e.kind === "block-unavailable";
+
+/**
+ * Asks both operators the same calls; returns each answer's bytes once they agree byte for byte. A failure is thrown
+ * as it comes, except an operator not finding the block: then the other's answer decides, since a failure of its own
+ * is the one to show. Internal.
+ */
 export async function agreed(ops: [Operator, Operator], calls: Call[], what: (k: number) => string): Promise<Bytes[]> {
-  const [a, b] = await Promise.all(ops.map((op) => ask(op, calls)));
+  const [a, b] = await new Promise<unknown[][]>((resolve, reject) => {
+    const got: unknown[][] = [];
+    let unavailable: unknown = null;
+    let settled = 0;
+    ops.forEach((op, k) =>
+      ask(op, calls).then(
+        (v) => {
+          got[k] = v;
+          if (++settled === 2) (unavailable === null ? resolve(got) : reject(unavailable));
+        },
+        (e: unknown) => {
+          if (!isUnavailable(e)) return reject(e);
+          unavailable ??= e;
+          if (++settled === 2) reject(unavailable);
+        },
+      ),
+    );
+  });
   return calls.map((_, k) => {
     let x: Bytes, y: Bytes;
     try {
@@ -205,6 +299,13 @@ export interface AgreedBlock {
   latest: [bigint, bigint];
   /** An eth_call at that block, by hash, canonical only. */
   call: (to: Bytes, input: Bytes) => Call;
+  /** When both operators' first answers had arrived, on the monotonic clock (performance.now). */
+  seenAt: number;
+}
+
+/** Milliseconds since the agreed block's answers arrived, for a read's `headsAgeMs`. */
+function ageOf(ab: AgreedBlock): number {
+  return Math.max(0, performance.now() - ab.seenAt);
 }
 
 /**
@@ -221,6 +322,7 @@ export async function agreedBlock(ops: [Operator, Operator], chainId: bigint, ta
       ]),
     ),
   );
+  const seenAt = performance.now();
   const fin: Block[] = [];
   const latest: bigint[] = [];
   for (let k = 0; k < 2; k++) {
@@ -235,11 +337,10 @@ export async function agreedBlock(ops: [Operator, Operator], chainId: bigint, ta
     }
     if (got !== chainId) throw new SyncError("chain", `${ops[k]!.name} is on chain ${got}`);
   }
-  const lo = fin[0]!.number <= fin[1]!.number ? 0 : 1;
-  const hi = 1 - lo;
-  const at = fin[lo]!;
+  const hi = higher(fin);
+  const at = fin[1 - hi]!;
   if (fin[hi]!.number !== at.number) {
-    const [b] = await ask(ops[hi]!, [{ method: "eth_getBlockByNumber", params: [hexQuantity(at.number), false] }]);
+    const [b] = await ask(ops[hi]!, [byNumber(at.number)]);
     let other: Block;
     try {
       other = block(b, "block");
@@ -248,15 +349,168 @@ export async function agreedBlock(ops: [Operator, Operator], chainId: bigint, ta
     }
     fin[hi] = other;
   }
-  if (!equal(fin[hi]!.hash, at.hash) || fin[hi]!.time !== at.time || fin[hi]!.number !== at.number) {
-    throw new SyncError("operators-disagree", `${tagName === "finalized" ? "finalised" : tagName} block ${at.number}`);
-  }
+  if (!sameBlock(fin[hi]!, at)) throw disagree(tagName, at);
+  return agreedAt(at, [latest[0]!, latest[1]!], seenAt);
+}
+
+// The rule of (2), shared by a read that asks for its own block and by one request for every tag's.
+
+/** The operator that named the higher block for a tag (1 when they named the same): it must show the other's too. */
+const higher = (shown: readonly Block[]): 0 | 1 => (shown[0]!.number <= shown[1]!.number ? 1 : 0);
+const byNumber = (n: bigint): Call => ({ method: "eth_getBlockByNumber", params: [hexQuantity(n), false] });
+const sameBlock = (x: Block, y: Block) => equal(x.hash, y.hash) && x.time === y.time && x.number === y.number;
+const disagree = (tagName: BlockTag, at: Block) => new SyncError("operators-disagree", `${tagName === "finalized" ? "finalised" : tagName} block ${at.number}`);
+
+function agreedAt(at: Block, latest: [bigint, bigint], seenAt: number): AgreedBlock {
   const tag = { blockHash: hex(at.hash), requireCanonical: true };
-  return {
-    at,
-    latest: [latest[0]!, latest[1]!],
-    call: (to, input) => ({ method: "eth_call", params: [{ to: hex(to), data: hex(input) }, tag] }),
-  };
+  return { at, latest, call: (to, input) => ({ method: "eth_call", params: [{ to: hex(to), data: hex(input) }, tag] }), seenAt };
+}
+
+const HEAD_TAGS = ["finalized", "safe", "latest"] as const satisfies readonly BlockTag[];
+
+/**
+ * One block per tag that both operators show, from one request to each: what three reads in a row would each ask for
+ * themselves. Made by `agreedHeads`, given to `syncPosters` as `heads`. How long it may be used is the caller's to
+ * decide: `seenAt` says when it was seen, and nothing here grows old by itself.
+ */
+export interface AgreedHeads {
+  /** When both operators' first answers had arrived, on the monotonic clock (performance.now). */
+  readonly seenAt: number;
+  /**
+   * A tag the two operators did not agree a block for, with the failure its own read would have had ("rpc",
+   * "operators-disagree"). The other tags' blocks stand.
+   */
+  readonly failed: Readonly<Partial<Record<BlockTag, SyncError>>>;
+  /**
+   * The base fee per gas of the agreed latest block, as both operators' headers of it show it. Null when they show
+   * different ones, either shows none, or no latest block was agreed.
+   */
+  readonly baseFee: bigint | null;
+  /** Internal: who agreed, on which chain, and each tag's block. */
+  readonly ops: [Operator, Operator];
+  readonly chainId: bigint;
+  readonly blocks: Readonly<Partial<Record<BlockTag, AgreedBlock>>>;
+}
+
+/** One batch of calls to an operator, each call's outcome its own; a request that fails as a whole is an "rpc" sync failure. */
+async function askEach(op: Operator, calls: Call[]): Promise<Outcome[]> {
+  try {
+    return await batchSettled(op.transport, calls);
+  } catch (e) {
+    if (e instanceof Stopped) throw e;
+    throw new SyncError("rpc", `${op.name}: ${(e as Error).message}`);
+  }
+}
+
+/** A call's result through a parser, or the "rpc" failure of the operator that gave it. */
+function parsed<T>(op: Operator, o: Outcome, parse: (v: unknown) => T): T | SyncError {
+  try {
+    if (!o.ok) throw o.error;
+    return parse(o.result);
+  } catch (e) {
+    return new SyncError("rpc", `${op.name}: ${(e as Error).message}`);
+  }
+}
+
+/**
+ * (1) + (2) for the three tags at once: the chain id and the finalised, safe and latest blocks from each operator in
+ * one request; then, per tag, the rule of `agreedBlock`: the lower of the two blocks named, which the other operator
+ * must show with the same hash and time, every such question to one operator in one more request. What fails every
+ * tag alike (no answer, another chain, no latest block) throws, as each tag's own read would have; what fails one
+ * tag is that tag's failure (`failed`) and leaves the others' blocks standing.
+ */
+export async function agreedHeads(ops: [Operator, Operator], chainId: bigint, opts: Stoppable = {}): Promise<AgreedHeads> {
+  const { ops: o } = stoppable(ops, [], opts.signal);
+  const first: Call[] = [{ method: "eth_chainId", params: [] }, ...HEAD_TAGS.map((t) => ({ method: "eth_getBlockByNumber", params: [t, false] }))];
+  const tops = await Promise.all(o.map((op) => askEach(op, first)));
+  const seenAt = performance.now();
+  const shown = (k: number, what: string, v: Outcome): Shown | SyncError => parsed(o[k]!, v, (header) => ({ block: block(header, what), header }));
+  const named: Record<BlockTag, (Shown | SyncError)[]> = { finalized: [], safe: [], latest: [] };
+  const latestTimes: bigint[] = [];
+  for (let k = 0; k < 2; k++) {
+    const id = parsed(o[k]!, tops[k]![0]!, (v) => quantity(v, "chainId"));
+    if (id instanceof SyncError) throw id;
+    HEAD_TAGS.forEach((t, i) => named[t].push(shown(k, `${t} block`, tops[k]![1 + i]!)));
+    // Every read asks for the latest block beside its own tag's: without it none of them would have gone on.
+    const latest = named.latest[k]!;
+    if (latest instanceof SyncError) throw latest;
+    latestTimes.push(latest.block.time);
+    if (id !== chainId) throw new SyncError("chain", `${o[k]!.name} is on chain ${id}`);
+  }
+
+  // Per tag: the operator that named the higher block is asked for the lower one, all of an operator's in one request.
+  const failed: Partial<Record<BlockTag, SyncError>> = {};
+  const pairs: Partial<Record<BlockTag, { low: Shown; other: Shown | null }>> = {};
+  const more: [BlockTag[], BlockTag[]] = [[], []];
+  for (const t of HEAD_TAGS) {
+    const [x, y] = named[t] as [Shown | SyncError, Shown | SyncError];
+    if (x instanceof SyncError || y instanceof SyncError) {
+      failed[t] = x instanceof SyncError ? x : (y as SyncError);
+      continue;
+    }
+    const hi = higher([x.block, y.block]);
+    const [low, high] = hi === 1 ? [x, y] : [y, x];
+    const same = high.block.number === low.block.number;
+    pairs[t] = { low, other: same ? high : null };
+    if (!same) more[hi].push(t);
+  }
+  await Promise.all(
+    more.map(async (tags, k) => {
+      if (tags.length === 0) return;
+      let got: Outcome[] | SyncError;
+      try {
+        got = await askEach(o[k]!, tags.map((t) => byNumber(pairs[t]!.low.block.number)));
+      } catch (e) {
+        if (!(e instanceof SyncError)) throw e;
+        got = e;
+      }
+      tags.forEach((t, i) => {
+        const other = got instanceof SyncError ? got : shown(k, "block", got[i]!);
+        if (other instanceof SyncError) failed[t] = other;
+        else pairs[t]!.other = other;
+      });
+    }),
+  );
+
+  const blocks: Partial<Record<BlockTag, AgreedBlock>> = {};
+  let baseFee: bigint | null = null;
+  for (const t of HEAD_TAGS) {
+    const p = pairs[t];
+    if (!p?.other) continue;
+    if (!sameBlock(p.other.block, p.low.block)) {
+      failed[t] = disagree(t, p.low.block);
+      continue;
+    }
+    blocks[t] = agreedAt(p.low.block, [latestTimes[0]!, latestTimes[1]!], seenAt);
+    if (t === "latest") {
+      const [f, g] = [feeOf(p.low.header), feeOf(p.other.header)];
+      baseFee = f !== null && f === g ? f : null;
+    }
+  }
+  return { seenAt, failed, baseFee, ops, chainId, blocks };
+}
+
+/** A block as an operator named it, and the header it was read from (for its base fee). */
+interface Shown {
+  block: Block;
+  header: unknown;
+}
+
+/** A header's base fee per gas; null when it shows none that reads as a quantity. */
+function feeOf(header: unknown): bigint | null {
+  try {
+    return quantity((header as { baseFeePerGas?: unknown }).baseFeePerGas, "baseFeePerGas");
+  } catch {
+    return null;
+  }
+}
+
+/** The block the heads hold for a read's tag, or that tag's failure; heads of other operators or another chain are misuse. */
+function heldBlock(heads: AgreedHeads, ops: [Operator, Operator], chainId: bigint, tag: BlockTag): AgreedBlock {
+  if (heads.ops !== ops || heads.chainId !== chainId) throw new Error("the heads were agreed by other operators or for another chain");
+  const at = heads.blocks[tag];
+  if (!at) throw heads.failed[tag] ?? new Error(`the heads hold no ${tag} block`);
+  return at;
 }
 
 /** (4) Records from the starting pair to the head, from whichever operator gives ones that reach it. */
@@ -271,6 +525,7 @@ async function recordsToHead(
   if (head.count < from.count) {
     throw new SyncError("head-below-checkpoint", `the stream shows ${head.count} batches, the checkpoint read ${from.count}`);
   }
+  let unavailable = 0;
   for (const op of ops) {
     try {
       const got: BatchRecord[] = [];
@@ -284,8 +539,10 @@ async function recordsToHead(
       if (verifyRecordsFrom(from, got, head)) return got;
     } catch (e) {
       if (!(e instanceof RpcError || e instanceof AbiError)) throw e;
+      if (e instanceof BlockUnavailable) unavailable++;
     }
   }
+  if (unavailable === ops.length) throw new SyncError("block-unavailable", "no operator could find the read's block for the records");
   throw new SyncError(
     "records-do-not-reach-head",
     from.count === 0 ? "no operator gave records that reach the head" : "the checkpoint does not continue to the head",
@@ -308,20 +565,29 @@ export async function fillPayloads(
   batches: { index: number; root: Bytes; payload: Bytes | null }[],
   recordOf: (index: number) => BatchRecord,
   sources: PayloadSource[],
-): Promise<void> {
+  budget?: PayloadBudget,
+): Promise<{ asked: number; left: number }> {
   for (const source of sources) {
     for (const b of batches) {
       if (b.payload) continue;
       try {
         const p = await source(b.index, b.root);
         if (fits(p, b.root)) b.payload = p;
-      } catch {
+      } catch (e) {
+        if (e instanceof Stopped) throw e;
         // A source that fails is only one source.
       }
     }
   }
+  let ask = batches.filter((b) => !b.payload);
+  let left = 0;
+  if (budget) {
+    ask.sort((x, y) => (budget.first === "newest" ? y.index - x.index : x.index - y.index));
+    left = Math.max(0, ask.length - budget.max);
+    ask = ask.slice(0, budget.max);
+  }
   for (const op of ops) {
-    const open = batches.filter((b) => !b.payload);
+    const open = ask.filter((b) => !b.payload);
     if (open.length === 0) break;
     const found = await payloadsFrom(op, stream, open.map((b) => ({ index: b.index, record: recordOf(b.index) })));
     for (const b of open) {
@@ -329,6 +595,25 @@ export async function fillPayloads(
       if (fits(p, b.root)) b.payload = p;
     }
   }
+  return { asked: ask.length, left };
+}
+
+/**
+ * How many batches' payloads a read may ask of the operators: a long read (after downtime) then takes several ticks
+ * rather than one that never ends. Payloads from the caller's sources (a cache) are not counted.
+ */
+export interface PayloadBudget {
+  /** The most batches asked for (each costs a call or two to each operator asked). */
+  max: number;
+  /** Which batches first: "oldest", the lowest stream index (the default), or "newest". */
+  first?: "oldest" | "newest";
+}
+
+function budgetOk(b: PayloadBudget | undefined): PayloadBudget | undefined {
+  if (b !== undefined && !(Number.isSafeInteger(b.max) && b.max >= 0 && (b.first === undefined || b.first === "oldest" || b.first === "newest"))) {
+    throw new Error("payloadBudget: max a whole number, first \"oldest\" or \"newest\"");
+  }
+  return b;
 }
 
 /** One batch of the whole stream, with its record; payload null when no source gave bytes that fit its root. */
@@ -344,6 +629,11 @@ export interface StreamSync {
   /** Batches from.count .. head.count - 1, their records checked against the head. */
   batches: StreamBatchRecord[];
   latestBlockTimes: [bigint, bigint];
+  /** Batches whose payloads were asked of the operators, and batches left without one by the payload budget. */
+  payloadsAsked: number;
+  payloadsLeft: number;
+  /** As PostersSync's. */
+  headsAgeMs?: number;
 }
 
 export interface StreamSyncOptions extends SyncOptions {
@@ -351,6 +641,19 @@ export interface StreamSyncOptions extends SyncOptions {
   blockTag?: BlockTag;
   /** Skip payloads (records only). */
   recordsOnly?: boolean;
+  /** No budget: every payload no source gave is asked for. */
+  payloadBudget?: PayloadBudget;
+  /**
+   * The block `from` was read at. A read at a block below it throws "behind-checkpoint" before asking anything more;
+   * at or past it, a stream shorter than `from` is a contradiction.
+   */
+  fromBlock?: bigint;
+}
+
+/** A starting point's block, checked; undefined when the caller gave none. */
+function blockOk(b: bigint | undefined): bigint | undefined {
+  if (b !== undefined && (typeof b !== "bigint" || b < 0n)) throw new Error("fromBlock must be a block number");
+  return b;
 }
 
 /**
@@ -364,20 +667,28 @@ export async function syncStream(
   opts: StreamSyncOptions = {},
 ): Promise<StreamSync> {
   const from = opts.from ?? STREAM_START;
-  const ab = await agreedBlock(ops, target.chainId, opts.blockTag ?? "finalized");
-  const [h] = await agreed(ops, [ab.call(target.stream, CALLS.head())], () => "head()");
-  const head = decoded(() => DECODE.head(h!));
-  const records = await recordsToHead(ops, ab.call, target.stream, from, head, opts.recordsPerCall ?? 512);
-  const batches: StreamBatchRecord[] = records.map((r, k) => ({ ...r, index: from.count + k, payload: null }));
-  if (!opts.recordsOnly) {
-    await fillPayloads(ops, target.stream, batches, (i) => records[i - from.count]!, opts.payloadSources ?? []);
+  const budget = budgetOk(opts.payloadBudget);
+  const fromBlock = blockOk(opts.fromBlock);
+  const { ops: o, sources } = stoppable(ops, opts.payloadSources ?? [], opts.signal);
+  const tag = opts.blockTag ?? "finalized";
+  const ab = await agreedBlock(o, target.chainId, tag);
+  if (fromBlock !== undefined && ab.at.number < fromBlock) {
+    throw new SyncError("behind-checkpoint", `the ${tag} block both operators show is ${ab.at.number}, the point was read at ${fromBlock}`);
   }
+  const [h] = await agreed(o, [ab.call(target.stream, CALLS.head())], () => "head()");
+  const head = decoded(() => DECODE.head(h!));
+  const records = await recordsToHead(o, ab.call, target.stream, from, head, opts.recordsPerCall ?? 512);
+  const batches: StreamBatchRecord[] = records.map((r, k) => ({ ...r, index: from.count + k, payload: null }));
+  const got = opts.recordsOnly ? { asked: 0, left: 0 } : await fillPayloads(o, target.stream, batches, (i) => records[i - from.count]!, sources, budget);
   return {
     block: { number: ab.at.number, hash: ab.at.hash, time: ab.at.time },
     head,
     from: { count: from.count, acc: from.acc },
     batches,
     latestBlockTimes: ab.latest,
+    payloadsAsked: got.asked,
+    payloadsLeft: got.left,
+    headsAgeMs: ageOf(ab),
   };
 }
 
@@ -480,9 +791,20 @@ export interface PostersSync {
   /** One per poster asked, in the order asked. */
   posters: PosterSync[];
   latestBlockTimes: [bigint, bigint];
+  /** Batches whose payloads were asked of the operators, and batches left without one by the payload budget. */
+  payloadsAsked: number;
+  payloadsLeft: number;
+  /**
+   * How old the block's answers were when the read returned: milliseconds, on a monotonic clock, from the moment both
+   * operators' first answers naming it (and the latest blocks' times) had arrived. A duration, not a time, so the
+   * caller places it on its own clock: those answers arrived at (its now) - headsAgeMs. Absent: 0.
+   */
+  headsAgeMs?: number;
 }
 
-export interface PostersSyncOptions {
+export interface PostersSyncOptions extends Stoppable {
+  /** No budget: every payload no source gave is asked for. */
+  payloadBudget?: PayloadBudget;
   /** "finalized" (default) for anything that decides a ticket; "safe" for a poster's right to post (BlockTag). */
   blockTag?: BlockTag;
   /** Tried before the operators, in order. */
@@ -501,6 +823,12 @@ export interface PostersSyncOptions {
    * anything more; at or past it, a poster with fewer batches than its point is a contradiction.
    */
   fromBlock?: bigint;
+  /**
+   * Blocks already agreed by these operators for this chain (`agreedHeads`): the read is made at the one they hold
+   * for its tag and asks for none, or fails as that tag's agreement failed. `headsAgeMs` then counts from when they
+   * were seen.
+   */
+  heads?: AgreedHeads;
 }
 
 /**
@@ -534,12 +862,16 @@ async function ownRecordsToHead(
       failures.push(new SyncError("own-records-do-not-reach-head", `${op.name}: the records do not fold to the poster's fingerprint`));
     } catch (e) {
       if (e instanceof SyncError) failures.push(new SyncError(e.kind, `${op.name}: ${e.message.slice(e.kind.length + 2)}`));
+      else if (e instanceof BlockUnavailable) failures.push(new SyncError("block-unavailable", `${op.name}: ${e.message}`));
       else if (e instanceof RpcError || e instanceof AbiError) failures.push(new SyncError("own-records-do-not-reach-head", `${op.name}: ${e.message}`));
       else throw e;
     }
   }
   const lie = failures.find((f) => f.kind === "own-record-out-of-place");
   if (lie) throw lie;
+  if (failures.every(isUnavailable)) {
+    throw new SyncError("block-unavailable", `poster ${toHex(poster)}: no operator could find the read's block for its records`);
+  }
   throw new SyncError(
     "own-records-do-not-reach-head",
     `poster ${toHex(poster)}: ${from.count === 0 ? "no operator gave records that reach its head" : "its checkpoint does not continue to its head"}`,
@@ -586,18 +918,53 @@ export async function postersAt(
     }
   });
 
-  const out: PosterSync[] = [];
-  for (const [k, p] of posters.entries()) {
+  const out = await inOrder(posters.length, OWN_READS_AT_ONCE, async (k) => {
+    const p = posters[k]!;
     const records = await ownRecordsToHead(ops, call, stream, p, starts[k]!, heads[k]!, head.count, limits.perCall);
-    out.push({
+    return {
       poster: p.slice(),
       from: starts[k]!,
       count: heads[k]!.count,
       fingerprint: heads[k]!.fingerprint,
       batches: records.map((r) => ({ ...r, payload: null })),
-    });
-  }
+    };
+  });
   return { head, posters: out };
+}
+
+/**
+ * Posters whose records are read at the same time. Each poster's read is its own, as before; reading them together
+ * saves a round trip per poster. A few at a time, not all: every request waits for its operator's pace inside its own
+ * time limit, so hundreds at once would time out waiting.
+ */
+const OWN_READS_AT_ONCE = 8;
+
+/**
+ * f(0) .. f(n - 1), at most `width` at a time, started in order and none started after one has failed; it returns or
+ * throws only once every one started has settled. Results in order. A failure is a caller's stop if any is one, else
+ * the lowest k's: the one a read of them one after another would have met first, since every k below it was started
+ * before it and succeeded.
+ */
+async function inOrder<T>(n: number, width: number, f: (k: number) => Promise<T>): Promise<T[]> {
+  const out: T[] = new Array(n);
+  const failed: { k: number; e: unknown }[] = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < n && failed.length === 0) {
+      const k = next++;
+      try {
+        out[k] = await f(k);
+      } catch (e) {
+        failed.push({ k, e });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(width, n) }, worker));
+  if (failed.length > 0) {
+    failed.sort((x, y) => x.k - y.k);
+    throw (failed.find((x) => x.e instanceof Stopped) ?? failed[0]!).e;
+  }
+  return out;
 }
 
 /**
@@ -628,25 +995,31 @@ export async function syncPosters(
     return { count: f.count, fingerprint: f.fingerprint.slice() };
   });
   const limits = ownLimits(opts);
-  const fromBlock = opts.fromBlock;
-  if (fromBlock !== undefined && (typeof fromBlock !== "bigint" || fromBlock < 0n)) throw new Error("fromBlock must be a block number");
+  const fromBlock = blockOk(opts.fromBlock);
+
+  const budget = budgetOk(opts.payloadBudget);
+  const { ops: o, sources } = stoppable(ops, opts.payloadSources ?? [], opts.signal);
 
   const tag = opts.blockTag ?? "finalized";
-  const ab = await agreedBlock(ops, target.chainId, tag);
+  const ab = opts.heads ? heldBlock(opts.heads, ops, target.chainId, tag) : await agreedBlock(o, target.chainId, tag);
   if (fromBlock !== undefined && ab.at.number < fromBlock) {
     throw new SyncError("behind-checkpoint", `the ${tag} block both operators show is ${ab.at.number}, the points were read at ${fromBlock}`);
   }
-  const { head, posters: out } = await postersAt(ops, ab.call, target.stream, posters, starts, limits, null);
+  const { head, posters: out } = await postersAt(o, ab.call, target.stream, posters, starts, limits, null);
+  let got = { asked: 0, left: 0 };
   if (!opts.recordsOnly) {
     const all = out.flatMap((s) => s.batches);
     const byIndex = new Map(all.map((b) => [b.index, b]));
-    await fillPayloads(ops, target.stream, all, (i) => byIndex.get(i)!, opts.payloadSources ?? []);
+    got = await fillPayloads(o, target.stream, all, (i) => byIndex.get(i)!, sources, budget);
   }
   return {
     block: { number: ab.at.number, hash: ab.at.hash, time: ab.at.time },
     head,
     posters: out,
     latestBlockTimes: ab.latest,
+    payloadsAsked: got.asked,
+    payloadsLeft: got.left,
+    headsAgeMs: ageOf(ab),
   };
 }
 
@@ -713,6 +1086,8 @@ export async function syncEvent(
 ): Promise<ChainSync> {
   const from = opts.from ?? STREAM_START;
   const perCall = opts.recordsPerCall ?? 512;
+  const { ops: o, sources } = stoppable(ops, opts.payloadSources ?? [], opts.signal);
+  ops = o;
 
   // (1) + (2)
   const ab = await agreedBlock(ops, target.chainId, "finalized");
@@ -733,7 +1108,7 @@ export async function syncEvent(
     const r = records[i - from.count]!;
     batches.push({ index: i, root: r.root, time: r.time, payload: null });
   }
-  await fillPayloads(ops, target.stream, batches, (i) => records[i - from.count]!, opts.payloadSources ?? []);
+  await fillPayloads(ops, target.stream, batches, (i) => records[i - from.count]!, sources);
 
   return {
     event,
@@ -786,17 +1161,21 @@ async function payloadsFrom(op: Operator, stream: Bytes, want: Want[]): Promise<
   const step = 20;
   for (let s = 0; s < blocks.length; s += step) {
     const part = blocks.slice(s, s + step);
-    let got: unknown[];
+    let got: Outcome[];
     try {
-      got = await batch(
+      got = await batchSettled(
         op.transport,
         part.map((n) => ({ method: "eth_getBlockByNumber", params: [hexQuantity(n), true] })),
       );
-    } catch {
+    } catch (e) {
+      if (e instanceof Stopped) throw e;
       continue;
     }
     part.forEach((n, k) => {
-      const txs = (got[k] as { transactions?: unknown } | null)?.transactions;
+      // A call the operator failed (its rate limit, say) is this source giving nothing for that block only.
+      const o = got[k]!;
+      if (!o.ok) return;
+      const txs = (o.result as { transactions?: unknown } | null)?.transactions;
       if (!Array.isArray(txs)) return;
       const here = open.filter((w) => w.record.blockNumber === n);
       for (const tx of txs) {
@@ -817,9 +1196,9 @@ async function payloadsByLogs(op: Operator, stream: Bytes, want: Want[]): Promis
   const step = 100;
   for (let s = 0; s < want.length; s += step) {
     const part = want.slice(s, s + step);
-    let logs: unknown[];
+    let logs: Outcome[];
     try {
-      logs = await batch(
+      logs = await batchSettled(
         op.transport,
         part.map((w) => ({
           method: "eth_getLogs",
@@ -833,29 +1212,36 @@ async function payloadsByLogs(op: Operator, stream: Bytes, want: Want[]): Promis
           ],
         })),
       );
-    } catch {
+    } catch (e) {
+      if (e instanceof Stopped) throw e;
       continue;
     }
     const txs: { want: Want; hash: string }[] = [];
     part.forEach((w, k) => {
-      const l = logs[k];
-      // A log that is not an object is this source giving nothing: the block's transactions, then the other
-      // operator, are asked next.
+      const o = logs[k]!;
+      // A failed call, or a log that is not an object, is this source giving nothing for that batch: the block's
+      // transactions, then the other operator, are asked next.
+      if (!o.ok) return;
+      const l = o.result;
       if (!Array.isArray(l) || l.length !== 1 || typeof l[0] !== "object" || l[0] === null) return;
       const h = (l[0] as { transactionHash?: unknown }).transactionHash;
       if (typeof h === "string" && /^0x[0-9a-fA-F]{64}$/.test(h)) txs.push({ want: w, hash: h });
     });
     if (txs.length === 0) continue;
-    let got: unknown[];
+    let got: Outcome[];
     try {
-      got = await batch(
+      got = await batchSettled(
         op.transport,
         txs.map((t) => ({ method: "eth_getTransactionByHash", params: [t.hash] })),
       );
-    } catch {
+    } catch (e) {
+      if (e instanceof Stopped) throw e;
       continue;
     }
-    txs.forEach((t, k) => payloadFromInput((got[k] as { input?: unknown } | null)?.input, [t.want], out));
+    txs.forEach((t, k) => {
+      const o = got[k]!;
+      if (o.ok) payloadFromInput((o.result as { input?: unknown } | null)?.input, [t.want], out);
+    });
   }
   return out;
 }

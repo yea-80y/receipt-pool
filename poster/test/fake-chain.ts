@@ -471,6 +471,8 @@ export class FakeChain implements ChainPort {
       head: { count: all.length, acc },
       posters,
       latestBlockTimes: [this.head.time, this.head.time],
+      payloadsAsked: 0,
+      payloadsLeft: 0,
     };
   }
 
@@ -493,20 +495,36 @@ export class FakeChain implements ChainPort {
     return h;
   }
 
-  async stream(tag: BlockTag, from: StreamPoint): Promise<StreamSync> {
+  /**
+   * syncStream as the library answers it, at the tag's block less its lag: "behind-checkpoint" below `fromBlock`;
+   * with a payload budget, payloads past it (oldest first) left out, as the operators were not asked for them.
+   */
+  async stream(tag: BlockTag, from: StreamPoint, opts: { recordsOnly?: boolean; fromBlock?: bigint; payloadBudget?: { max: number } } = {}): Promise<StreamSync> {
     this.beat();
-    const { block, batches: all } = this.asOf(tag);
+    this.streamReads.push({ tag, from: from.count, ...opts });
+    const as = this.asOf(tag);
+    const lag = this.lag[tag] ?? 0;
+    const block = lag ? this.blocks[Math.max(0, Number(as.block.number) - lag)]! : as.block;
+    if (opts.fromBlock !== undefined && block.number < opts.fromBlock) throw new SyncError("behind-checkpoint", `the ${tag} block is ${block.number}, the point was read at ${opts.fromBlock}`);
+    const all = lag ? as.batches.filter((b) => b.blockNumber <= block.number) : as.batches;
     if (all.length < from.count) throw new Error("head below checkpoint");
     let acc = new Uint8Array(32) as Bytes;
     for (const b of all) acc = accNext(acc, b);
+    const max = opts.recordsOnly ? 0 : (opts.payloadBudget?.max ?? Infinity);
+    const asked = Math.min(all.length - from.count, max);
     return {
       block: { number: block.number, hash: block.hash, time: block.time },
       head: { count: all.length, acc },
       from,
-      batches: all.slice(from.count).map((b, k) => ({ ...b, index: from.count + k, payload: this.hidePayloads ? null : b.payload })),
+      batches: all.slice(from.count).map((b, k) => ({ ...b, index: from.count + k, payload: this.hidePayloads || opts.recordsOnly || k >= max ? null : b.payload })),
       latestBlockTimes: [this.head.time, this.head.time],
+      payloadsAsked: asked,
+      payloadsLeft: all.length - from.count - asked,
     };
   }
+
+  /** Every stream read (a mirror's), in order: its tag, starting count and options. */
+  readonly streamReads: { tag: BlockTag; from: number; recordsOnly?: boolean; fromBlock?: bigint; payloadBudget?: { max: number } }[] = [];
 
   private signed(key: number, nonce: number, kind: Kind, call: PostCall | null, fees: Fees): SignedTx {
     const body = {

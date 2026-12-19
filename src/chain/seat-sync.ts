@@ -21,9 +21,10 @@ import { CheckpointNotResumable, type PosterBatch } from "../reader-v2.ts";
 import type { CheckpointV2 } from "../checkpoint-v2.ts";
 import { SALES_FINGERPRINT_SIZE, SALES_START, type SalesHead, type SeatSale } from "../seatbook.ts";
 import { AbiError, CALLS, DECODE } from "./abi.ts";
-import { RpcError, data, hex, hexQuantity, quantity } from "./rpc.ts";
+import { RpcError, Stopped, checkSignal, data, hex, hexQuantity, quantity, untilStopped } from "./rpc.ts";
 import { SEAT_CALLS, SEAT_DECODE, SOLD_TOPIC, SalesProofError, blocksOfSales, salesFromLogs, type SoldLogAt, type SoldSeat } from "./seat-abi.ts";
 import {
+  BlockUnavailable,
   OWN_START,
   SyncError,
   agreed,
@@ -34,9 +35,11 @@ import {
   postersAt,
   send,
   snapshotAt,
+  stoppable,
   type AgreedBlock,
   type Operator,
   type PayloadSource,
+  type Stoppable,
   type StreamBatchRecord,
 } from "./sync.ts";
 
@@ -47,7 +50,7 @@ import {
  */
 export type SalesSource = (book: Bytes, eventKey: Bytes, blocks: readonly bigint[]) => Promise<SoldLogAt[] | null>;
 
-export interface SeatSalesOptions {
+export interface SeatSalesOptions extends Stoppable {
   /** Seats per soldBlocks call (default 1,000). */
   soldBlocksPerCall?: number;
   /**
@@ -85,13 +88,20 @@ interface SeatLimits {
 }
 
 /** The limits of a read of a seat book, from the options; misuse throws before anything is asked. */
-function seatLimits(o: SeatSalesOptions): SeatLimits {
+function seatLimits(o: SeatSalesOptions, signal: AbortSignal | undefined): SeatLimits {
   const l: SeatLimits = {
     perCall: o.soldBlocksPerCall ?? 1000,
     maxSales: o.maxSales ?? 100_000,
     maxSeats: o.maxSeats ?? 1_000_000,
     logsPerCall: o.logBlocksPerCall ?? 100,
-    sources: o.salesSources ?? [],
+    sources: (o.salesSources ?? []).map((source) =>
+      signal
+        ? (book, eventKey, blocks) => {
+            checkSignal(signal);
+            return untilStopped(source(book, eventKey, blocks), signal);
+          }
+        : source,
+    ),
   };
   const whole = (v: number, min: number, what: string) => {
     if (!Number.isSafeInteger(v) || v < min) throw new Error(`${what} must be a whole number of at least ${min}`);
@@ -229,6 +239,7 @@ async function salesAt(
 
   const failures: string[] = [];
   const triedBlocks: bigint[][] = [];
+  let unavailable = 0;
   for (const op of ops) {
     // An operator that gives no logs is still asked where the sales are when a caller's source may give the logs.
     if (op.noLogs && limits.sources.length === 0) {
@@ -239,6 +250,7 @@ async function salesAt(
     try {
       blocks = await blocksFrom(op, ab, book, eventKey, from.count, limits);
     } catch (e) {
+      if (e instanceof BlockUnavailable) unavailable++;
       failures.push(`${op.name}: ${reason(e)}`);
       continue;
     }
@@ -248,6 +260,7 @@ async function salesAt(
         try {
           return done(salesFromLogs(from, head, givenLogs(await source(book.slice(), eventKey.slice(), blocks.slice()))));
         } catch (e) {
+          if (e instanceof Stopped) throw e;
           failures.push(`source ${k}: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
@@ -262,6 +275,8 @@ async function salesAt(
       failures.push(`${op.name}: ${reason(e)}`);
     }
   }
+  // Every operator failed only at finding the read's block: nothing about the sales was learnt from either.
+  if (unavailable === ops.length) throw new SyncError("block-unavailable", `event ${toHex(eventKey)}: ${failures.join("; ")}`);
   throw new SyncError("sales-not-proven", `event ${toHex(eventKey)}: ${failures.join("; ")}`);
 }
 
@@ -279,7 +294,8 @@ export async function syncSeatSales(
   assertLength(target.eventKey, 32, "eventKey");
   assertLength(from.fingerprint, SALES_FINGERPRINT_SIZE, "from.fingerprint");
   if (!Number.isSafeInteger(from.count) || from.count < 0) throw new Error("from.count is not a count");
-  const limits = seatLimits(opts);
+  const limits = seatLimits(opts, opts.signal);
+  ops = stoppable(ops, [], opts.signal).ops;
   const ab = await agreedBlock(ops, target.chainId, "finalized");
   const r = await salesAt(ops, ab, target.book, target.eventKey, { count: from.count, fingerprint: from.fingerprint.slice() }, limits);
   return { block: { number: ab.at.number, hash: ab.at.hash, time: ab.at.time }, ...r };
@@ -310,7 +326,7 @@ async function versionBlocksAt(
   return versions.map((v) => blockOf.get(v.fromBatch) ?? null);
 }
 
-export interface DoorSyncV2Options {
+export interface DoorSyncV2Options extends Stoppable {
   /** Where payloads may come from besides the operators: tried first, in order; checked against the roots. */
   payloadSources?: PayloadSource[];
   /** Records per ownRecords call (default 256). */
@@ -379,7 +395,9 @@ export async function syncDoorV2(
 ): Promise<DoorSyncV2Result> {
   assertLength(claimSecret, 32, "claim secret");
   const own = ownLimits(opts);
-  const seatOpts = seatLimits(opts.seatSales ?? {});
+  const seatOpts = seatLimits(opts.seatSales ?? {}, opts.signal);
+  const { ops: stopping, sources } = stoppable(ops, opts.payloadSources ?? [], opts.signal);
+  ops = stopping;
   const maxRounds = opts.maxRounds ?? 8;
   if (!Number.isSafeInteger(maxRounds) || maxRounds < 1) throw new Error("maxRounds must be a whole number above 0");
   const cp = opts.checkpoint ?? null;
@@ -458,7 +476,7 @@ export async function syncDoorV2(
         for (const p of got.posters) heads.set(toHex(p.poster), { key: p.poster, count: p.count, fingerprint: p.fingerprint });
         const fresh = got.posters.flatMap((p) => p.batches).filter((b) => b.index >= first);
         const byIndex = new Map(fresh.map((b) => [b.index, b]));
-        await fillPayloads(ops, pins.pool, fresh, (i) => byIndex.get(i)!, opts.payloadSources ?? []);
+        await fillPayloads(ops, pins.pool, fresh, (i) => byIndex.get(i)!, sources);
         const all = new Map(batches.map((b) => [b.index, b]));
         for (const b of fresh) all.set(b.index, posterBatch(b));
         batches = [...all.values()].sort((x, y) => x.index - y.index);

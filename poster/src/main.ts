@@ -2,11 +2,14 @@
 
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { RpcChain, finalStream, type ChainConfig } from "./chain.ts";
-import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, alarms, type EngineConfig } from "./engine.ts";
+import { monitorEventLoopDelay } from "node:perf_hooks";
+import { RpcError, Stopped } from "../../src/chain/index.ts";
+import { RPC_DEFAULTS, RpcChain, finalStream, type ChainConfig, type RpcLimits } from "./chain.ts";
+import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, TickCut, TickFailed, alarms, type EngineConfig } from "./engine.ts";
 import { inbox } from "./inbox.ts";
 import { readPosterSet } from "./keys.ts";
-import { HttpSwarm, Mirror } from "./mirror.ts";
+import { Range, SETTLE_MS, TICK_DEADLINE_SECONDS, checkTiming, pause, runTick } from "./loop.ts";
+import { HttpSwarm, Mirror, noReadAlarm } from "./mirror.ts";
 import { DEFAULT_SCHEDULE, type ScheduleConfig } from "./schedule.ts";
 import { Store } from "./store.ts";
 
@@ -34,6 +37,8 @@ interface FileConfig {
   sendUrl: string;
   /** The send operator is a node of the poster's own, nobody else can ask it: it may answer txpool_* to us. */
   sendPrivate?: boolean;
+  /** Pacing and time limits of the calls to the operators (RpcLimits for the defaults). */
+  rpc?: RpcLimits;
   /** JSON array of the poster keys (they sign Post, hold no funds, never send), readable by the owner only. */
   posterKeysFile: string;
   /** JSON array of the gas keys, gas key k sending poster key k's posts, in a file of its own, owner only. */
@@ -61,7 +66,16 @@ interface FileConfig {
   /** A pending post is simulated and sent again this often (default 30); a cancel goes again every tick. */
   resendSeconds?: number;
   tickSeconds?: number;
+  /**
+   * The longest a tick may go without looking at the clock's cancels before it is cut (default 8): it looks at its
+   * start, before each read and before the upkeep. Refused at start if, with the tick and the send time limit, the
+   * clock's cancel of a post could reach the send operator later than the margin allows, or if it is not above three
+   * send time limits: one look's walk of cancels must fit inside it.
+   */
+  tickDeadlineSeconds?: number;
 }
+
+const LOOP_DELAY_ALARM_MS = 1_000;
 
 async function main() {
   const path = process.argv[2];
@@ -95,81 +109,160 @@ async function main() {
     tills,
     spareToTills: c.spareToTills ?? true,
   };
-  const chain = new RpcChain({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, sendUrl: c.sendUrl, sendPrivate: c.sendPrivate === true }, keys);
-  await chain.checkSendOperator();
+  const chain = new RpcChain(
+    // A tick's reads share their blocks for half the freshness window: older, and the tick's sends would be vetoed.
+    { chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, sendUrl: c.sendUrl, sendPrivate: c.sendPrivate === true, ...(c.rpc ? { rpc: c.rpc } : {}), headsHeldMs: cfg.freshnessSeconds * 500 },
+    keys,
+  );
+  const tickSeconds = c.tickSeconds ?? 5;
+  const deadlineSeconds = c.tickDeadlineSeconds ?? TICK_DEADLINE_SECONDS;
+  // Before anything is asked or opened: a tick, a deadline or a send limit that could make the clock's cancel late.
+  // A margin left out is refused by the engine's own start, in its own words.
+  if (typeof cfg.marginSeconds === "number") {
+    checkTiming({ tickSeconds, deadlineSeconds, sendTimeoutMs: c.rpc?.sendTimeoutMs ?? RPC_DEFAULTS.sendTimeoutMs, marginSeconds: cfg.marginSeconds, blockSeconds: cfg.blockSeconds ?? SEND_DEFAULTS.blockSeconds });
+  }
+  const now = () => new Date().toISOString();
+  // A stop aborts whatever is in flight, at start-up or in a tick. Posts pending are left as they are: a restart
+  // inside their margin costs nothing, and the next start's first step cancels what is past it.
+  const stop = new AbortController();
+  for (const s of ["SIGINT", "SIGTERM"] as const) process.on(s, () => stop.abort(new Stopped(s)));
+
+  // The start-up asks only the send operator, under the same time limits as a tick. With no answer it asks again in
+  // this process: posts in the journal are better served by a poster that is up the moment the operator is back.
+  // An error the operator itself answered with is not a wait: it ends the start, as any refusal does.
+  const tickMs = tickSeconds * 1000;
+  const started = async <T>(what: string, f: () => Promise<T>): Promise<T> => {
+    for (;;) {
+      try {
+        return await f();
+      } catch (e) {
+        if (!(e instanceof RpcError) || e.answered) throw e;
+        console.log(`${now()} start: ${what}: no answer from the send operator (${e.message.slice(0, 200)}); asking again`);
+        await pause(tickMs, stop.signal);
+        if (stop.signal.aborted) throw new Stopped("stop");
+      }
+    }
+  };
+  await started("checking the send operator", () => chain.checkSendOperator(stop.signal));
   const store = Store.open(c.dataDir);
   const engine = new Engine(store, chain, cfg);
-  await engine.init();
+  await started("reading the gas keys' nonces", () => engine.init(stop.signal));
   const server = createServer(
     inbox(store, { tills: new Set(tills.keys()), openPerMinute: c.inbox.openPerMinute, ...(c.inbox.maxActiveBookings ? { maxActiveBookings: c.inbox.maxActiveBookings } : {}) }),
   );
   await new Promise<void>((r) => server.listen(c.inbox.port, c.inbox.host, r));
   console.log(`${c.mode}: ${keys.poster.length} poster keys, inbox on ${c.inbox.host}:${c.inbox.port}, window ${schedule.windowSeconds} s`);
 
-  let running = true;
   let lastState: string | null = null;
-  const stop = () => {
-    running = false;
+  const limits = {
+    deadlineMs: deadlineSeconds * 1000,
+    settleMs: SETTLE_MS,
+    onStuck: () => {
+      console.log(`${now()} a cut tick did not end within ${SETTLE_MS} ms: exiting; a restart replays the journal and starts with the clock's cancels`);
+      process.exit(1);
+    },
   };
-  process.on("SIGINT", stop);
-  process.on("SIGTERM", stop);
-  const tickMs = (c.tickSeconds ?? 5) * 1000;
-  while (running) {
-    const t = Date.now();
-    try {
-      const r = await engine.tick();
+  // Every journal write and every accepted entry is a write to disk on this one thread: a slow disk holds up every
+  // timer, the deadline's included, so how long the loop was held is measured.
+  const held = monitorEventLoopDelay({ resolution: 20 });
+  held.enable();
+  const [ticks, stretches, offsets, delays] = [new Range(), new Range(), new Range(), new Range()];
+  let minute = Date.now();
+  while (!stop.signal.aborted) {
+    const run = await runTick((h) => (chain.oneTick(h.signal), engine.tick(h)), stop.signal, limits);
+    if (stop.signal.aborted) break;
+    const r = run.result;
+    if (r) {
       const turn = r.turn ? `turn to ${r.turn.deadline}` : "no turn";
-      const state = `${turn}${r.filler ? ", filler only" : ""}${r.behind.length ? `, behind at ${r.behind.join(" ")}` : ""}`;
-      if (state !== lastState) console.log(`${new Date().toISOString()} ${state}`);
+      const quiet = `${r.behind.length ? `, behind at ${r.behind.join(" ")}` : ""}${r.unavailable.length ? `, block not served at ${r.unavailable.join(" ")}` : ""}`;
+      const state = `${turn}${r.filler ? ", filler only" : ""}${quiet}`;
+      if (state !== lastState) console.log(`${now()} ${state}`);
       lastState = state;
       // As loud as a tick that fails, on every tick they hold, never once for a run of them.
-      for (const line of alarms(r)) console.log(`${new Date().toISOString()} ${line}`);
+      for (const line of alarms(r)) console.log(`${now()} ${line}`);
+      if (r.stretch.ms > limits.deadlineMs / 2) {
+        console.log(`${now()} slow: ${r.stretch.ms} ms without a look at the clock's cancels, ending in ${r.stretch.step} (a tick is cut at ${limits.deadlineMs} ms)`);
+      }
       const moved = r.posted.length + r.resigned.length + r.raised.length + r.cancelled.length + r.dead.length + r.requeued.length + r.retired.length;
       if (r.finalised || moved || r.skipped.length || r.unsimulated) {
         console.log(
-          `${new Date().toISOString()} posted ${r.posted.length} again ${r.resigned.length} raised ${r.raised.length} final ${r.finalised} cancelled ${r.cancelled.length} dead ${r.dead.length} apart ${r.requeued.length} retired ${r.retired.length} skipped ${r.skipped.length} unsimulated ${r.unsimulated}${r.vetoed ? " (clock off the chain: nothing sent)" : ""} waiting ${store.queued().length}`,
+          `${now()} posted ${r.posted.length} again ${r.resigned.length} raised ${r.raised.length} final ${r.finalised} cancelled ${r.cancelled.length} dead ${r.dead.length} apart ${r.requeued.length} retired ${r.retired.length} skipped ${r.skipped.length} unsimulated ${r.unsimulated}${r.vetoed ? " (clock off the chain: nothing sent)" : ""} waiting ${store.queued().length}`,
         );
       }
-    } catch (e) {
-      console.log(`${new Date().toISOString()} tick failed: ${(e as Error).message.slice(0, 200)}`);
+      stretches.add(Math.round(r.stretch.ms));
+      if (r.clockOffset !== null) offsets.add(r.clockOffset);
+    } else {
+      if (run.error instanceof TickCut) {
+        console.log(`${now()} tick cut after ${Math.round(run.ms)} ms: ${run.error.message.slice(0, 200)}; nothing written or sent since, the next tick starts with the clock's cancels`);
+      } else {
+        console.log(`${now()} tick failed: ${(run.error as Error).message.slice(0, 200)}`);
+      }
+      // What it found before it ended is alarmed as a whole tick's is: a hung operator can end every tick early.
+      if (run.error instanceof TickCut || run.error instanceof TickFailed) for (const line of alarms(run.error.report)) console.log(`${now()} ${line}`);
     }
-    const wait = tickMs - (Date.now() - t);
-    if (wait > 0 && running) await new Promise((r) => setTimeout(r, wait));
+    if (run.ms > 2 * tickMs) console.log(`${now()} slow: a tick took ${Math.round(run.ms)} ms, over twice the ${tickMs} ms between ticks: every key's upkeep comes at under half its rate`);
+    const delay = Math.round(held.max / 1e6);
+    held.reset();
+    if (delay > LOOP_DELAY_ALARM_MS) console.log(`${now()} slow: the program's one thread was held for ${delay} ms (alarm past ${LOOP_DELAY_ALARM_MS} ms): every timer waited, the tick's deadline too; check the disk`);
+    ticks.add(Math.round(run.ms));
+    delays.add(delay);
+    if (Date.now() - minute >= 60_000) {
+      minute = Date.now();
+      console.log(`${now()} last minute: tick ${ticks.take()} ms, longest without a look ${stretches.take()} ms, clock less chain ${offsets.take()} s, thread held ${delays.take()} ms`);
+    }
+    // A cut tick is followed at once: its reads were not answering, and the clock's cancels come first in the next.
+    if (!run.cut) await pause(tickMs - run.ms, stop.signal);
   }
+  held.disable();
   server.close();
   store.close();
+  console.log(`${now()} stopped`);
+  // Sockets kept open to the operators must not hold a stopped poster up.
+  process.exit(0);
 }
 
 async function runMirror(c: FileConfig): Promise<void> {
   if (!c.bee) throw new Error("a mirror needs bee: { url, batchId }");
-  const mirror = Mirror.open(c.dataDir, finalStream({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators }), new HttpSwarm(c.bee.url, c.bee.batchId), {
+  const final = finalStream({ chainId: BigInt(c.chainId), stream: c.stream, operators: c.operators, ...(c.rpc ? { rpc: c.rpc } : {}) });
+  const mirror = Mirror.open(c.dataDir, final, new HttpSwarm(c.bee.url, c.bee.batchId), {
     maxPerTick: c.mirror?.maxPerTick ?? 50,
   });
   console.log(`mirror: from batch ${mirror.mirrored.count}`);
-  let running = true;
-  const stop = () => {
-    running = false;
-  };
-  process.on("SIGINT", stop);
-  process.on("SIGTERM", stop);
+  // A stop ends the wait between ticks at once, and a tick in flight is given the time a cut tick gets before the
+  // program exits: the mirror sends nothing, and what it has stored is found again at its next start.
+  const stop = new AbortController();
+  for (const s of ["SIGINT", "SIGTERM"] as const) process.on(s, () => stop.abort(new Stopped(s)));
   const tickMs = (c.tickSeconds ?? 30) * 1000;
   let lastWait: number | null = null;
-  while (running) {
+  while (!stop.signal.aborted) {
     const t = Date.now();
-    try {
-      const r = await mirror.tick();
-      if (r.stored || r.paged) console.log(`${new Date().toISOString()} stored ${r.stored}, mirrored ${r.count} of ${r.head}; pages ${r.paged}, next ${r.page}`);
-      if (r.waitingFor !== lastWait && r.waitingFor !== null) console.log(`${new Date().toISOString()} waiting for the payload of batch ${r.waitingFor}`);
-      lastWait = r.waitingFor;
-    } catch (e) {
-      console.log(`${new Date().toISOString()} mirror tick failed: ${(e as Error).message.slice(0, 200)}`);
+    const tick = (async () => {
+      try {
+        const r = await mirror.tick();
+        if (r.stored || r.paged) console.log(`${new Date().toISOString()} stored ${r.stored}, mirrored ${r.count} of ${r.head}; pages ${r.paged}, next ${r.page}`);
+        if (r.waitingFor !== lastWait && r.waitingFor !== null) console.log(`${new Date().toISOString()} waiting for the payload of batch ${r.waitingFor}`);
+        lastWait = r.waitingFor;
+        const alarm = noReadAlarm(r);
+        if (alarm) console.log(`${new Date().toISOString()} ${alarm}`);
+      } catch (e) {
+        console.log(`${new Date().toISOString()} mirror tick failed: ${(e as Error).message.slice(0, 200)}`);
+      }
+    })();
+    const stopped = new Promise<void>((r) => stop.signal.addEventListener("abort", () => r(), { once: true }));
+    await Promise.race([tick, stopped]);
+    if (stop.signal.aborted) {
+      await Promise.race([tick, new Promise((r) => setTimeout(r, SETTLE_MS))]);
+      break;
     }
-    const wait = tickMs - (Date.now() - t);
-    if (wait > 0 && running) await new Promise((r) => setTimeout(r, wait));
+    await pause(tickMs - (Date.now() - t), stop.signal);
   }
+  console.log(`${new Date().toISOString()} stopped`);
+  process.exit(0);
 }
 
 main().catch((e) => {
+  // Stopped while starting: nothing was running yet.
+  if (e instanceof Stopped) process.exit(0);
   console.error((e as Error).message);
   process.exit(1);
 });
