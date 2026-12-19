@@ -53,10 +53,11 @@ const scaleOf = (seed: number) => (RATE === undefined ? rateScale(seed) : Number
 /**
  * The excuses no schedule here has needed (Fable's fix3 sign-off): a refusal mined after a reorg put its post back late;
  * a pair whose later payload's cancel lost the race; a bare sighting; a refusal excused only by a send its operator
- * held. Each is a tripwire, not an excuse: the first schedule that needs one fails, with its seed, and a person judges
- * that case before it is allowed.
+ * held; and (Fable's follow-up look) a "cancel not sent" alarm owed by no one, the upkeep's send at that nonce having
+ * been taken. Each is a tripwire, not an excuse: the first schedule that needs one fails, with its seed, and a person
+ * judges that case before it is allowed.
  */
-const TRIPWIRES = ["putBackLate", "publicPairsLostRace", "publicPairsBare", "downByHungSend"] as const;
+const TRIPWIRES = ["putBackLate", "publicPairsLostRace", "publicPairsBare", "downByHungSend", "silentOutInUpkeep"] as const;
 
 test(`privacy, turns and no refusal on chain, over ${RUNS} seeded schedules of ${STEPS} steps (${PROFILE})`, async (t) => {
   const problems: string[] = [];

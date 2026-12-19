@@ -70,12 +70,24 @@ interface FileConfig {
    * The longest a tick may go without looking at the clock's cancels before it is cut (default 8): it looks at its
    * start, before each read and before the upkeep. Refused at start if, with the tick and the send time limit, the
    * clock's cancel of a post could reach the send operator later than the margin allows, or if it is not above three
-   * send time limits: one look's walk of cancels must fit inside it.
+   * send time limits: the sends one look's walk of cancels needs must fit inside it (its last send, to a nonce
+   * already spent, may not: see `checkTiming`).
    */
   tickDeadlineSeconds?: number;
 }
 
 const LOOP_DELAY_ALARM_MS = 1_000;
+
+/**
+ * The exit code of a refused start: anything that ends the start before the first tick. Its configuration, its key
+ * files, its journal against the chain, an inbox port another program holds, or a send operator that shows its pool:
+ * the same start is refused again, so a supervisor must not restart it (systemd: `RestartPreventExitStatus=2`, see
+ * the README). The send operator's own errors never end the start: they are asked again in this process (`started`).
+ * Exit code 1 is a cut tick that did not end in time; 0 is a stop.
+ */
+const REFUSED_EXIT = 2;
+/** Set once the start is over and the first tick is next: an error after it is no refusal. */
+let running = false;
 
 async function main() {
   const path = process.argv[2];
@@ -127,17 +139,21 @@ async function main() {
   const stop = new AbortController();
   for (const s of ["SIGINT", "SIGTERM"] as const) process.on(s, () => stop.abort(new Stopped(s)));
 
-  // The start-up asks only the send operator, under the same time limits as a tick. With no answer it asks again in
-  // this process: posts in the journal are better served by a poster that is up the moment the operator is back.
-  // An error the operator itself answered with is not a wait: it ends the start, as any refusal does.
+  // The start-up asks only the send operator, under the same time limits as a tick. With no answer, or with an error
+  // of its own (its rate limit, a node behind, anything), it asks again in this process a tick apart, saying which:
+  // posts in the journal are better served by a poster that is up the moment the operator is back. Ending the start
+  // instead would either leave them without their cancels until a person comes (a refusal), or have the supervisor
+  // start it again at once, with no pause, at an operator that may be limiting us.
   const tickMs = tickSeconds * 1000;
   const started = async <T>(what: string, f: () => Promise<T>): Promise<T> => {
     for (;;) {
       try {
         return await f();
       } catch (e) {
-        if (!(e instanceof RpcError) || e.answered) throw e;
-        console.log(`${now()} start: ${what}: no answer from the send operator (${e.message.slice(0, 200)}); asking again`);
+        if (!(e instanceof RpcError)) throw e;
+        const words = e.message.slice(0, 200);
+        const said = e.answered || e.rateLimited ? `the send operator answered: ${words}` : `no answer from the send operator (${words})`;
+        console.log(`${now()} start: ${what}: ${said}; asking again`);
         await pause(tickMs, stop.signal);
         if (stop.signal.aborted) throw new Stopped("stop");
       }
@@ -150,8 +166,13 @@ async function main() {
   const server = createServer(
     inbox(store, { tills: new Set(tills.keys()), openPerMinute: c.inbox.openPerMinute, ...(c.inbox.maxActiveBookings ? { maxActiveBookings: c.inbox.maxActiveBookings } : {}) }),
   );
-  await new Promise<void>((r) => server.listen(c.inbox.port, c.inbox.host, r));
+  // A port another program holds ends the start as a refusal, not as an error no one handles.
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(c.inbox.port, c.inbox.host, () => (server.off("error", reject), resolve()));
+  });
   console.log(`${c.mode}: ${keys.poster.length} poster keys, inbox on ${c.inbox.host}:${c.inbox.port}, window ${schedule.windowSeconds} s`);
+  running = true;
 
   let lastState: string | null = null;
   const limits = {
@@ -228,6 +249,7 @@ async function runMirror(c: FileConfig): Promise<void> {
     maxPerTick: c.mirror?.maxPerTick ?? 50,
   });
   console.log(`mirror: from batch ${mirror.mirrored.count}`);
+  running = true;
   // A stop ends the wait between ticks at once, and a tick in flight is given the time a cut tick gets before the
   // program exits: the mirror sends nothing, and what it has stored is found again at its next start.
   const stop = new AbortController();
@@ -263,6 +285,8 @@ async function runMirror(c: FileConfig): Promise<void> {
 main().catch((e) => {
   // Stopped while starting: nothing was running yet.
   if (e instanceof Stopped) process.exit(0);
-  console.error((e as Error).message);
-  process.exit(1);
+  // Before the first tick nothing an operator says ends the program (`started` asks again): what does is a refusal.
+  const refused = !running;
+  console.error(`${refused ? "refused to start: " : ""}${(e as Error).message}`);
+  process.exit(refused ? REFUSED_EXIT : 1);
 });

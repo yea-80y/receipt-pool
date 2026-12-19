@@ -38,6 +38,9 @@ async function operator() {
     hangNonces: false,
     /** Sends get no answer at all. */
     hangSends: false,
+    /** Questions for the gas keys' nonces left that are answered with `nonceError`, the operator's own error. */
+    nonceErrors: 0,
+    nonceError: { code: -32000, message: "header not found" },
     /** Every answer waits this long. */
     delayMs: 0,
   };
@@ -54,8 +57,13 @@ async function operator() {
       if (state.hangReads && !start) return;
       if (state.hangNonces && list.some((m) => m.method === "eth_getTransactionCount")) return;
       if (state.hangSends && list.some((m) => m.method === "eth_sendRawTransaction")) return;
+      const erred = state.nonceErrors > 0 && list.some((m) => m.method === "eth_getTransactionCount") ? (state.nonceErrors--, true) : false;
       const out = list.map((m) =>
-        m.method === "eth_getTransactionCount" ? { jsonrpc: "2.0", id: m.id, result: "0x0" } : { jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } },
+        m.method === "eth_getTransactionCount"
+          ? erred
+            ? { jsonrpc: "2.0", id: m.id, error: state.nonceError }
+            : { jsonrpc: "2.0", id: m.id, result: "0x0" }
+          : { jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } },
       );
       setTimeout(() => {
         res.setHeader("content-type", "application/json");
@@ -272,6 +280,35 @@ test("a send operator silent at the start is asked again in the same process, wh
   assert.ok(ended.afterStopMs! < 2_000);
 });
 
+test("an error the send operator answers at the start is asked again in the same process a tick apart, in its own words, and the program starts once it answers; a stop while it keeps answering so ends it", async () => {
+  // A node behind (-32000) and the operator's rate limit (-32005): each is the operator's word, not its silence.
+  for (const error of [
+    { code: -32000, message: "header not found" },
+    { code: -32005, message: "rate limit exceeded" },
+  ]) {
+    const op = await operator();
+    Object.assign(op.state, { nonceErrors: 2, nonceError: error });
+    const p = start(op.url, { tickSeconds: 0.2, rpc: { callsPerSecond: 1000, sendTimeoutMs: 300 } });
+    await until(() => /poster: 1 poster keys/.test(p.io.out), p, `${error.message}: the start`);
+    const said = p.io.out.split("\n").filter((l) => l.includes(" start: reading the gas keys' nonces: "));
+    assert.equal(said.length, 2, p.io.out);
+    for (const l of said) assert.match(l, new RegExp(` start: reading the gas keys' nonces: the send operator answered: eth_getTransactionCount: ${error.message}; asking again$`));
+    assert.doesNotMatch(p.io.out, /no answer from the send operator/, "its words, never called silence");
+    assert.equal((await stopped(p)).code, 0);
+  }
+  // Answering so for good: it goes on asking a tick apart, never starts, and a stop ends it at once.
+  const op = await operator();
+  op.state.nonceErrors = Infinity;
+  const q = start(op.url, { tickSeconds: 0.2, rpc: { callsPerSecond: 1000, sendTimeoutMs: 300 } });
+  await until(() => q.io.out.split("the send operator answered").length > 3, q, "three tries");
+  // A tick (200 ms) between tries, never a loop with no pause.
+  const at = q.io.out.split("\n").filter((l) => l.includes("the send operator answered")).map((l) => Date.parse(l.split(" ")[0]!));
+  for (let k = 1; k < at.length; k++) assert.ok(at[k]! - at[k - 1]! >= 190, `tries ${at[k]! - at[k - 1]!} ms apart:\n${q.io.out}`);
+  const ended = await stopped(q);
+  assert.deepEqual([ended.code, /poster: 1 poster keys/.test(q.io.out)], [0, false], q.io.out + q.io.err);
+  assert.ok(ended.afterStopMs! < 2_000, `ended ${Math.round(ended.afterStopMs!)} ms after the stop`);
+});
+
 test("a read operator that never answers does not hold the start: the program starts on the send operator's answers, and its first look sends the cancel owed before its first read is cut", async () => {
   // Nothing the read operator is asked is ever answered, nor times out within the test; the send operator answers.
   const read = await operator();
@@ -398,10 +435,12 @@ test("a tick, a deadline or a send limit that could make the clock's cancel late
     [{ tickSeconds: 12 }, /could be 21.5 s late/],
     [{ rpc: { sendTimeoutMs: 4_000 } }, /could be 22 s late .* more than the 18 s the margin leaves/],
     [{ marginSeconds: 20 }, /more than the 8 s the margin leaves \(marginSeconds 20 - blockSeconds 2 - 10 s for the clock\)/],
+    [{ tickDeadlineSeconds: 4, rpc: { sendTimeoutMs: 3_000 } }, /a look's walk of cancels could take 9 s/],
   ] as const) {
     const p = start(op.url, cfg);
     const ended = await p.exit;
-    assert.equal(ended.code, 1, JSON.stringify(cfg));
+    // A refused start: the same config is refused again, so the supervisor must not restart it (the README).
+    assert.equal(ended.code, 2, JSON.stringify(cfg));
     assert.match(p.io.err, said);
     assert.deepEqual([op.asked, existsSync(p.dataDir)], [[], false], "nothing asked, nothing opened");
   }

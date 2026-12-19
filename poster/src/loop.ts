@@ -96,8 +96,10 @@ export interface Timing {
 const CANCELS_AHEAD = 1;
 
 /**
- * The longest one look's walk of a key's cancels can take, in s, at worst: the cancels ahead of the due one, the due
- * one, and one of them once more if it got no answer, each to the send time limit.
+ * The longest the sends one look's walk of a key's cancels needs can take, in s, at worst: the cancels ahead of the
+ * due one, the due one, and one of them once more if it got no answer, each to the send time limit. It is not the
+ * whole walk: a key that has cancelled before has its walk go on to the next cancel in the journal, of a nonce
+ * already spent, whose answer ends the sending. That send is not counted (see `checkTiming`).
  */
 export function walkBound(t: Pick<Timing, "sendTimeoutMs">): number {
   return ((CANCELS_AHEAD + 2) * t.sendTimeoutMs) / 1000;
@@ -123,10 +125,18 @@ export function stepZeroBudget(t: Timing): number {
 }
 
 /**
- * Refuses a configuration whose clock's cancel could be later than the margin allows, or in which one look's walk of
- * cancels does not fit inside the deadline the look gives it. The deadline would cut such a walk part way on every
- * tick before an operator that answers slowly, the same cancels first each time, so a lower nonce's cancel could
- * never be sent and its post be mined past its deadline. A walk that fits is cut by a stop alone.
+ * Refuses a configuration whose clock's cancel could be later than the margin allows, or in which the sends one look's
+ * walk of cancels needs (`walkBound`) do not fit inside the deadline the look gives it. The deadline would cut such a
+ * walk part way on every tick before an operator that answers slowly, the same cancels first each time, so a lower
+ * nonce's cancel could never be sent and its post be mined past its deadline.
+ *
+ * What a timing it passes holds, through one lost request: every send the walk needs is answered inside the deadline.
+ * The walk's last send, to a nonce already spent, can still be cut by it (at the defaults, a lost send, two answered
+ * at 2.4 s, and that one out at 7.3 s of 8). That cut costs the tick its reads and upkeep and nothing more: no cancel
+ * the walk needed is unsent, and the next tick starts at once with the clock's cancels. The rule cannot count that
+ * send too and still fit the margin: the deadline would have to pass four send limits (10 s at the default limit),
+ * and the clock's cancel bound would then pass its budget (over 10 + 2 + 7.5 s, against 18 s at the SPEC's 30 s
+ * margin).
  */
 export function checkTiming(t: Timing): void {
   for (const [name, v] of Object.entries(t)) if (!(typeof v === "number" && v > 0 && Number.isFinite(v))) throw new Error(`${name}: a number above 0`);

@@ -412,8 +412,8 @@ export class Engine {
   }
   /** Keys whose last walk of cancels this tick ended on one the operator did not take: the next look walks them again. */
   private readonly unsettled = new Set<number>();
-  /** Per key, the cancel its last walk this tick got no answer for, as sent. */
-  private readonly silent = new Map<number, { root: Hex; deadline: bigint; raw: Hex }>();
+  /** Per key, the cancel its last walk this tick got no answer for, as sent, until the upkeep's send of it is taken. */
+  private readonly silent = new Map<number, { root: Hex; deadline: bigint; nonce: number; raw: Hex }>();
   /** Since when the send operator has answered no send, by the clock (ms); null once one is answered. */
   private silentSince: number | null = null;
   /** Per tag, the clock (ms) at its last read that returned, or at its first try. */
@@ -561,6 +561,9 @@ export class Engine {
       this.endStretch(report);
       return report;
     } catch (e) {
+      // Ended before its latest read judged them: the batches the journal holds unread as it ends, where they stand
+      // unknown, so a hung operator that cuts every tick early cannot keep the alarm quiet.
+      if (report.unread.gone === null) this.noteUnread(report, null);
       // Every call made at once has ended by now (`all`), so nothing writes to the report after it is handed back.
       throw e instanceof Stopped ? new TickCut(this.step, e.message, report) : new TickFailed(report, e);
     } finally {
@@ -880,19 +883,28 @@ export class Engine {
         if (spent) continue;
         let answer = await this.net.broadcast(a.cancel!.raw);
         // A send that got no answer goes once more at once: a lost request must not cost a tick of the margin. What
-        // the operator did answer is never asked again.
-        if (unanswered(answer)) answer = await this.net.broadcast(a.cancel!.raw);
+        // the operator did answer is never asked again. The cancel is said unsent from the first send's silence, so a
+        // walk cut while the second is out still hands back its alarm; an answer to the second takes it back.
+        if (unanswered(answer)) {
+          this.silent.set(k, { root: a.root, deadline: a.deadline, nonce: a.nonce, raw: a.cancel!.raw });
+          answer = await this.net.broadcast(a.cancel!.raw);
+          if (!unanswered(answer)) this.silent.delete(k);
+        }
         if (!taken(answer)) {
           this.unsettled.add(k);
-          if (unanswered(answer)) this.silent.set(k, { root: a.root, deadline: a.deadline, raw: a.cancel!.raw });
           break;
         }
         spent = answer !== null;
       }
     } finally {
-      report.silentCancels = [...this.silent.values()].map(({ root, deadline }) => ({ root, deadline }));
-      report.sendSilentSeconds = this.silentSince === null ? null : Math.floor((this.clock() - this.silentSince) / 1000);
+      this.noteSilent(report);
     }
+  }
+
+  /** The report's cancels unsent for want of an answer, and how long the send operator has answered nothing, as now. */
+  private noteSilent(report: TickReport): void {
+    report.silentCancels = [...this.silent.values()].map(({ root, deadline }) => ({ root, deadline }));
+    report.sendSilentSeconds = this.silentSince === null ? null : Math.floor((this.clock() - this.silentSince) / 1000);
   }
 
   /**
@@ -1083,8 +1095,9 @@ export class Engine {
     // did not take: a lower cancel mined first would let the post above it be mined behind it, refused BadSeq.
     // The one the last walk of the key's cancels got no answer for, twice, is not sent again as it was: a send
     // operator that hangs would hold the tick for it past its deadline, and the next look sends it anyway. Signed
-    // anew (a new cancel, or a re-price), it is another transaction, and goes.
-    const silent = this.silent.get(k)?.raw;
+    // anew (a new cancel, or a re-price), it is another transaction, and goes; taken, it is out, and the tick no
+    // longer says that nonce's cancel unsent.
+    const silent = this.silent.get(k);
     const withCancel = pending.filter((a) => a.cancel || cancels.includes(a)).sort((a, b) => b.nonce - a.nonce);
     for (const a of withCancel) {
       if (!a.cancel) {
@@ -1095,7 +1108,11 @@ export class Engine {
         // nothing either.
         this.journal.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.cancel, baseFee)));
       }
-      if (a.cancel!.raw === silent || !taken(await this.net.broadcast(a.cancel!.raw))) break;
+      if (a.cancel!.raw === silent?.raw || !taken(await this.net.broadcast(a.cancel!.raw))) break;
+      if (a.nonce === silent?.nonce) {
+        this.silent.delete(k);
+        this.noteSilent(report);
+      }
     }
 
     if (send !== null) {

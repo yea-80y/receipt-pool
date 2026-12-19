@@ -692,10 +692,15 @@ export interface TickRecord {
   hung: Map<number, number>;
 }
 
-/** A walk's send of a cancel as the schedule saw it, and whether it got no answer (null: not yet, or ended by a cut). */
+/**
+ * A walk's send of a cancel as the schedule saw it, and whether it got no answer (null: not yet, or ended by a cut);
+ * `out` once a later send of the upkeep's for the same nonce was taken.
+ */
 interface WalkSend {
   raw: Hex;
+  nonce: number;
   silent: boolean | null;
+  out: boolean;
 }
 
 /**
@@ -902,15 +907,23 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
           if (chain.dropBroadcasts && tx) now.get(name)!.lost?.add(`${tx.key}:${tx.nonce}`);
           const answer = port.broadcast(raw, signal);
           // A send of a cancel in a walk (the looks, or the cancels at the read): each key's last is the one its walk
-          // ended on. The upkeep's sends are no walk's. Its answer is read beside the tick, never in its way: the tick
-          // awaits the very promise returned, so the schedule runs as it did without this record.
+          // ended on. The upkeep's sends are no walk's, and come after every walk of the tick: one taken for the nonce
+          // the key's walk ended on puts that cancel out. Its answer is read beside the tick, never in its way: the
+          // tick awaits the very promise returned, so the schedule runs as it did without this record.
           const walks = now.get(name)!.walks;
           const s = bySide.get(name);
+          const silent = (a: string | null) => a !== null && a.startsWith(noAnswer(""));
           if (walks && s && tx?.kind === "cancel" && (s.inLook || s.engine["stepName"] === "cancelling at the read")) {
-            const send: WalkSend = { raw, silent: null };
+            const send: WalkSend = { raw, nonce: tx.nonce, silent: null, out: false };
             walks.set(tx.key - viewOf(name), send);
             answer.then(
-              (a) => void (send.silent = a !== null && a.startsWith(noAnswer(""))),
+              (a) => void (send.silent = silent(a)),
+              () => {},
+            );
+          } else if (walks && s && tx?.kind === "cancel" && s.engine["stepName"] === "the upkeep") {
+            const walked = walks.get(tx.key - viewOf(name));
+            answer.then(
+              (a) => void (walked && walked.nonce === tx.nonce && (a === null || (!silent(a) && /nonce too low/i.test(a))) && (walked.out = true)),
               () => {},
             );
           }
@@ -1129,12 +1142,14 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     /**
      * A completed tick's "cancel not sent" alarms, from the schedule's own record of its sends: one for each key whose
      * last send in a walk got no answer, naming that cancel's post (a later walk of the key always sends again, so the
-     * last send says how the last walk ended); none for any other key. F2 lived where the model hung sends and judged
-     * no alarm.
+     * last send says how the last walk ended), unless the upkeep's send of a cancel at that nonce was taken after it;
+     * none for any other key. The post is found by the nonce, as an upkeep's re-price replaces the cancel journaled.
+     * F2 lived where the model hung sends and judged no alarm.
      */
     const unalarmed = new Set<SetName>();
     const silentAlarms = (s: Side, index: number, walks: ReadonlyMap<number, WalkSend>, said: readonly string[]) => {
-      const owed = [...walks].filter(([, w]) => w.silent === true).map(([k, w]) => s.store.lane(k).find((a) => a.cancel?.raw === w.raw));
+      stats.silentOutInUpkeep += [...walks.values()].filter((w) => w.silent === true && w.out).length;
+      const owed = [...walks].filter(([, w]) => w.silent === true && !w.out).map(([k, w]) => s.store.lane(k).find((a) => a.nonce === w.nonce));
       stats.silentWalks += owed.length;
       const lines = said.filter((l) => l.startsWith("cancel not sent:"));
       const missing = owed.filter((a) => !a || !lines.some((l) => l.includes(`of ${a.root} (deadline ${a.deadline})`))).length;
@@ -1777,8 +1792,12 @@ export const stats = {
   /** Of the hung requests, sends; and those the clock's step itself sent. */
   hungSends: 0,
   stepZeroHungSends: 0,
-  /** Walks of a completed tick that ended on a send with no answer: each judged for its "cancel not sent" alarm. */
+  /**
+   * Walks of a completed tick that ended on a send with no answer: each judged for its "cancel not sent" alarm; and,
+   * not among them, those whose cancel the upkeep's send at that nonce then put out, judged to have none.
+   */
   silentWalks: 0,
+  silentOutInUpkeep: 0,
   /**
    * The widest time between two looks of a set at the clock's cancels, as judged (ms): any; any with a hung send in
    * it; any with a hung send of the clock's step itself in it (it starts at that step's look, so its sends are in it).
