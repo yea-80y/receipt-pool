@@ -390,6 +390,53 @@ test("a send operator that answers slowly cuts every walk part way when the walk
   assert.deepEqual(await run(8_000, 2_400, 1), { ends: ["whole"], pooled: ["cancel", "cancel"], refused: [] });
 });
 
+test("the upkeep still sends a cancel it signs anew for a key whose walk got no answer this tick: the re-price of the silent one, and before it the re-price of one above it", async () => {
+  // The market passes every cancel's price by the upkeep, and the operator, silent at every look for one nonce's
+  // cancel, answers by then: what the upkeep re-prices is another transaction, and goes.
+  const MARKET = 10n ** 12n;
+  const run = async (p: P, silentNonce: number) => {
+    let looking = true;
+    const sent: { at: "look" | "upkeep"; nonce: number; raw: Hex }[] = [];
+    p.hooks.around = async (name, args, go) => {
+      if (name === "baseFee") {
+        looking = false; // the tick's last look is over: its next sends are the upkeep's
+        p.chain.baseFeeWei = MARKET;
+      }
+      if (name !== "broadcast") return go();
+      const raw = args[0] as Hex;
+      const { nonce } = p.chain.txOf(raw)!;
+      sent.push({ at: looking ? "look" : "upkeep", nonce, raw });
+      return looking && nonce === silentNonce ? "no answer: eth_sendRawTransaction: fetch failed" : go();
+    };
+    await p.tick();
+    p.hooks.around = null;
+    const cancel = (n: number) => p.store.lane(0).find((a) => a.nonce === n)!.cancel!;
+    const silentRaw = sent.find((s) => s.nonce === silentNonce)!.raw;
+    return {
+      sent: sent.map((s) => [s.at, s.nonce, s.raw === silentRaw ? "silent" : s.raw === cancel(s.nonce).raw ? "re-priced" : "first"]),
+      pooled: [0, 1].filter((n) => p.chain.pooled(0, n) !== null).map((n) => [p.chain.pooled(0, n)!.hash === cancel(n).hash, cancel(n).maxFeePerGas >= MARKET]),
+    };
+  };
+  // One post past its margin: its cancel twice at each of the four looks, no answer; in the upkeep its re-price.
+  const one = await setup(1);
+  await pending(one);
+  one.at(0, 270);
+  assert.deepEqual(await run(one, 0), {
+    sent: [...Array.from({ length: 8 }, () => ["look", 0, "silent"]), ["upkeep", 0, "re-priced"]],
+    pooled: [[true, true]],
+  });
+  // Two: nonce 1's cancel taken at every look, nonce 0's then twice with no answer; in the upkeep both re-priced and
+  // sent, highest first.
+  const { p: two } = await twoOnOneKey();
+  assert.deepEqual(await run(two, 0), {
+    sent: [...Array.from({ length: 4 }, () => [["look", 1, "first"], ["look", 0, "silent"], ["look", 0, "silent"]]).flat(), ["upkeep", 1, "re-priced"], ["upkeep", 0, "re-priced"]],
+    pooled: [
+      [true, true],
+      [true, true],
+    ],
+  });
+});
+
 test("a tick cut or failed after its clock's step got no answer for a cancel hands back its report so far, the alarm in it", async () => {
   for (const how of ["cut", "failed"] as const) {
     const p = await setup(1);
