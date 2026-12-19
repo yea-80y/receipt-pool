@@ -113,15 +113,28 @@ const unanswered = (answer: string | null): boolean => answer !== null && answer
 /**
  * A tick ended by its signal: its deadline passed with no look at the clock's cancels, or the program is stopping.
  * From the moment the signal aborts the tick sends nothing and writes nothing, and no step takes this for an
- * operator's failure. `step` is what it was doing.
+ * operator's failure. `step` is what it was doing; `report` is what it had found by then, whose alarms are as true
+ * as a whole tick's: a hung operator can cut every tick, and the alarms must not go with them.
  */
 export class TickCut extends Stopped {
   constructor(
     readonly step: string,
     why: string,
+    readonly report: TickReport,
   ) {
     super(`cut at ${step}: ${why}`);
     this.name = "TickCut";
+  }
+}
+
+/** A tick that failed: the error it ended with is its cause and gives its message; `report` as for a cut tick. */
+export class TickFailed extends Error {
+  constructor(
+    readonly report: TickReport,
+    cause: unknown,
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "TickFailed";
   }
 }
 
@@ -399,8 +412,8 @@ export class Engine {
   }
   /** Keys whose last walk of cancels this tick ended on one the operator did not take: the next look walks them again. */
   private readonly unsettled = new Set<number>();
-  /** Per key, the cancel its last walk this tick got no answer for. */
-  private readonly silent = new Map<number, { root: Hex; deadline: bigint }>();
+  /** Per key, the cancel its last walk this tick got no answer for, as sent. */
+  private readonly silent = new Map<number, { root: Hex; deadline: bigint; raw: Hex }>();
   /** Since when the send operator has answered no send, by the clock (ms); null once one is answered. */
   private silentSince: number | null = null;
   /** Per tag, the clock (ms) at its last read that returned, or at its first try. */
@@ -503,7 +516,8 @@ export class Engine {
 
   /**
    * One tick. With a signal, the tick ends with a TickCut as soon as it aborts, having written and sent nothing since;
-   * the caller starts the next only once this one has ended, so two never run at once.
+   * the caller starts the next only once this one has ended, so two never run at once. Any other error ends it as a
+   * TickFailed. Either carries the report so far.
    */
   async tick(opts: TickOptions = {}): Promise<TickReport> {
     const report: TickReport = {
@@ -547,8 +561,8 @@ export class Engine {
       this.endStretch(report);
       return report;
     } catch (e) {
-      if (e instanceof Stopped && !(e instanceof TickCut)) throw new TickCut(this.step, e.message);
-      throw e;
+      // Every call made at once has ended by now (`all`), so nothing writes to the report after it is handed back.
+      throw e instanceof Stopped ? new TickCut(this.step, e.message, report) : new TickFailed(report, e);
     } finally {
       this.signal = undefined;
       this.onLook = undefined;
@@ -870,13 +884,13 @@ export class Engine {
         if (unanswered(answer)) answer = await this.net.broadcast(a.cancel!.raw);
         if (!taken(answer)) {
           this.unsettled.add(k);
-          if (unanswered(answer)) this.silent.set(k, { root: a.root, deadline: a.deadline });
+          if (unanswered(answer)) this.silent.set(k, { root: a.root, deadline: a.deadline, raw: a.cancel!.raw });
           break;
         }
         spent = answer !== null;
       }
     } finally {
-      report.silentCancels = [...this.silent.values()];
+      report.silentCancels = [...this.silent.values()].map(({ root, deadline }) => ({ root, deadline }));
       report.sendSilentSeconds = this.silentSince === null ? null : Math.floor((this.clock() - this.silentSince) / 1000);
     }
   }
@@ -1067,6 +1081,10 @@ export class Engine {
     // A cancel goes out every tick until its nonce is spent: it carries no payload, sending it again is free, and a
     // lost one must not wait a resend period out of the margin. Highest nonce first, and none below one the operator
     // did not take: a lower cancel mined first would let the post above it be mined behind it, refused BadSeq.
+    // The one the last walk of the key's cancels got no answer for, twice, is not sent again as it was: a send
+    // operator that hangs would hold the tick for it past its deadline, and the next look sends it anyway. Signed
+    // anew (a new cancel, or a re-price), it is another transaction, and goes.
+    const silent = this.silent.get(k)?.raw;
     const withCancel = pending.filter((a) => a.cancel || cancels.includes(a)).sort((a, b) => b.nonce - a.nonce);
     for (const a of withCancel) {
       if (!a.cancel) {
@@ -1077,7 +1095,7 @@ export class Engine {
         // nothing either.
         this.journal.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.cancel, baseFee)));
       }
-      if (!taken(await this.net.broadcast(a.cancel!.raw))) break;
+      if (a.cancel!.raw === silent || !taken(await this.net.broadcast(a.cancel!.raw))) break;
     }
 
     if (send !== null) {

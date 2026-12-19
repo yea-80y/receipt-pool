@@ -12,6 +12,10 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { chunkAddress, toHex } from "../../src/index.ts";
+import { Store } from "../src/store.ts";
+
+type Hex = `0x${string}`;
 
 const dirs: string[] = [];
 const closers: (() => void)[] = [];
@@ -64,8 +68,11 @@ async function operator() {
 
 const key = () => `0x${randomBytes(32).toString("hex")}`;
 
-/** Starts main.ts on a config; `exit` resolves when it has ended, with how long after `stop()` that was. */
-function start(url: string, cfg: Record<string, unknown>) {
+/**
+ * Starts main.ts on a config; `exit` resolves when it has ended, with how long after `stop()` that was. `seed` writes
+ * to the data directory before the program opens it.
+ */
+function start(url: string, cfg: Record<string, unknown>, opts: { seed?: (dataDir: string) => void } = {}) {
   const d = mkdtempSync(join(tmpdir(), "rp-stop-"));
   dirs.push(d);
   const posterKeysFile = join(d, "poster-keys.json");
@@ -94,6 +101,7 @@ function start(url: string, cfg: Record<string, unknown>) {
   };
   const path = join(d, "config.json");
   writeFileSync(path, JSON.stringify(full));
+  opts.seed?.(dataDir);
   const child = spawn(process.execPath, ["--import", "tsx", new URL("../src/main.ts", import.meta.url).pathname, path], { stdio: ["ignore", "pipe", "pipe"] });
   const io = { out: "", err: "" };
   child.stdout.on("data", (c) => (io.out += String(c)));
@@ -175,6 +183,32 @@ test("a tick past its deadline is cut, says the step it was in, and the next sta
   const times = cuts().map((l) => Date.parse(l.split(" ")[0]!));
   assert.ok(times[2]! - times[0]! < 3_000, `three cuts in ${times[2]! - times[0]!} ms`);
   assert.equal((await p.stop()).code, 0);
+});
+
+/** A journal holding one post of poster key 0 with this payload, its deadline long past: the first look owes it a cancel. */
+function pastDue(dataDir: string, payload: Buffer): void {
+  const store = Store.open(dataDir);
+  store.freeze({ root: rootOf(payload), slot: "w:1", payload: toHex(payload) as Hex, entries: [], key: 0, at: 0 });
+  store.attempt(rootOf(payload), { seq: 0, deadline: 1n, sig: `0x${"00".repeat(65)}`, nonce: 0 }, { hash: `0x${"11".repeat(32)}`, raw: "0x02", maxFeePerGas: 2_000_000n, maxPriorityFeePerGas: 1_000_000n });
+  store.close();
+}
+const rootOf = (payload: Buffer) => toHex(chunkAddress(payload)) as Hex;
+
+test("a tick cut after its clock's step got no answer for a cancel prints that alarm beside its cut line, on every such tick", async () => {
+  const op = await operator();
+  // Every send and every read hangs: the cancel's two sends end at their 300 ms limit, the finalised read at the cut.
+  op.state.hangReads = true;
+  const payload = randomBytes(4000);
+  const p = start(op.url, { tickSeconds: 0.2, tickDeadlineSeconds: 1.5, rpc: { callsPerSecond: 1000, readTimeoutMs: 60_000, sendTimeoutMs: 300 } }, { seed: (d) => pastDue(d, payload) });
+  const cut = / tick cut after \d+ ms: cut at the finalised read: deadline; nothing written or sent since, the next tick starts with the clock's cancels$/;
+  const alarm = new RegExp(` cancel not sent: the send operator gave no answer for the cancel of ${rootOf(payload)} \\(deadline 1\\); it has answered no send for \\d+ s, and no other operator is asked$`);
+  const lines = () => p.io.out.split("\n");
+  await until(() => lines().filter((l) => alarm.test(l)).length >= 2, p, "the alarm on two cut ticks");
+  // Each right after its tick's cut line.
+  const at = lines().flatMap((l, k) => (alarm.test(l) ? [k] : []));
+  for (const k of at) assert.match(lines()[k - 1]!, cut, p.io.out);
+  assert.equal(op.asked.includes("eth_sendRawTransaction"), true);
+  assert.equal((await stopped(p)).code, 0);
 });
 
 test("a tick that goes long without a look, or takes over twice its period, is said on every such tick", async () => {

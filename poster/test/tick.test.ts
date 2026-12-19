@@ -10,8 +10,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { buildBatch, chunkAddress, entryAt, equal, fromHex, toHex, type Bytes } from "../../src/index.ts";
-import { Stopped, SyncError, type BlockTag } from "../../src/chain/index.ts";
-import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, TickCut, alarms, type ChainPort, type EngineConfig } from "../src/engine.ts";
+import { Stopped, SyncError, type BlockTag, type Clock } from "../../src/chain/index.ts";
+import { RPC_DEFAULTS } from "../src/chain.ts";
+import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, TickCut, alarms, noAnswer, type ChainPort, type EngineConfig, type TickReport } from "../src/engine.ts";
 import { runTick, type TickHandle } from "../src/loop.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
@@ -93,6 +94,81 @@ const carrying = (e: Bytes) => buildBatch(Array.from({ length: 25 }, (_, k) => (
 const occurrences = (chain: FakeChain, e: Bytes) =>
   chain.landed.reduce((n, b) => n + Array.from({ length: 25 }, (_, k) => k).filter((k) => equal(entryAt(b.payload, k), e)).length, 0);
 const until = (calls: string[], name: string) => calls.slice(0, calls.indexOf(name));
+const cancelNotSent = (r: TickReport) => alarms(r).filter((l) => l.startsWith("cancel not sent"));
+/** The report a tick that was cut or failed hands back with its error: what it had found so far. */
+const reportOf = (e: unknown): TickReport => {
+  const r = (e as { report?: TickReport } | null)?.report;
+  assert.ok(r, `no report with ${String(e)}`);
+  return r;
+};
+/** How a tick ended: its report, or the error it ended with. */
+const ending = (tick: Promise<TickReport>) =>
+  tick.then(
+    () => null,
+    (e: unknown) => e,
+  );
+
+/** The program's tick deadline, and how long the send operator's every call may take (RpcLimits). */
+const DEADLINE_MS = 8_000;
+const SEND_LIMIT_MS = RPC_DEFAULTS.sendTimeoutMs;
+
+/**
+ * A clock the test moves over the engine's own (`p.clock`): the tick's deadline (runTick) and a hung operator's calls
+ * wait on it, so a tick of half a minute takes none.
+ */
+class HandClock implements Clock {
+  private waits: { at: number; n: number; wake: () => void }[] = [];
+  private made = 0;
+  constructor(private readonly c: { t: number }) {}
+  now = (): number => this.c.t;
+  sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(signal.reason);
+      const w = { at: this.c.t + ms, n: this.made++, wake: () => (signal?.removeEventListener("abort", onAbort), resolve()) };
+      const onAbort = () => ((this.waits = this.waits.filter((x) => x !== w)), reject(signal!.reason));
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.waits.push(w);
+    });
+  /** Moves the clock from one wait to the next, each run until it waits again, until `p` has ended. */
+  async run<T>(p: Promise<T>): Promise<T> {
+    let ended = false;
+    p.then(
+      () => (ended = true),
+      () => (ended = true),
+    );
+    for (;;) {
+      await new Promise((r) => setImmediate(r));
+      if (ended) return p;
+      const next = this.waits.reduce<(typeof this.waits)[number] | null>((a, w) => (a === null || w.at < a.at || (w.at === a.at && w.n < a.n) ? w : a), null);
+      if (next === null) throw new Error("not ended, and nothing left to wait for");
+      this.waits = this.waits.filter((w) => w !== next);
+      this.c.t = Math.max(this.c.t, next.at);
+      next.wake();
+    }
+  }
+}
+
+/** A send operator that hangs: every send and simulation waits out its whole time limit and gets no answer. */
+const hangingSends =
+  (hand: HandClock): Around =>
+  async (name, _args, go) => {
+    if (name === "broadcast") {
+      await hand.sleep(SEND_LIMIT_MS);
+      return noAnswer(`eth_sendRawTransaction: no answer in ${SEND_LIMIT_MS} ms`);
+    }
+    if (name === "simulate") {
+      await hand.sleep(SEND_LIMIT_MS);
+      throw new Error(`eth_call: no answer in ${SEND_LIMIT_MS} ms`);
+    }
+    return go();
+  };
+
+/** One tick of `p` under runTick at the program's deadline, on the hand clock. */
+async function underDeadline(p: P, hand: HandClock) {
+  p.calls.length = 0;
+  const run = await hand.run(runTick((h) => p.engine.tick(h), new AbortController().signal, { deadlineMs: DEADLINE_MS, settleMs: 2_000, onStuck: () => assert.fail("stuck"), clock: hand }));
+  return { run, calls: [...p.calls] };
+}
 
 /** One entry posted into a pool that mines no post; returns the entry. */
 async function pending(p: P, n = 1): Promise<Bytes[]> {
@@ -206,8 +282,8 @@ test("a due cancel the send operator gives no answer for is an alarm of its own 
   const deadline = x!.attempts[0]!.deadline;
   const line = (s: number) => `cancel not sent: the send operator gave no answer for the cancel of ${x!.root} (deadline ${deadline}); it has answered no send for ${s} s, and no other operator is asked`;
   const first = await p.tick();
-  // Twice at each of the four looks, and the upkeep's own try.
-  assert.equal(first.calls.filter((c) => c === "broadcast").length >= 8, true, first.calls.join(" "));
+  // Twice at each of the four looks; the upkeep does not send again what the last look got no answer for.
+  assert.equal(first.calls.filter((c) => c === "broadcast").length, 8, first.calls.join(" "));
   assert.deepEqual([first.r.silentCancels, alarms(first.r).filter((l) => l.startsWith("cancel not sent"))], [[{ root: x!.root, deadline }], [line(0)]]);
   p.advance(5);
   // With every read failing too, it is still said: the alarm comes from the clock's step alone.
@@ -221,6 +297,62 @@ test("a due cancel the send operator gives no answer for is an alarm of its own 
   const third = await p.tick();
   assert.deepEqual([third.r.silentCancels, third.r.sendSilentSeconds, alarms(third.r).some((l) => l.startsWith("cancel not sent"))], [[], null, false]);
   assert.equal(p.chain.pooled(0, 0)!.kind, "cancel");
+});
+
+/** The alarm for a due cancel the send operator gave no answer for. */
+const unsent = (root: Hex, deadline: bigint, s: number) =>
+  `cancel not sent: the send operator gave no answer for the cancel of ${root} (deadline ${deadline}); it has answered no send for ${s} s, and no other operator is asked`;
+
+test("a send operator that hangs, two keys with a cancel due: every look sends both cancels, the upkeep sends neither again, and the tick ends inside its deadline with the alarm for each", async () => {
+  const p = await twoDue();
+  const lines = p.store.openBatches().map((x) => unsent(x.root, x.attempts[0]!.deadline, 17));
+  const hand = new HandClock(p.clock);
+  p.hooks.around = hangingSends(hand);
+  const { run, calls } = await underDeadline(p, hand);
+  assert.deepEqual([run.cut, run.error ?? null], [false, null], String(run.error));
+  // Four looks, each sending both keys' cancels at once, each twice: 5 s a look. Nothing more after the last.
+  assert.deepEqual([run.ms, calls.filter((c) => c === "broadcast").length, calls.slice(calls.indexOf("baseFee")).includes("broadcast")], [20_000, 16, false]);
+  // Silent since the first send's time limit ran out, 2.5 s into the tick, to the last look's end.
+  assert.deepEqual(cancelNotSent(run.result!).sort(), lines.sort());
+});
+
+test("a send operator that hangs, one key with a cancel due and the other taking the window's new post: the post's simulation fits the deadline beside the cancels, and the tick ends with the alarm", async () => {
+  const p = await setup(2);
+  await pending(p); // key 0: the first window's batch, left pending
+  const [x] = p.store.openBatches();
+  p.at(1, 2); // the next window: key 0's post is past its margin, and the window's batch is due on key 1
+  p.chain.makeSafe(); // its turn comes from a safe block in it
+  const hand = new HandClock(p.clock);
+  p.hooks.around = hangingSends(hand);
+  const { run, calls } = await underDeadline(p, hand);
+  assert.deepEqual([run.cut, run.error ?? null], [false, null], String(run.error));
+  // Four looks of 5 s, then the new post's simulation: 2.5 s of the 8 s the last look gave.
+  assert.deepEqual([run.ms, calls.filter((c) => c === "broadcast").length, calls.filter((c) => c === "simulate").length], [22_500, 8, 1]);
+  assert.deepEqual([run.result!.posted, run.result!.unsimulated], [["w:1001"], 1]);
+  assert.deepEqual(cancelNotSent(run.result!), [unsent(x!.root, x!.attempts[0]!.deadline, 17)]);
+});
+
+test("a tick cut or failed after its clock's step got no answer for a cancel hands back its report so far, the alarm in it", async () => {
+  for (const how of ["cut", "failed"] as const) {
+    const p = await setup(1);
+    await pending(p);
+    const [x] = p.store.openBatches();
+    p.at(0, 270);
+    const ctl = new AbortController();
+    p.hooks.around = async (name, args, go) => {
+      if (name === "broadcast") return noAnswer("eth_sendRawTransaction: fetch failed");
+      if (how === "cut" && name === "posters" && args[0] === "latest") {
+        ctl.abort(new Stopped("deadline"));
+        return new Promise(() => {});
+      }
+      if (how === "failed" && name === "nonce" && args[1] !== "pending") return 7;
+      return go();
+    };
+    const e = await ending(p.engine.tick({ signal: ctl.signal }));
+    if (how === "cut") assert.deepEqual([e instanceof TickCut, (e as TickCut).step], [true, "the latest read"], String(e));
+    else assert.match((e as Error).message, /^gas key 0 has sent 7 transactions, the journal holds 1$/);
+    assert.deepEqual(cancelNotSent(reportOf(e)), [unsent(x!.root, x!.attempts[0]!.deadline, 0)], how);
+  }
 });
 
 test("the keys' cancels go at once, one key's slow send never holding another's; so do the keys' nonces and receipts, the base fee beside them", async () => {
@@ -564,6 +696,41 @@ test("a place of a batch of ours, retired and in no block, handed in again: said
   }
 });
 
+test("the duplicate line is in the report a tick cut or failed after it hands back, and is not said again", async () => {
+  for (const how of ["cut", "failed"] as const) {
+    const p = await setup(1);
+    await p.tick(); // nothing queued: filler only
+    const [x] = p.store.openBatches();
+    p.chain.mine();
+    p.advance(1);
+    await p.tick();
+    p.chain.reorg(1);
+    p.at(0, 305);
+    p.chain.makeSafe();
+    assert.deepEqual((await p.tick()).r.retired, [x!.root]);
+    assert.equal(p.store.add(entryAt(fromHex(x!.payload), 5), "open", p.clock.t), "duplicate");
+    p.advance(1);
+    // Ended at the keys' questions, after the line was taken from the store.
+    const ctl = new AbortController();
+    p.hooks.around = async (name, args, go) => {
+      if (how === "cut" && name === "baseFee") {
+        ctl.abort(new Stopped("deadline"));
+        return new Promise(() => {});
+      }
+      if (how === "failed" && name === "nonce" && args[1] !== "pending") return 7;
+      return go();
+    };
+    const e = await ending(p.engine.tick({ signal: ctl.signal }));
+    if (how === "cut") assert.deepEqual([e instanceof TickCut, (e as TickCut).step], [true, "the keys' nonces and receipts"], String(e));
+    else assert.match((e as Error).message, /^gas key 0 has sent 7 transactions/);
+    const line = `duplicate not kept: an entry handed in is bound to ${x!.root}, a batch of ours retired and in no block; it lands only if the other set posts those bytes`;
+    assert.deepEqual(alarms(reportOf(e)).filter((l) => l.startsWith("duplicate")), [line], how);
+    p.hooks.around = null;
+    p.advance(1);
+    assert.deepEqual(alarms((await p.tick()).r).filter((l) => l.startsWith("duplicate")), [], `${how}: once`);
+  }
+});
+
 test("the clock's distance from the chain is taken as the latest block was named, not after a slow read: a clock behind is not hidden by it", async () => {
   const slow = async (clockOff: number, readSeconds: number, age: number | undefined) => {
     const p = await setup(1);
@@ -578,14 +745,15 @@ test("the clock's distance from the chain is taken as the latest block was named
       return age === undefined ? got : { ...got, headsAgeMs: age * 1000 };
     };
     const { r } = await p.tick();
-    return { offset: r.clockOffset, line: alarms(r).find((l) => l.startsWith("clock: ")) ?? null };
+    return { offset: r.clockOffset, line: alarms(r).find((l) => l.startsWith("clock: ")) ?? null, vetoed: r.vetoed };
   };
   // Five seconds behind, and the read's records and payloads took five: the heads were named five seconds ago.
   const behind = await slow(-5, 5, 5);
-  assert.equal(behind.offset, -5);
+  assert.deepEqual([behind.offset, behind.vetoed], [-5, false]);
   assert.match(behind.line ?? "", /clock is -5 s from the latest block's time \(alarm past 10 s ahead, 3 s behind\)/);
-  // In step, and a slow read: no alarm for the read's own time.
-  assert.deepEqual(await slow(0, 12, 12), { offset: 0, line: null });
+  // In step, and a slow read: no alarm for the read's own time. But nothing is sent on a block named 12 s ago: the
+  // veto is judged by the clock now, past the 10 s freshness.
+  assert.deepEqual(await slow(0, 12, 12), { offset: 0, line: null, vetoed: true });
   // A port that does not say when the heads came is taken at its return, as before.
   assert.equal((await slow(0, 4, undefined)).offset, 4);
 });

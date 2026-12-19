@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { RpcError, Stopped } from "../../src/chain/index.ts";
 import { RPC_DEFAULTS, RpcChain, finalStream, type ChainConfig, type RpcLimits } from "./chain.ts";
-import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, TickCut, alarms, type EngineConfig } from "./engine.ts";
+import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, TickCut, TickFailed, alarms, type EngineConfig } from "./engine.ts";
 import { inbox } from "./inbox.ts";
 import { readPosterSet } from "./keys.ts";
 import { Range, checkTiming, pause, runTick } from "./loop.ts";
@@ -193,11 +193,14 @@ async function main() {
       }
       stretches.add(Math.round(r.stretch.ms));
       if (r.clockOffset !== null) offsets.add(r.clockOffset);
-    } else if (run.error instanceof TickCut) {
-      // Its report is lost with it, so the line says where it was.
-      console.log(`${now()} tick cut after ${Math.round(run.ms)} ms: ${run.error.message.slice(0, 200)}; nothing written or sent since, the next tick starts with the clock's cancels`);
     } else {
-      console.log(`${now()} tick failed: ${(run.error as Error).message.slice(0, 200)}`);
+      if (run.error instanceof TickCut) {
+        console.log(`${now()} tick cut after ${Math.round(run.ms)} ms: ${run.error.message.slice(0, 200)}; nothing written or sent since, the next tick starts with the clock's cancels`);
+      } else {
+        console.log(`${now()} tick failed: ${(run.error as Error).message.slice(0, 200)}`);
+      }
+      // What it found before it ended is alarmed as a whole tick's is: a hung operator can end every tick early.
+      if (run.error instanceof TickCut || run.error instanceof TickFailed) for (const line of alarms(run.error.report)) console.log(`${now()} ${line}`);
     }
     if (run.ms > 2 * tickMs) console.log(`${now()} slow: a tick took ${Math.round(run.ms)} ms, over twice the ${tickMs} ms between ticks: every key's upkeep comes at under half its rate`);
     const delay = Math.round(held.max / 1e6);
