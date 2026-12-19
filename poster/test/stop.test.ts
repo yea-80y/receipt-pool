@@ -70,9 +70,9 @@ const key = () => `0x${randomBytes(32).toString("hex")}`;
 
 /**
  * Starts main.ts on a config; `exit` resolves when it has ended, with how long after `stop()` that was. `seed` writes
- * to the data directory before the program opens it.
+ * to the data directory before the program opens it; `preload` is a module loaded before main.ts.
  */
-function start(url: string, cfg: Record<string, unknown>, opts: { seed?: (dataDir: string) => void } = {}) {
+function start(url: string, cfg: Record<string, unknown>, opts: { seed?: (dataDir: string) => void; preload?: string } = {}) {
   const d = mkdtempSync(join(tmpdir(), "rp-stop-"));
   dirs.push(d);
   const posterKeysFile = join(d, "poster-keys.json");
@@ -102,7 +102,8 @@ function start(url: string, cfg: Record<string, unknown>, opts: { seed?: (dataDi
   const path = join(d, "config.json");
   writeFileSync(path, JSON.stringify(full));
   opts.seed?.(dataDir);
-  const child = spawn(process.execPath, ["--import", "tsx", new URL("../src/main.ts", import.meta.url).pathname, path], { stdio: ["ignore", "pipe", "pipe"] });
+  const preload = opts.preload ? ["--import", opts.preload] : [];
+  const child = spawn(process.execPath, ["--import", "tsx", ...preload, new URL("../src/main.ts", import.meta.url).pathname, path], { stdio: ["ignore", "pipe", "pipe"] });
   const io = { out: "", err: "" };
   child.stdout.on("data", (c) => (io.out += String(c)));
   child.stderr.on("data", (c) => (io.err += String(c)));
@@ -241,6 +242,58 @@ test("a send operator silent at the start is asked again in the same process, wh
   const ended = await q.stop();
   assert.deepEqual([ended.code, existsSync(q.dataDir)], [0, false], q.io.out + q.io.err);
   assert.ok(ended.afterStopMs! < 2_000);
+});
+
+test("a read operator that never answers does not hold the start: the program starts on the send operator's answers, and its first look sends the cancel owed before its first read is cut", async () => {
+  // Nothing the read operator is asked is ever answered, nor times out within the test; the send operator answers.
+  const read = await operator();
+  read.state.silentFor = Infinity;
+  const send = await operator();
+  const payload = randomBytes(4000);
+  const p = start(read.url, { sendUrl: send.url, tickSeconds: 0.2, tickDeadlineSeconds: 1, rpc: { callsPerSecond: 1000, readTimeoutMs: 60_000, sendTimeoutMs: 300 } }, { seed: (d) => pastDue(d, payload) });
+  await until(() => /poster: 1 poster keys/.test(p.io.out), p, "the start");
+  const cut = / tick cut after (\d+) ms: cut at the finalised read: deadline; nothing written or sent since, the next tick starts with the clock's cancels$/;
+  const cuts = () => p.io.out.split("\n").filter((l) => cut.test(l));
+  await until(() => cuts().length >= 2, p, "two cut ticks", 6_000);
+  for (const l of cuts()) assert.ok(Number(cut.exec(l)![1]) < 2_000, `cut at its 1 s deadline: ${l}`);
+  // The looks went though no read answers: the cancel owed was sent.
+  assert.equal(send.asked.includes("eth_sendRawTransaction"), true, p.io.out);
+  assert.ok(read.asked.length > 0, "the finalised read asked");
+  assert.equal((await stopped(p)).code, 0);
+});
+
+test("a send operator that never answers a question of the start says so within its send time limit and is asked again each tick; the program does not start", async () => {
+  for (const [how, what] of [
+    ["silent", "checking the send operator"],
+    ["nonces", "reading the gas keys' nonces"],
+  ] as const) {
+    const op = await operator();
+    if (how === "silent") op.state.silentFor = Infinity;
+    else op.state.hangNonces = true;
+    const p = start(op.url, { tickSeconds: 0.2, rpc: { callsPerSecond: 1000, sendTimeoutMs: 300 } });
+    await until(() => (how === "silent" ? op.asked.length > 0 : op.asked.includes("eth_getTransactionCount")), p, `${how}: the question`);
+    const line = new RegExp(` start: ${what}: no answer from the send operator \\(.*\\); asking again$`);
+    const said = () => p.io.out.split("\n").filter((l) => line.test(l)).length;
+    // Within the 300 ms limit and a second for the line to be written.
+    await until(() => said() >= 1, p, `${how}: the first line`, 1_300);
+    await until(() => said() >= 3, p, `${how}: asked again`, 3_000);
+    assert.doesNotMatch(p.io.out, /poster: 1 poster keys/, `${how}: never started`);
+    assert.equal((await stopped(p)).code, 0);
+  }
+});
+
+test("a cut tick that does not end within the 2 s a cut tick is given ends the program, exit code 1, with its line: a supervisor restarts it", async () => {
+  const op = await operator();
+  const p = start(op.url, { tickSeconds: 0.2, tickDeadlineSeconds: 0.5, rpc: { callsPerSecond: 1000, sendTimeoutMs: 100 } }, { preload: new URL("./stuck-tick.ts", import.meta.url).href });
+  await until(() => /poster: 1 poster keys/.test(p.io.out), p, "the start");
+  const began = performance.now();
+  // Cut at 0.5 s, then 2 s to end: gone well inside 5 s, and by its own hand, not the stop.
+  const ended = await Promise.race([p.exit, new Promise<null>((r) => setTimeout(() => r(null), 5_000).unref())]);
+  if (ended === null) assert.fail(`still running 5 s after the start:\n${p.io.out}\n${p.io.err}`);
+  const ms = performance.now() - began;
+  assert.deepEqual([ended.code, ended.signal, ended.afterStopMs], [1, null, null], p.io.out + p.io.err);
+  assert.ok(ms >= 2_300, `ended ${Math.round(ms)} ms after the start: a cut and then 2 s`);
+  assert.match(p.io.out, / a cut tick did not end within 2000 ms: exiting; a restart replays the journal and starts with the clock's cancels\n$/);
 });
 
 test("a program whose one thread was held past a second says for how long, at the end of the tick that found it", async () => {
