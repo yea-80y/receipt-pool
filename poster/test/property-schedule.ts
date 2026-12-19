@@ -36,8 +36,8 @@
 //   - after a calm spell every entry is final in a batch of one of the sets (none buried by a stranger's batch), and
 //     both queues are empty.
 // And the tick loop, from what each set was seen to do:
-//   - while a tick of a set runs, and from a tick of it that was cut to the next, no more than the deadline (and the
-//     0.5 s loop.ts allows a cut tick to end) passes between the starts of two runs of the clock's step;
+//   - while a tick of a set runs, and from a tick of it that was cut to the next, no more than the deadline (and half
+//     a second: a cut tick here ends at once) passes between the starts of two runs of the clock's step;
 //   - a cut tick asks nothing of the chain and writes nothing to its journal from its cut to its end.
 // A control swaps one rule for the one the decisions rejected; each must fail the oracle (property.test.ts).
 // The runner lives here, out of the test glob, so one seed can be run again with a trace (`trace` below).
@@ -50,7 +50,7 @@ import { RpcError, Stopped, SyncError, type BlockTag, type Clock, type PostersSy
 import { stoppedBy } from "../../src/chain/rpc.ts";
 import { RPC_DEFAULTS } from "../src/chain.ts";
 import { Engine, alarms, noAnswer, payloadIds, type ChainPort, type EngineConfig, type LaneState, type PostCall, type TickReport } from "../src/engine.ts";
-import { runTick, type TickRun } from "../src/loop.ts";
+import { SETTLE_MS, TICK_DEADLINE_SECONDS, runTick, type TickRun } from "../src/loop.ts";
 import { DEFAULT_SCHEDULE, TILL_PLACES, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store, entryId } from "../src/store.ts";
 import { mainHeldTurn, windowOf, type Turn } from "../src/turn.ts";
@@ -71,8 +71,7 @@ const viewOf = (set: SetName) => (set === "main" ? 0 : MAIN_KEYS);
  * between ticks. The schedule's steps stand in for the pause between ticks, but a tick that took that long, or was
  * cut, is followed at once, as there.
  */
-const TICK_DEADLINE_MS = 8_000;
-const SETTLE_MS = 2_000;
+const TICK_DEADLINE_MS = TICK_DEADLINE_SECONDS * 1000;
 const TICK_MS = 5_000;
 /** A request given up at its timeout, as RpcChain's transport gives it up: a read operator's, the send operator's. */
 const READ_TIMEOUT_MS = RPC_DEFAULTS.readTimeoutMs;
@@ -80,10 +79,10 @@ const SEND_TIMEOUT_MS = RPC_DEFAULTS.sendTimeoutMs;
 /**
  * The longest a set may go from the start of one run of the clock's step (a look at its cancels) to the start of the
  * next, while a tick of it runs or from a tick of it that was cut to the next: the deadline, which each look re-arms
- * before the step's own sends (so they fall inside it), then the cut tick's ending (loop.ts allows 0.5 s; here it
- * ends at once). That is the first part of loop.ts's stepZeroBound, max(tick, deadline) + 0.5, the tick being the
- * shorter. Not judged here: its last part, the next step's own sends, and the pause after a tick that ended in time
- * (the schedule's own pacing).
+ * before the step's own sends (so they fall inside it), then the cut tick's ending: the program allows SETTLE_MS, but
+ * here a cut tick ends at once, so half a second is all the slack kept, tighter than the first part of loop.ts's
+ * stepZeroBound, max(tick, deadline) + SETTLE_MS, the tick being the shorter. Not judged here: its last part, the
+ * next step's own sends, and the pause after a tick that ended in time (the schedule's own pacing).
  */
 const LOOK_BOUND_MS = TICK_DEADLINE_MS + 500;
 

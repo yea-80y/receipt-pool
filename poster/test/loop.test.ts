@@ -154,20 +154,24 @@ test("a tick that fails is no cut: its error comes back, and the stop is no long
 
 test("the start refuses a tick, a deadline, a send limit or a margin with which the clock's cancel could come too late", () => {
   const ok = { tickSeconds: 5, deadlineSeconds: 8, sendTimeoutMs: 2_500, marginSeconds: 30, blockSeconds: 2 };
-  // The defaults: at worst 8 s to the next look, half a second for a cut tick to end, three sends of 2.5 s (one
-  // cancel ahead, the cancel, and one sent again), against a margin less a block less the 10 s a clock may be behind
-  // with no alarm to count on.
-  assert.deepEqual([stepZeroBound(ok), stepZeroBudget(ok), CLOCK_ALLOWANCE_SECONDS], [16, 18, 10]);
+  // The defaults: at worst 8 s to the next look, the 2 s the program gives a cut tick to end before it exits, three
+  // sends of 2.5 s (one cancel ahead, the cancel, and one sent again), against a margin less a block less the 10 s a
+  // clock may be behind with no alarm to count on.
+  assert.deepEqual([stepZeroBound(ok), stepZeroBudget(ok), CLOCK_ALLOWANCE_SECONDS], [17.5, 18, 10]);
   assert.doesNotThrow(() => checkTiming(ok));
+  // A deadline that fits if a cut tick ended in half a second, as the bound once allowed, but not in the 2 s the
+  // program waits for it.
+  assert.throws(() => checkTiming({ ...ok, deadlineSeconds: 10 }), /could be 19.5 s late \(max\(tickSeconds 5, tickDeadlineSeconds 10\) \+ 2 s for a cut tick to end \+ 3 x sendTimeoutMs 2500 ms\)/);
   // Each term on its own, at the edge and one step past it.
-  assert.doesNotThrow(() => checkTiming({ ...ok, deadlineSeconds: 10 }));
-  assert.throws(() => checkTiming({ ...ok, deadlineSeconds: 10.5 }), /could be 18.5 s late .* more than the 18 s the margin leaves/);
-  assert.doesNotThrow(() => checkTiming({ ...ok, tickSeconds: 10 }));
-  assert.throws(() => checkTiming({ ...ok, tickSeconds: 11 }), /could be 19 s late \(max\(tickSeconds 11, tickDeadlineSeconds 8\) \+ 0\.5 \+ 3 x sendTimeoutMs 2500 ms\)/);
-  assert.throws(() => checkTiming({ ...ok, sendTimeoutMs: 3_500 }), /could be 19 s late/);
-  assert.doesNotThrow(() => checkTiming({ ...ok, marginSeconds: 28 }));
-  assert.throws(() => checkTiming({ ...ok, marginSeconds: 27 }), /more than the 15 s the margin leaves \(marginSeconds 27 - blockSeconds 2 - 10 s for the clock\)/);
-  assert.throws(() => checkTiming({ ...ok, marginSeconds: 28, blockSeconds: 3 }), /more than the 15 s/);
+  assert.doesNotThrow(() => checkTiming({ ...ok, deadlineSeconds: 8.5 }));
+  assert.throws(() => checkTiming({ ...ok, deadlineSeconds: 9 }), /could be 18.5 s late .* more than the 18 s the margin leaves/);
+  assert.doesNotThrow(() => checkTiming({ ...ok, tickSeconds: 8.5 }));
+  assert.throws(() => checkTiming({ ...ok, tickSeconds: 9 }), /could be 18.5 s late \(max\(tickSeconds 9, tickDeadlineSeconds 8\) \+ 2 s for a cut tick to end \+ 3 x sendTimeoutMs 2500 ms\)/);
+  assert.doesNotThrow(() => checkTiming({ ...ok, sendTimeoutMs: 2_600 }));
+  assert.throws(() => checkTiming({ ...ok, sendTimeoutMs: 3_000 }), /could be 19 s late/);
+  assert.doesNotThrow(() => checkTiming({ ...ok, marginSeconds: 29.5 }));
+  assert.throws(() => checkTiming({ ...ok, marginSeconds: 29 }), /more than the 17 s the margin leaves \(marginSeconds 29 - blockSeconds 2 - 10 s for the clock\)/);
+  assert.throws(() => checkTiming({ ...ok, blockSeconds: 3 }), /more than the 17 s/);
   for (const bad of [0, -1, Number.NaN, Infinity]) assert.throws(() => checkTiming({ ...ok, deadlineSeconds: bad }), /deadlineSeconds: a number above 0/);
 });
 

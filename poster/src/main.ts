@@ -8,7 +8,7 @@ import { RPC_DEFAULTS, RpcChain, finalStream, type ChainConfig, type RpcLimits }
 import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, TickCut, TickFailed, alarms, type EngineConfig } from "./engine.ts";
 import { inbox } from "./inbox.ts";
 import { readPosterSet } from "./keys.ts";
-import { Range, checkTiming, pause, runTick } from "./loop.ts";
+import { Range, SETTLE_MS, TICK_DEADLINE_SECONDS, checkTiming, pause, runTick } from "./loop.ts";
 import { HttpSwarm, Mirror, noReadAlarm } from "./mirror.ts";
 import { DEFAULT_SCHEDULE, type ScheduleConfig } from "./schedule.ts";
 import { Store } from "./store.ts";
@@ -74,9 +74,6 @@ interface FileConfig {
   tickDeadlineSeconds?: number;
 }
 
-const TICK_DEADLINE_SECONDS = 8;
-/** A cut tick still running after this long is stuck (ms): the program exits. */
-const SETTLE_MS = 2_000;
 const LOOP_DELAY_ALARM_MS = 1_000;
 
 async function main() {

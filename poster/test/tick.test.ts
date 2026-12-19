@@ -13,7 +13,7 @@ import { buildBatch, chunkAddress, entryAt, equal, fromHex, toHex, type Bytes } 
 import { Stopped, SyncError, type BlockTag, type Clock } from "../../src/chain/index.ts";
 import { RPC_DEFAULTS } from "../src/chain.ts";
 import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, TickCut, alarms, noAnswer, type ChainPort, type EngineConfig, type TickReport } from "../src/engine.ts";
-import { runTick, type TickHandle } from "../src/loop.ts";
+import { SETTLE_MS, TICK_DEADLINE_SECONDS, runTick, type TickHandle } from "../src/loop.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
 import { FakeChain, TILL, TILLS, posterAddress } from "./fake-chain.ts";
@@ -108,8 +108,8 @@ const ending = (tick: Promise<TickReport>) =>
     (e: unknown) => e,
   );
 
-/** The program's tick deadline, and how long the send operator's every call may take (RpcLimits). */
-const DEADLINE_MS = 8_000;
+/** The program's tick deadline, and how long the send operator's every call may take (RpcLimits), by default. */
+const DEADLINE_MS = TICK_DEADLINE_SECONDS * 1000;
 const SEND_LIMIT_MS = RPC_DEFAULTS.sendTimeoutMs;
 
 /**
@@ -166,7 +166,7 @@ const hangingSends =
 /** One tick of `p` under runTick at the program's deadline, on the hand clock. */
 async function underDeadline(p: P, hand: HandClock) {
   p.calls.length = 0;
-  const run = await hand.run(runTick((h) => p.engine.tick(h), new AbortController().signal, { deadlineMs: DEADLINE_MS, settleMs: 2_000, onStuck: () => assert.fail("stuck"), clock: hand }));
+  const run = await hand.run(runTick((h) => p.engine.tick(h), new AbortController().signal, { deadlineMs: DEADLINE_MS, settleMs: SETTLE_MS, onStuck: () => assert.fail("stuck"), clock: hand }));
   return { run, calls: [...p.calls] };
 }
 

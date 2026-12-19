@@ -311,9 +311,9 @@ test("a stopped mirror gives its tick the time a cut tick gets and then ends, th
 test("a tick, a deadline or a send limit that could make the clock's cancel late is refused before anything is asked or opened", async () => {
   const op = await operator();
   for (const [cfg, said] of [
-    [{ tickDeadlineSeconds: 11 }, /the clock's cancel could be 19 s late \(max\(tickSeconds 5, tickDeadlineSeconds 11\)/],
-    [{ tickSeconds: 12 }, /could be 20 s late/],
-    [{ rpc: { sendTimeoutMs: 4_000 } }, /could be 20.5 s late .* more than the 18 s the margin leaves/],
+    [{ tickDeadlineSeconds: 11 }, /the clock's cancel could be 20.5 s late \(max\(tickSeconds 5, tickDeadlineSeconds 11\) \+ 2 s for a cut tick to end/],
+    [{ tickSeconds: 12 }, /could be 21.5 s late/],
+    [{ rpc: { sendTimeoutMs: 4_000 } }, /could be 22 s late .* more than the 18 s the margin leaves/],
     [{ marginSeconds: 20 }, /more than the 8 s the margin leaves \(marginSeconds 20 - blockSeconds 2 - 10 s for the clock\)/],
   ] as const) {
     const p = start(op.url, cfg);

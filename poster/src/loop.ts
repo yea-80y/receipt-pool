@@ -72,8 +72,14 @@ export async function runTick<R>(tick: (h: TickHandle) => Promise<R>, stop: Abor
 /** A clock up to this far behind the chain raises no alarm that can be counted on, so the timing must carry it (s). */
 export const CLOCK_ALLOWANCE_SECONDS = 10;
 
-/** What a cut tick's ending and a journal write are allowed, in the bound (s). */
-const SETTLE_ALLOWANCE_SECONDS = 0.5;
+/** The longest a tick may go without a look at the clock's cancels before it is cut, by default (s). */
+export const TICK_DEADLINE_SECONDS = 8;
+
+/**
+ * How long a cut tick may take to end before the program calls it stuck and exits (ms): what the program runs with,
+ * and what the bound allows for a cut tick's ending, so `checkTiming` passes only a timing the program fits.
+ */
+export const SETTLE_MS = 2_000;
 
 export interface Timing {
   tickSeconds: number;
@@ -93,11 +99,12 @@ const CANCELS_AHEAD = 1;
  * How late the clock's cancel of a post can reach the send operator, in s, at worst. The post's cancel point falls
  * just after a look. The next look comes within the deadline (a tick that looks no more is cut, and the next tick
  * starts with one) or, when a tick ended sooner, at the next tick's start: `max(tick, deadline)` plus the cut tick
- * ending. That look sends the cancels ahead of it, then the cancel itself, and one of them once more if it got no
- * answer: the bound holds through one lost request, and an operator that answers none is the alarm's case.
+ * ending (SETTLE_MS: one that takes longer ends the program). That look sends the cancels ahead of it, then the cancel
+ * itself, and one of them once more if it got no answer: the bound holds through one lost request, and an operator
+ * that answers none is the alarm's case.
  */
 export function stepZeroBound(t: Timing): number {
-  return Math.max(t.tickSeconds, t.deadlineSeconds) + SETTLE_ALLOWANCE_SECONDS + ((CANCELS_AHEAD + 2) * t.sendTimeoutMs) / 1000;
+  return Math.max(t.tickSeconds, t.deadlineSeconds) + SETTLE_MS / 1000 + ((CANCELS_AHEAD + 2) * t.sendTimeoutMs) / 1000;
 }
 
 /**
@@ -115,7 +122,7 @@ export function checkTiming(t: Timing): void {
   const budget = stepZeroBudget(t);
   if (bound > budget) {
     throw new Error(
-      `the clock's cancel could be ${bound} s late (max(tickSeconds ${t.tickSeconds}, tickDeadlineSeconds ${t.deadlineSeconds}) + ${SETTLE_ALLOWANCE_SECONDS} + ${CANCELS_AHEAD + 2} x sendTimeoutMs ${t.sendTimeoutMs} ms), more than the ${budget} s the margin leaves (marginSeconds ${t.marginSeconds} - blockSeconds ${t.blockSeconds} - ${CLOCK_ALLOWANCE_SECONDS} s for the clock): shorten the tick, its deadline or the send timeout, or raise the margin`,
+      `the clock's cancel could be ${bound} s late (max(tickSeconds ${t.tickSeconds}, tickDeadlineSeconds ${t.deadlineSeconds}) + ${SETTLE_MS / 1000} s for a cut tick to end + ${CANCELS_AHEAD + 2} x sendTimeoutMs ${t.sendTimeoutMs} ms), more than the ${budget} s the margin leaves (marginSeconds ${t.marginSeconds} - blockSeconds ${t.blockSeconds} - ${CLOCK_ALLOWANCE_SECONDS} s for the clock): shorten the tick, its deadline or the send timeout, or raise the margin`,
     );
   }
 }
