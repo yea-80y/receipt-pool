@@ -36,6 +36,8 @@ async function operator() {
     hangReads: false,
     /** The gas keys' nonces get no answer at all. */
     hangNonces: false,
+    /** Sends get no answer at all. */
+    hangSends: false,
     /** Every answer waits this long. */
     delayMs: 0,
   };
@@ -51,6 +53,7 @@ async function operator() {
       const start = list.every((m) => m.method.startsWith("txpool_") || m.method === "eth_getTransactionCount");
       if (state.hangReads && !start) return;
       if (state.hangNonces && list.some((m) => m.method === "eth_getTransactionCount")) return;
+      if (state.hangSends && list.some((m) => m.method === "eth_sendRawTransaction")) return;
       const out = list.map((m) =>
         m.method === "eth_getTransactionCount" ? { jsonrpc: "2.0", id: m.id, result: "0x0" } : { jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } },
       );
@@ -209,6 +212,31 @@ test("a tick cut after its clock's step got no answer for a cancel prints that a
   const at = lines().flatMap((l, k) => (alarm.test(l) ? [k] : []));
   for (const k of at) assert.match(lines()[k - 1]!, cut, p.io.out);
   assert.equal(op.asked.includes("eth_sendRawTransaction"), true);
+  assert.equal((await stopped(p)).code, 0);
+});
+
+test("a tick that fails after its clock's step got no answer for a cancel prints that alarm beside its failed line, on every such tick", async () => {
+  // The reads fail at once; the send operator answers the start and never a send; each tick then fails at the
+  // cancels at the read (a preload), its looks having sent the cancel owed twice each.
+  const read = await operator();
+  const send = await operator();
+  send.state.hangSends = true;
+  const payload = randomBytes(4000);
+  const p = start(read.url, { sendUrl: send.url, tickSeconds: 0.2, tickDeadlineSeconds: 2, rpc: { callsPerSecond: 1000, sendTimeoutMs: 100 } }, { seed: (d) => pastDue(d, payload), preload: new URL("./failing-tick.ts", import.meta.url).href });
+  const failed = / tick failed: the cancels at the read failed \(planted by the test\)$/;
+  const alarm = new RegExp(` cancel not sent: the send operator gave no answer for the cancel of ${rootOf(payload)} \\(deadline 1\\); it has answered no send for \\d+ s, and no other operator is asked$`);
+  const lines = () => p.io.out.split("\n");
+  await until(() => lines().filter((l) => alarm.test(l)).length >= 2, p, "the alarm on two failed ticks");
+  // Each among its own tick's lines: the last tick line before it is that tick's failed line, not the previous
+  // tick's closing "slow" line (its failed reads are alarmed between the two).
+  const all = lines();
+  for (const [k, l] of all.entries()) {
+    if (!alarm.test(l)) continue;
+    let j = k - 1;
+    while (j >= 0 && !/ tick failed: | slow: a tick took /.test(all[j]!)) j--;
+    assert.match(all[j] ?? "", failed, p.io.out);
+  }
+  assert.doesNotMatch(p.io.out, /tick cut/, "failed, not cut");
   assert.equal((await stopped(p)).code, 0);
 });
 
