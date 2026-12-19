@@ -5,6 +5,7 @@ import {Test, console} from "forge-std/Test.sol";
 import {Stream} from "../src/Stream.sol";
 import {Registry} from "../src/Registry.sol";
 import {KeyStore} from "../src/KeyStore.sol";
+import {SeatBook} from "../src/SeatBook.sol";
 import {Deploy} from "../script/Deploy.s.sol";
 
 /// @notice The pinned build. A compiler, setting or source change moves these hashes: then the change is deliberate,
@@ -31,13 +32,15 @@ contract BuildTest is Test {
 
     function test_deployMatchesPredictedAddresses() public {
         Deploy d = new Deploy();
-        (address ws, address wr, address wk) = d.addresses();
-        (Stream s, Registry r, KeyStore k) = d.run();
+        (address ws, address wr, address wk, address wb) = d.addresses();
+        (Stream s, Registry r, KeyStore k, SeatBook b) = d.run();
         assertEq(address(s), ws);
         assertEq(address(r), wr);
         assertEq(address(k), wk);
+        assertEq(address(b), wb);
         // Immutable and ownerless: no function besides the specified ones changes state.
         assertEq(address(r.stream()), ws);
         assertEq(address(k.registry()), wr);
+        assertEq(b.registry(), wr);
     }
 }
