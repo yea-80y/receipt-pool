@@ -1,4 +1,5 @@
-"""The ticket QR payload, its base45 text (RFC 9285) and batch records, from the format text (SPEC.md section 4)."""
+"""The ticket QR payload, its base45 text (RFC 9285) and batch records, from the format text (SPEC.md section 4), and
+a signed Refuse as bytes (SPEC.md 7.7)."""
 
 from .reader import H, addr_word, chunk_address, u256
 
@@ -57,6 +58,33 @@ def decode_qr(b: bytes):
             "sig": b[138:202],
         }
     return q
+
+
+# A signed Refuse as bytes (SPEC.md 7.7, PROVISIONAL): 0x52 || version 1 || eventKey (32) || slot (uint32) ||
+# epoch (uint32) || the compact Refuse signature (64). 106 bytes; carried in a QR as base45 text, as a ticket is.
+REFUSE_FORMAT = 0x52
+REFUSE_VERSION = 1
+REFUSE_SIZE = 106
+
+
+def encode_signed_refuse(event_key: bytes, slot: int, epoch: int, sig: bytes) -> bytes:
+    if len(event_key) != 32 or len(sig) != 64:
+        raise ValueError("eventKey is 32 bytes and the signature 64")
+    if not 0 <= slot < 2**32 or not 0 <= epoch < 2**32:
+        raise ValueError("slot and epoch are uint32")
+    return bytes([REFUSE_FORMAT, REFUSE_VERSION]) + event_key + slot.to_bytes(4, "big") + epoch.to_bytes(4, "big") + sig
+
+
+def decode_signed_refuse(b: bytes):
+    """Strict: exactly 106 bytes of format 0x52, version 1; None otherwise. The signature is not judged here."""
+    if len(b) != REFUSE_SIZE or b[0] != REFUSE_FORMAT or b[1] != REFUSE_VERSION:
+        return None
+    return {
+        "eventKey": b[2:34],
+        "slot": int.from_bytes(b[34:38], "big"),
+        "epoch": int.from_bytes(b[38:42], "big"),
+        "sig": b[42:106],
+    }
 
 
 def encode_record(root: bytes, poster: bytes, time: int, block_number: int) -> bytes:

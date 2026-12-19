@@ -9,7 +9,7 @@ from receipt_pool import chunk_address, keccak256, raw_schema, read, recover_com
 from receipt_pool.batch import (build_batch, entry_at, entry_proof, tag_at, tags_proof, verify_entry_proof,
                                 verify_segment, verify_tags_proof)
 from receipt_pool.claim import (claim_key_of, hc_key, hc_keystream, hc_mac, ticket_secret, try_open_claim)
-from receipt_pool.eip712 import paid_digest, paid_struct_hash, post_digest, post_struct_hash
+from receipt_pool.eip712 import paid_digest, paid_struct_hash, post_digest, post_struct_hash, refuse_digest
 from receipt_pool.elligator import (ed_decode, ed_encode, ed_order_dividing_8, hidden_key_pair, reveal_public,
                                     torsion)
 from receipt_pool.reader import domain_separator
@@ -18,8 +18,8 @@ from receipt_pool.secp256k1 import address_of
 from receipt_pool.x25519 import public_key, shared_secret, x25519
 from receipt_pool.classes import (check_class_table, class_of_slot, class_root, decode_class_table,
                                   encode_class_table)
-from receipt_pool.formats import (acc_next, base45_decode, base45_encode, decode_qr, encode_record,
-                                  record_page_address)
+from receipt_pool.formats import (acc_next, base45_decode, base45_encode, decode_qr, decode_signed_refuse,
+                                  encode_record, encode_signed_refuse, record_page_address)
 from receipt_pool.terms_v2 import TermsV2, check_terms_v2, encode_terms_v2
 
 VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "vectors")
@@ -283,6 +283,27 @@ def check_claims(tally, v):
         tally.check(f, name, diff is None, diff)
 
 
+def check_refuse(tally, v):
+    """A signed Refuse as bytes (SPEC.md 7.7, PROVISIONAL): the fields, the bytes back, the base45 text and the signer."""
+    f = "refuse.json"
+    chain_id, pool = int(v["chainId"]), hexb(v["pool"])
+    for c in v["cases"]:
+        raw, m = hexb(c["bytes"]), c["message"]
+        r = decode_signed_refuse(raw)
+        want = {"eventKey": hexb(m["eventKey"]), "slot": m["slot"], "epoch": m["epoch"], "sig": hexb(c["sig"])}
+        tally.check(f, c["name"], r == want, "refused" if r is None else "fields differ")
+        if r is None:
+            continue
+        back = encode_signed_refuse(r["eventKey"], r["slot"], r["epoch"], r["sig"])
+        tally.check(f, c["name"] + " bytes", back == raw, "0x" + back.hex())
+        tally.check(f, c["name"] + " text", base45_encode(raw) == c["text"] and base45_decode(c["text"]) == raw, c["text"])
+        signer = recover_compact(refuse_digest(chain_id, pool, r["eventKey"], r["slot"], r["epoch"]), r["sig"])
+        tally.check(f, c["name"] + " signer", signer is not None and "0x" + signer.hex() == c["signer"],
+                    "recovers another signer")
+    for c in v["refused"]:
+        tally.check(f, c["name"], decode_signed_refuse(hexb(c["bytes"])) is None, "accepted")
+
+
 def check_typed_data(tally, v):
     """The Paid and Post entries (the other types are the schema 1 reader's and are not repeated here)."""
     f = "typed-data.json"
@@ -371,6 +392,7 @@ def main():
 
     check_claims(tally, load("claims.json"))
     check_typed_data(tally, load("typed-data.json"))
+    check_refuse(tally, load("refuse.json"))
 
     v2 = load("reader-v2.json")
     for case in v2["cases"]:
