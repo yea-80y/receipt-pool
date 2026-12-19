@@ -96,15 +96,22 @@ export interface Timing {
 const CANCELS_AHEAD = 1;
 
 /**
+ * The longest one look's walk of a key's cancels can take, in s, at worst: the cancels ahead of the due one, the due
+ * one, and one of them once more if it got no answer, each to the send time limit.
+ */
+export function walkBound(t: Pick<Timing, "sendTimeoutMs">): number {
+  return ((CANCELS_AHEAD + 2) * t.sendTimeoutMs) / 1000;
+}
+
+/**
  * How late the clock's cancel of a post can reach the send operator, in s, at worst. The post's cancel point falls
  * just after a look. The next look comes within the deadline (a tick that looks no more is cut, and the next tick
  * starts with one) or, when a tick ended sooner, at the next tick's start: `max(tick, deadline)` plus the cut tick
- * ending (SETTLE_MS: one that takes longer ends the program). That look sends the cancels ahead of it, then the cancel
- * itself, and one of them once more if it got no answer: the bound holds through one lost request, and an operator
- * that answers none is the alarm's case.
+ * ending (SETTLE_MS: one that takes longer ends the program). That look's walk then sends the cancel (`walkBound`):
+ * the bound holds through one lost request, and an operator that answers none is the alarm's case.
  */
 export function stepZeroBound(t: Timing): number {
-  return Math.max(t.tickSeconds, t.deadlineSeconds) + SETTLE_MS / 1000 + ((CANCELS_AHEAD + 2) * t.sendTimeoutMs) / 1000;
+  return Math.max(t.tickSeconds, t.deadlineSeconds) + SETTLE_MS / 1000 + walkBound(t);
 }
 
 /**
@@ -115,7 +122,12 @@ export function stepZeroBudget(t: Timing): number {
   return t.marginSeconds - t.blockSeconds - CLOCK_ALLOWANCE_SECONDS;
 }
 
-/** Refuses a configuration whose clock's cancel could be later than the margin allows. */
+/**
+ * Refuses a configuration whose clock's cancel could be later than the margin allows, or in which one look's walk of
+ * cancels does not fit inside the deadline the look gives it. The deadline would cut such a walk part way on every
+ * tick before an operator that answers slowly, the same cancels first each time, so a lower nonce's cancel could
+ * never be sent and its post be mined past its deadline. A walk that fits is cut by a stop alone.
+ */
 export function checkTiming(t: Timing): void {
   for (const [name, v] of Object.entries(t)) if (!(typeof v === "number" && v > 0 && Number.isFinite(v))) throw new Error(`${name}: a number above 0`);
   const bound = stepZeroBound(t);
@@ -123,6 +135,12 @@ export function checkTiming(t: Timing): void {
   if (bound > budget) {
     throw new Error(
       `the clock's cancel could be ${bound} s late (max(tickSeconds ${t.tickSeconds}, tickDeadlineSeconds ${t.deadlineSeconds}) + ${SETTLE_MS / 1000} s for a cut tick to end + ${CANCELS_AHEAD + 2} x sendTimeoutMs ${t.sendTimeoutMs} ms), more than the ${budget} s the margin leaves (marginSeconds ${t.marginSeconds} - blockSeconds ${t.blockSeconds} - ${CLOCK_ALLOWANCE_SECONDS} s for the clock): shorten the tick, its deadline or the send timeout, or raise the margin`,
+    );
+  }
+  const walk = walkBound(t);
+  if (walk >= t.deadlineSeconds) {
+    throw new Error(
+      `a look's walk of cancels could take ${walk} s (${CANCELS_AHEAD + 2} x sendTimeoutMs ${t.sendTimeoutMs} ms), not less than the tickDeadlineSeconds ${t.deadlineSeconds} the look gives it: cut part way on every tick, a lower nonce's cancel could never be sent: raise the deadline or shorten the send timeout`,
     );
   }
 }

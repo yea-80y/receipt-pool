@@ -69,7 +69,8 @@ interface FileConfig {
   /**
    * The longest a tick may go without looking at the clock's cancels before it is cut (default 8): it looks at its
    * start, before each read and before the upkeep. Refused at start if, with the tick and the send time limit, the
-   * clock's cancel of a post could reach the send operator later than the margin allows.
+   * clock's cancel of a post could reach the send operator later than the margin allows, or if it is not above three
+   * send time limits: one look's walk of cancels must fit inside it.
    */
   tickDeadlineSeconds?: number;
 }

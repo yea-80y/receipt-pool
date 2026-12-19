@@ -13,7 +13,7 @@ import { buildBatch, chunkAddress, entryAt, equal, fromHex, toHex, type Bytes } 
 import { Stopped, SyncError, type BlockTag, type Clock } from "../../src/chain/index.ts";
 import { RPC_DEFAULTS } from "../src/chain.ts";
 import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, TickCut, alarms, noAnswer, type ChainPort, type EngineConfig, type TickReport } from "../src/engine.ts";
-import { SETTLE_MS, TICK_DEADLINE_SECONDS, runTick, type TickHandle } from "../src/loop.ts";
+import { SETTLE_MS, TICK_DEADLINE_SECONDS, checkTiming, runTick, type TickHandle } from "../src/loop.ts";
 import { DEFAULT_SCHEDULE, makeBooking, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
 import { FakeChain, TILL, TILLS, posterAddress } from "./fake-chain.ts";
@@ -330,6 +330,64 @@ test("a send operator that hangs, one key with a cancel due and the other taking
   assert.deepEqual([run.ms, calls.filter((c) => c === "broadcast").length, calls.filter((c) => c === "simulate").length], [22_500, 8, 1]);
   assert.deepEqual([run.result!.posted, run.result!.unsimulated], [["w:1001"], 1]);
   assert.deepEqual(cancelNotSent(run.result!), [unsent(x!.root, x!.attempts[0]!.deadline, 17)]);
+});
+
+/**
+ * Two posts of key 0 out at once, nonces 0 and 1, as a reorg that puts a landed post back under a later one leaves
+ * them: written as the engine writes them and shown to the operator, both past their margin by now.
+ */
+async function twoOnOneKey(): Promise<{ p: P; roots: Hex[] }> {
+  const p = await setup(1);
+  const deadline = BigInt(Math.floor(p.clock.t / 1000)) + 60n;
+  const roots: Hex[] = [];
+  for (const nonce of [0, 1]) {
+    const payload = buildBatch(Array.from({ length: 25 }, entry));
+    const root = toHex(chunkAddress(payload)) as Hex;
+    p.store.freeze({ root, slot: `w:${1000 + nonce}`, payload: toHex(payload) as Hex, entries: [], key: 0, at: p.clock.t });
+    const sig = await p.chain.signPost(0, chunkAddress(payload), deadline, nonce);
+    const tx = await p.chain.signPostFor(0, nonce, { payload, seq: nonce, deadline, sig }, { maxFeePerGas: 11_000_000n, maxPriorityFeePerGas: 1_000_000n, gas: 250_000n });
+    p.store.attempt(root, { seq: nonce, deadline, sig: toHex(sig) as Hex, nonce }, tx);
+    assert.equal(await p.chain.broadcast(tx.raw), null);
+    roots.push(root);
+  }
+  p.advance(120);
+  return { p, roots };
+}
+
+test("a send operator that answers slowly cuts every walk part way when the walk does not fit the deadline, as the start refuses: the lower nonce's cancel never goes, and its post is mined refused", async () => {
+  // A request the cut comes before is given up, its transaction not taken: the case the deadline must never decide.
+  const slow =
+    (hand: HandClock, answerMs: number): Around =>
+    async (name, args, go) => {
+      if (name === "broadcast") await hand.sleep(answerMs, args[1] as AbortSignal | undefined);
+      return go();
+    };
+  const run = async (deadlineMs: number, answerMs: number, ticks: number) => {
+    const { p } = await twoOnOneKey();
+    const hand = new HandClock(p.clock);
+    p.hooks.around = slow(hand, answerMs);
+    const ends: string[] = [];
+    for (let k = 0; k < ticks; k++) {
+      const t = await hand.run(runTick((h) => p.engine.tick(h), new AbortController().signal, { deadlineMs, settleMs: SETTLE_MS, onStuck: () => assert.fail("stuck"), clock: hand }));
+      ends.push(t.cut ? (t.error as Error).message : "whole");
+      p.advance(5);
+    }
+    p.hooks.around = null;
+    const pooled = [p.chain.pooled(0, 0)!.kind, p.chain.pooled(0, 1)!.kind];
+    p.chain.mine();
+    return { ends, pooled, refused: p.chain.refused.map((r) => [r.nonce, r.reason]) };
+  };
+  // A 4 s deadline and sends of up to 3 s, answered at 2.9 s (the start refuses it: a walk of 9 s): each tick's walk
+  // sends nonce 1's cancel, and is cut while nonce 0's is out.
+  assert.throws(() => checkTiming({ tickSeconds: 5, deadlineSeconds: 4, sendTimeoutMs: 3_000, marginSeconds: 30, blockSeconds: 2 }), /walk of cancels/);
+  assert.deepEqual(await run(4_000, 2_900, 3), {
+    ends: Array<string>(3).fill("cut at the clock's cancels: deadline"),
+    pooled: ["post", "cancel"],
+    refused: [[0, "Expired"]],
+  });
+  // The defaults, the same operator answering at 2.4 s: the walk ends inside the deadline, both cancels in the pool.
+  assert.doesNotThrow(() => checkTiming({ tickSeconds: 5, deadlineSeconds: 8, sendTimeoutMs: 2_500, marginSeconds: 30, blockSeconds: 2 }));
+  assert.deepEqual(await run(8_000, 2_400, 1), { ends: ["whole"], pooled: ["cancel", "cancel"], refused: [] });
 });
 
 test("a tick cut or failed after its clock's step got no answer for a cancel hands back its report so far, the alarm in it", async () => {

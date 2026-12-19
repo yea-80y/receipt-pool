@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { CLOCK_ALLOWANCE_SECONDS, Range, checkTiming, pause, runTick, stepZeroBound, stepZeroBudget, type TickHandle } from "../src/loop.ts";
+import { CLOCK_ALLOWANCE_SECONDS, Range, checkTiming, pause, runTick, stepZeroBound, stepZeroBudget, walkBound, type TickHandle } from "../src/loop.ts";
 
 class HandClock {
   t = 0;
@@ -173,6 +173,26 @@ test("the start refuses a tick, a deadline, a send limit or a margin with which 
   assert.throws(() => checkTiming({ ...ok, marginSeconds: 29 }), /more than the 17 s the margin leaves \(marginSeconds 29 - blockSeconds 2 - 10 s for the clock\)/);
   assert.throws(() => checkTiming({ ...ok, blockSeconds: 3 }), /more than the 17 s/);
   for (const bad of [0, -1, Number.NaN, Infinity]) assert.throws(() => checkTiming({ ...ok, deadlineSeconds: bad }), /deadlineSeconds: a number above 0/);
+});
+
+test("the start refuses a deadline one look's walk of cancels does not fit inside, though the margin would allow it", () => {
+  const ok = { tickSeconds: 5, deadlineSeconds: 8, sendTimeoutMs: 2_500, marginSeconds: 30, blockSeconds: 2 };
+  // The defaults: three sends of 2.5 s inside the 8 s a look gives.
+  assert.deepEqual([walkBound(ok), stepZeroBound(ok) <= stepZeroBudget(ok)], [7.5, true]);
+  // A 4 s deadline and 3 s sends: well inside the margin (16 of 18 s), but a walk of 9 s.
+  const short = { ...ok, deadlineSeconds: 4, sendTimeoutMs: 3_000 };
+  assert.ok(stepZeroBound(short) <= stepZeroBudget(short));
+  assert.throws(
+    () => checkTiming(short),
+    /^Error: a look's walk of cancels could take 9 s \(3 x sendTimeoutMs 3000 ms\), not less than the tickDeadlineSeconds 4 the look gives it: cut part way on every tick, a lower nonce's cancel could never be sent: raise the deadline or shorten the send timeout$/,
+  );
+  // At the edge and one step past it, by each term, with a margin wide enough that the walk alone decides: a walk
+  // exactly as long as the deadline is refused too.
+  const wide = { ...ok, marginSeconds: 40 };
+  assert.doesNotThrow(() => checkTiming({ ...wide, deadlineSeconds: 7.6 }));
+  assert.throws(() => checkTiming({ ...wide, deadlineSeconds: 7.5 }), /walk of cancels could take 7.5 s .* not less than the tickDeadlineSeconds 7.5/);
+  assert.doesNotThrow(() => checkTiming({ ...wide, sendTimeoutMs: 2_666 }));
+  assert.throws(() => checkTiming({ ...wide, sendTimeoutMs: 2_667 }), /walk of cancels could take 8.001 s \(3 x sendTimeoutMs 2667 ms\), not less than the tickDeadlineSeconds 8/);
 });
 
 test("a pause ends when its time is up or at the stop, whichever is first, and never throws", async () => {

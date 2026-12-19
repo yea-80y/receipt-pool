@@ -174,7 +174,7 @@ test("a stop while a read hangs ends the program at once, having cancelled and s
 test("a tick past its deadline is cut, says the step it was in, and the next starts at once", async () => {
   const op = await operator();
   op.state.hangReads = true;
-  const p = start(op.url, { tickSeconds: 5, tickDeadlineSeconds: 0.5, rpc: { callsPerSecond: 1000, readTimeoutMs: 60_000 } });
+  const p = start(op.url, { tickSeconds: 5, tickDeadlineSeconds: 0.5, rpc: { callsPerSecond: 1000, readTimeoutMs: 60_000, sendTimeoutMs: 100 } });
   const cuts = () => p.io.out.split("\n").filter((l) => / tick cut after \d+ ms: cut at the finalised read: deadline; nothing written or sent since, the next tick starts with the clock's cancels$/.test(l));
   await until(() => cuts().length >= 3, p, "three cut ticks");
   const ms = cuts().map((l) => Number(/after (\d+) ms/.exec(l)![1]));
@@ -214,8 +214,10 @@ test("a tick cut after its clock's step got no answer for a cancel prints that a
 test("a tick that goes long without a look, or takes over twice its period, is said on every such tick", async () => {
   const op = await operator();
   op.state.delayMs = 350;
-  // Each read fails after one slow answer: 350 ms a read, a tick of three over a second.
-  const p = start(op.url, { tickSeconds: 0.2, tickDeadlineSeconds: 0.6, rpc: { callsPerSecond: 1000 } });
+  // Each read fails after one slow answer: 350 ms a read, a tick of three over a second. The send operator is another,
+  // quick one: three of its time limits must fit inside the deadline.
+  const send = await operator();
+  const p = start(op.url, { tickSeconds: 0.2, tickDeadlineSeconds: 0.6, sendUrl: send.url, rpc: { callsPerSecond: 1000, sendTimeoutMs: 150 } });
   const lines = (re: RegExp) => p.io.out.split("\n").filter((l) => re.test(l));
   await until(() => lines(/ slow: a tick took \d+ ms, over twice the 200 ms between ticks/).length >= 2, p, "two slow ticks");
   assert.ok(lines(/ slow: \d+ ms without a look at the clock's cancels, ending in the (finalised|safe|latest) read \(a tick is cut at 600 ms\)/).length >= 2, p.io.out);
@@ -256,8 +258,8 @@ test("a program whose one thread was held past a second says for how long, at th
 });
 
 test("a stop while a question of the start is out ends the program at once, long before the question's own time limit", async () => {
-  // A send limit of 20 s (and a margin that allows it): only the stop can end these inside the test.
-  const slow = { tickSeconds: 0.2, marginSeconds: 90, rpc: { callsPerSecond: 1000, sendTimeoutMs: 20_000 } };
+  // A send limit of 20 s (and a deadline and margin that allow it): only the stop can end these inside the test.
+  const slow = { tickSeconds: 0.2, tickDeadlineSeconds: 61, marginSeconds: 150, rpc: { callsPerSecond: 1000, sendTimeoutMs: 20_000 } };
   // The check of the send operator, unanswered.
   const silent = await operator();
   silent.state.silentFor = Infinity;
