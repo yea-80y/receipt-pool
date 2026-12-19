@@ -720,3 +720,84 @@ test("a view is built only for the pinned event, from a version the pass pins", 
   assert.throws(() => buildDoorViewV2({ ...pins, versions: [keccakString("x")] }, sync(event), CLAIM.secret), /pins no terms version/);
   assert.equal(buildDoorViewV2(pins, sync(event), CLAIM.secret).unpinnedFrom, null);
 });
+
+test("a door's admissions come out as records and go back in: a reopened door refuses what it let in", () => {
+  const view = viewOf({ batches: [batch(0, A.poster, [claim(7, A.a).entry, claim(8, A.b).entry])] });
+  const door = new DoorV2(view);
+  assert.deepEqual(door.admissions(), []);
+  assert.equal(door.scan(qr(7, K.a), NOW).result, "admit");
+  assert.equal(door.scan(qr(7, K.b), NOW + 1n).result, "refuse");
+  assert.equal(door.scan(qr(9, K.a, { promise: { by: K.witness } }), NOW + 2n).reason, "by-promise");
+  assert.deepEqual(door.admissions(), [
+    { slot: 7, at: NOW, reason: "on-chain" },
+    { slot: 9, at: NOW + 2n, reason: "by-promise" },
+  ]);
+  // The records are copies: changing them changes nothing in the door.
+  door.admissions().pop();
+  assert.equal(door.admissions().length, 2);
+
+  // Closed and reopened on the same view (or a newer one): its admissions come back in.
+  const again = new DoorV2(view, undefined, door.admissions());
+  assert.equal(again.scan(qr(7, K.a), NOW + 10n).reason, "already-in");
+  assert.equal(again.scan(qr(9, K.a, { promise: { by: K.witness } }), NOW + 10n).reason, "already-in");
+  assert.equal(again.scan(qr(8, K.b), NOW + 10n).result, "admit");
+  assert.deepEqual(again.admissions().map((a) => a.slot), [7, 9, 8]);
+  // A record given twice is read once, the first kept.
+  const twice = new DoorV2(view, undefined, [{ slot: 7, at: 5n, reason: "on-chain" }, { slot: 7, at: 6n, reason: "by-promise" }]);
+  assert.deepEqual(twice.admissions(), [{ slot: 7, at: 5n, reason: "on-chain" }]);
+  // A store that is not admissions of this event is refused, never read as "nobody in".
+  for (const bad of [{ slot: N, at: 1n, reason: "on-chain" }, { slot: -1, at: 1n, reason: "on-chain" }, { slot: 1.5, at: 1n, reason: "on-chain" }, { slot: 1, at: 1n, reason: "refused" }, { slot: 1, at: 1, reason: "on-chain" }]) {
+    assert.throws(() => new DoorV2(view, undefined, [bad as never]), /admission/, JSON.stringify(bad, (_, x) => (typeof x === "bigint" ? `${x}n` : x)));
+  }
+});
+
+test("scanAndKeep: an admission is written to the store before green is shown, and a failed write shows no green", async () => {
+  const view = viewOf({ batches: [batch(0, A.poster, [claim(7, A.a).entry, claim(8, A.b).entry])] });
+  const door = new DoorV2(view);
+  const store: unknown[] = [];
+  let shown = false;
+  const v = await door.scanAndKeep(qr(7, K.a), NOW, [], async (a) => {
+    // The write happens while the verdict is still unshown.
+    assert.equal(shown, false);
+    await new Promise((r) => setTimeout(r, 5));
+    store.push(a);
+  });
+  shown = true;
+  assert.equal(v.result, "admit");
+  assert.deepEqual(store, [{ slot: 7, at: NOW, reason: "on-chain" }]);
+
+  // A refused scan writes nothing.
+  const none = await door.scanAndKeep(qr(7, K.a), NOW, [], () => {
+    throw new Error("must not be called");
+  });
+  assert.equal(none.reason, "already-in");
+
+  // The write fails: no verdict is returned, the slot is not admitted, and the next scan admits it.
+  await assert.rejects(
+    door.scanAndKeep(qr(8, K.b), NOW, [], async () => {
+      throw new Error("disk full");
+    }),
+    /disk full/,
+  );
+  assert.deepEqual(door.admissions().map((a) => a.slot), [7]);
+  assert.equal((await door.scanAndKeep(qr(8, K.b), NOW, [], () => {})).result, "admit");
+});
+
+test("scanAndKeep: two scans of one ticket at once admit it once; the second waits on nothing and says already in", async () => {
+  const view = viewOf({ batches: [batch(0, A.poster, [claim(7, A.a).entry])] });
+  const door = new DoorV2(view);
+  let writes = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const first = door.scanAndKeep(qr(7, K.a), NOW, [], async () => {
+    writes++;
+    await gate;
+  });
+  const second = await door.scanAndKeep(qr(7, K.a), NOW, [], () => {
+    writes++;
+  });
+  assert.equal(second.reason, "already-in");
+  release();
+  assert.equal((await first).result, "admit");
+  assert.equal(writes, 1);
+});
