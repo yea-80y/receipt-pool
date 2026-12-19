@@ -33,6 +33,7 @@ readers may differ on it: JavaScript's JSON.parse cannot tell 1e3 from 1000.
 | `reader.json` | reader-rule cases: `input` (registry snapshot, `count`, batches, slot openings) -> `output` |
 | `door.json` | one-device scanner cases: pins, sync, refusals, already admitted, device time, QR -> `verdict` |
 | `reader-v2.json` | schema 2 reader-rule cases: `input` (registry snapshot, `count`, `atBlock`, batches with their posters and block numbers, claim secret, `hints`, `covered`, `seats`) -> `output`; `refused`: inputs the rule does not read; `resumed`: a checkpoint `state` and the input after it -> `output`; `resumeRefused`: a `state` and an input -> `outcome` |
+| `refuse.json` | PROVISIONAL: a signed `Refuse` as bytes (0x52, version 1, eventKey, slot, epoch, signature; 106 bytes) with its base45 text and its signer, and bytes a decoder must not read |
 | `seat-secret.json` | the ticket secret of a sold seat: every input of the formula (chain, pool, event key, book, claim secret, key part, slot) and the secret, or null when the key part gives no shared secret (small order, top bit set, non-canonical) |
 
 The files up to `records.json` pin the formats and the numbers marked (P) in the specification; `reader.json` pins

@@ -1107,6 +1107,10 @@ delegate with VOID in the terms in force with device time <= its limit, or the k
 e is that promise's epoch. A refusal by a witness therefore counts only through the promise in the QR shown: to stop a
 ticket that is already owned on chain, the refusal must come from the issuer key or a delegate with VOID.
 
+**A refusal as bytes** (PROVISIONAL), for a file or a QR (base45 text, as a ticket): 106 bytes = `0x52 || version 1 ||
+eventKey (32) || slot (uint32) || epoch (uint32) || the compact Refuse signature (64)`. A decoder refuses another
+length, format or version; whether the signer counts is judged at each scan as above. Vectors: `refuse.json`.
+
 The scanner should be installable, work with no network, and have its build pinned by hash.
 
 *Informative - several phones (later).* The lead device decides; other phones are paired to it in person and send each

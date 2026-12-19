@@ -1,0 +1,86 @@
+{
+  "status": "PROVISIONAL",
+  "about": "A signed Refuse as bytes: 0x52, version 1, eventKey (32), slot (uint32 BE), epoch (uint32 BE), the compact Refuse signature (64); 106 bytes, as base45 text in a QR. `refused`: bytes a decoder must not read.",
+  "chainId": "31337",
+  "pool": "0x37db583211244824d381b7a12b066d57af5e2afc",
+  "cases": [
+    {
+      "name": "issuer key, a ticket owned on chain at epoch 0",
+      "message": {
+        "eventKey": "0x488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1f",
+        "slot": 0,
+        "epoch": 0
+      },
+      "signer": "0x3b080238b9ebe9201fe74a064731e9fddc69847e",
+      "sig": "0x8d7442ed0fd5b192d97c15260490b66249d51ab065b285ff8b91d3347b0193f5c7f4fd0ef60f6e431aaefa701312b7c035a75c588f703981b4a52fd044b78115",
+      "bytes": "0x5201488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1f00000000000000008d7442ed0fd5b192d97c15260490b66249d51ab065b285ff8b91d3347b0193f5c7f4fd0ef60f6e431aaefa701312b7c035a75c588f703981b4a52fd044b78115",
+      "text": "NGAL79P-I3BBW:LBW3G:9V%P.WJUIM+JDJB2K0KR2J0DP9E7E9S000000000000W*HXK83028KMBMREU2/P0P2N1F9$G3O%CD.G:SHNVQYOFWVINCPR:V 4VC.DZG3WTVMI2FANAZ6FUB06I6C7U$M026-U8FEG"
+    },
+    {
+      "name": "delegate with VOID, a reissued ticket",
+      "message": {
+        "eventKey": "0x488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1f",
+        "slot": 4097,
+        "epoch": 3
+      },
+      "signer": "0x5c5ff9a8f6501c37f85cf7872837bb5b316f35f4",
+      "sig": "0x72b96e395a099cf5e2a5d3216091357467451f4807af73db2da3c63d26bea9b7bc3e6ccdb80039583b8ae1a99549a18e104f3d6ae45970ae495f911cb83f3ea6",
+      "bytes": "0x5201488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1f000010010000000372b96e395a099cf5e2a5d3216091357467451f4807af73db2da3c63d26bea9b7bc3e6ccdb80039583b8ae1a99549a18e104f3d6ae45970ae495f911cb83f3ea6",
+      "text": "NGAL79P-I3BBW:LBW3G:9V%P.WJUIM+JDJB2K0KR2J0DP9E7E9S000212000300TME2.D9HB-$JGTS4VQG9C4Y6M2D/.3W/04TESY5Y2PI+4MKL+ZN/XDYBNAB7WN7YNSC*I3JKZ22HY72*S1BEIC9NFI7DNI-7"
+    },
+    {
+      "name": "a witness refusing its own promise, the last slot a uint32 holds",
+      "message": {
+        "eventKey": "0x488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1f",
+        "slot": 4294967295,
+        "epoch": 0
+      },
+      "signer": "0x694de258bf43d9f693a602c471a3556984af4d59",
+      "sig": "0xf98c66b22c54436102ca2b14670b646261bec22d9b8871a5c743e5b53dfe11a63df4b8e3f94bbca9d8f83cc7ecb9dcd9861bc8dc739cb37e8807e189df2f23a2",
+      "bytes": "0x5201488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1fffffffff00000000f98c66b22c54436102ca2b14670b646261bec22d9b8871a5c743e5b53dfe11a63df4b8e3f94bbca9d8f83cc7ecb9dcd9861bc8dc739cb37e8807e189df2f23a2",
+      "text": "NGAL79P-I3BBW:LBW3G:9V%P.WJUIM+JDJB2K0KR2J0DP9E7E9SFGWFGW000000TOVA:C8R5EN8*F03K591D3VC2GCTOO TJNGEQ8PZ1TU$7IA2K$7 GN9NVC%NEJRYU7V-TH-R-.GUHPVRE5VM%8H2NSU9SWM4"
+    },
+    {
+      "name": "largest epoch",
+      "message": {
+        "eventKey": "0x488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1f",
+        "slot": 12,
+        "epoch": 4294967295
+      },
+      "signer": "0x3b080238b9ebe9201fe74a064731e9fddc69847e",
+      "sig": "0x1f4a1bc660897708f155dc68c412812be330a07f892739a5f0dd19c0cf41f57a54e9a6007f4adfb54d882c924dabd06abd57f5db32735b2bfeb22b7bf2325d62",
+      "bytes": "0x5201488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1f0000000cffffffff1f4a1bc660897708f155dc68c412812be330a07f892739a5f0dd19c0cf41f57a54e9a6007f4adfb54d882c924dabd06abd57f5db32735b2bfeb22b7bf2325d62",
+      "text": "NGAL79P-I3BBW:LBW3G:9V%P.WJUIM+JDJB2K0KR2J0DP9E7E9S000C00FGWFGW0/30N389C72F-MU*%RJZO$EGKWS2DKBFH.C7BKUMB329QM1V2XAG:K64GTCS3 9PS5% 9TFQ6.NT3V0H6TNB.8WGM5$RUB B"
+    }
+  ],
+  "refused": [
+    {
+      "name": "empty",
+      "bytes": "0x"
+    },
+    {
+      "name": "105 bytes",
+      "bytes": "0x5201488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1f00000000000000008d7442ed0fd5b192d97c15260490b66249d51ab065b285ff8b91d3347b0193f5c7f4fd0ef60f6e431aaefa701312b7c035a75c588f703981b4a52fd044b781"
+    },
+    {
+      "name": "107 bytes",
+      "bytes": "0x5201488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1f00000000000000008d7442ed0fd5b192d97c15260490b66249d51ab065b285ff8b91d3347b0193f5c7f4fd0ef60f6e431aaefa701312b7c035a75c588f703981b4a52fd044b7811500"
+    },
+    {
+      "name": "format 0x01 (a ticket QR's version byte)",
+      "bytes": "0x0101488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1f00000000000000008d7442ed0fd5b192d97c15260490b66249d51ab065b285ff8b91d3347b0193f5c7f4fd0ef60f6e431aaefa701312b7c035a75c588f703981b4a52fd044b78115"
+    },
+    {
+      "name": "format 0x53",
+      "bytes": "0x5301488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1f00000000000000008d7442ed0fd5b192d97c15260490b66249d51ab065b285ff8b91d3347b0193f5c7f4fd0ef60f6e431aaefa701312b7c035a75c588f703981b4a52fd044b78115"
+    },
+    {
+      "name": "version 0",
+      "bytes": "0x5200488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1f00000000000000008d7442ed0fd5b192d97c15260490b66249d51ab065b285ff8b91d3347b0193f5c7f4fd0ef60f6e431aaefa701312b7c035a75c588f703981b4a52fd044b78115"
+    },
+    {
+      "name": "version 2",
+      "bytes": "0x5202488195b058f5adf91d664efdcc8e9c15b14e6a5411d49e4896c0c80a39dedf1f00000000000000008d7442ed0fd5b192d97c15260490b66249d51ab065b285ff8b91d3347b0193f5c7f4fd0ef60f6e431aaefa701312b7c035a75c588f703981b4a52fd044b78115"
+    }
+  ]
+}
