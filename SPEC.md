@@ -1199,8 +1199,11 @@ Covered by `test/checkpoint-v2.test.ts`; no vector file pins these bytes.
   (once), then `register`, and for seated classes the seat book's `register` with the same salt.
 - **Sale, unseated.** The buyer's device makes x and the hidden tag per ticket and sends (tag, owner, ref) with the
   order. After payment the witness picks a free slot **at random** in its range (never in index order: i would be the
-  count), signs `Paid` and a `Promise` (epoch 0, live until the doors close) and returns them. The device seals each
-  claim to the claim key and submits it to the posting services. The ticket works from that moment by its promise.
+  count), signs `Paid` and a `Promise` (epoch 0, live until the doors close) and returns them. The device checks both
+  against the terms in force before it seals (`checkWitnessed`): the `Paid` names the ticket it ordered, its slot is in
+  a class of pay mode 1, its signer is a witness listed for that slot in its time, and the promise names the same slot,
+  owner and ref at epoch 0, by such a witness, not run out. The device then seals each claim to the claim key, pads the
+  order and submits it to the posting services. The ticket works from that moment by its promise.
   The order sealed to the organiser carries, per ticket, slot and tag (the sale log).
 - **Sale, seated.** Pick seats -> reserve (pass witness) -> pay -> buy (pay witness). The purchase is final when the
   book records it; nothing waits for a batch. The pay witness also signs a `Promise` (epoch 0) for each seat and is
