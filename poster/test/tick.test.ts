@@ -460,6 +460,32 @@ test("a tick cut or failed after its clock's step got no answer for a cancel han
   }
 });
 
+test("a cancel is said unsent from its first send with no answer: a walk cut while the send again is out hands back the alarm, and an answer to the send again takes it back, a refusal as much as a yes", async () => {
+  // The answer to the send again; the tick is cut there when it is still out, else at its first read.
+  for (const [again, said] of [
+    ["out at the cut", true],
+    ["taken", false],
+    ["replacement transaction underpriced", false],
+  ] as const) {
+    const p = await setup(1);
+    await pending(p);
+    const [x] = p.store.openBatches();
+    p.at(0, 270);
+    const ctl = new AbortController();
+    const cut = () => (ctl.abort(new Stopped("deadline")), new Promise<never>(() => {}));
+    let sends = 0;
+    p.hooks.around = async (name, args, go) => {
+      if (name === "broadcast" && ++sends === 1) return noAnswer("eth_sendRawTransaction: no answer in 2500 ms");
+      if (name === "broadcast") return again === "out at the cut" ? cut() : again === "taken" ? go() : again;
+      if (name === "posters" && args[0] === "finalized") return cut();
+      return go();
+    };
+    const e = await ending(p.engine.tick({ signal: ctl.signal }));
+    assert.deepEqual([(e as TickCut).step, sends], [again === "out at the cut" ? "the clock's cancels" : "the finalised read", 2], again);
+    assert.deepEqual(cancelNotSent(reportOf(e)), said ? [unsent(x!.root, x!.attempts[0]!.deadline, 0)] : [], again);
+  }
+});
+
 test("the keys' cancels go at once, one key's slow send never holding another's; so do the keys' nonces and receipts, the base fee beside them", async () => {
   const p = await setup(2);
   // A post out on each key: the window's batch, then a booked one two seconds on.

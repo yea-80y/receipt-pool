@@ -880,11 +880,15 @@ export class Engine {
         if (spent) continue;
         let answer = await this.net.broadcast(a.cancel!.raw);
         // A send that got no answer goes once more at once: a lost request must not cost a tick of the margin. What
-        // the operator did answer is never asked again.
-        if (unanswered(answer)) answer = await this.net.broadcast(a.cancel!.raw);
+        // the operator did answer is never asked again. The cancel is said unsent from the first send's silence, so a
+        // walk cut while the second is out still hands back its alarm; an answer to the second takes it back.
+        if (unanswered(answer)) {
+          this.silent.set(k, { root: a.root, deadline: a.deadline, raw: a.cancel!.raw });
+          answer = await this.net.broadcast(a.cancel!.raw);
+          if (!unanswered(answer)) this.silent.delete(k);
+        }
         if (!taken(answer)) {
           this.unsettled.add(k);
-          if (unanswered(answer)) this.silent.set(k, { root: a.root, deadline: a.deadline, raw: a.cancel!.raw });
           break;
         }
         spent = answer !== null;
