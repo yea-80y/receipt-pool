@@ -13,7 +13,8 @@ Beside the program, three things are the operator's:
   (SIGINT or SIGTERM). Exit code 2 is a refused start, its line on stderr beginning `refused to start:`: its
   configuration or key files, its journal against the chain (a gas key that has sent what the journal does not
   hold), an inbox port another program holds, or a send operator that shows its pool. The same start is refused
-  again, so it must not be restarted: a person must look. Restart on every other exit. With systemd:
+  again, so it must not be restarted: a person must look. What the send operator answers at the start never ends
+  it (below). Restart on every other exit. With systemd:
   `Restart=on-failure`, `RestartSec=0` and `RestartPreventExitStatus=2`, and `StartLimitIntervalSec=0` under
   `[Unit]`, or it gives up after 5 starts in 10 s. The code is the main process's: `npm start` passes it on.
 - **A watchdog outside the process.** Every timer of the program, the tick's deadline included, runs on its one
@@ -21,5 +22,7 @@ Beside the program, three things are the operator's:
   that tick. It says so only afterwards (`slow: the program's one thread was held for ... ms`). While it ticks it
   prints `last minute: ...` once a minute: alarm when that line is late.
 - **The send operator up first.** The start asks only the send operator: that it does not show its pool, then the
-  gas keys' nonces. Until it answers, the program prints `start: ...: no answer from the send operator ...; asking
-  again` each tick and opens no inbox. The reading operators are first asked by the first tick.
+  gas keys' nonces. Until it answers them, the program asks again each tick and opens no inbox, printing `start:
+  ...: no answer from the send operator ...; asking again`, or, when the operator answered with an error of its own
+  (its rate limit, a node behind), `start: ...: the send operator answered: <its words>; asking again`. Neither ends
+  the program. The reading operators are first asked by the first tick.

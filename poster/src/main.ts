@@ -79,11 +79,11 @@ interface FileConfig {
 const LOOP_DELAY_ALARM_MS = 1_000;
 
 /**
- * The exit code of a refused start: anything that ends the start before the first tick, other than the send
- * operator's own answer. Its configuration, its key files, its journal against the chain, an inbox port another
- * program holds, or a send operator that shows its pool: the same start is refused again, so a supervisor must not
- * restart it (systemd: `RestartPreventExitStatus=2`, see the README). Exit code 1 is the rest: a cut tick that did not
- * end, or an error the send operator answered at the start, which its next answer may not repeat. 0 is a stop.
+ * The exit code of a refused start: anything that ends the start before the first tick. Its configuration, its key
+ * files, its journal against the chain, an inbox port another program holds, or a send operator that shows its pool:
+ * the same start is refused again, so a supervisor must not restart it (systemd: `RestartPreventExitStatus=2`, see
+ * the README). The send operator's own errors never end the start: they are asked again in this process (`started`).
+ * Exit code 1 is a cut tick that did not end in time; 0 is a stop.
  */
 const REFUSED_EXIT = 2;
 /** Set once the start is over and the first tick is next: an error after it is no refusal. */
@@ -139,17 +139,21 @@ async function main() {
   const stop = new AbortController();
   for (const s of ["SIGINT", "SIGTERM"] as const) process.on(s, () => stop.abort(new Stopped(s)));
 
-  // The start-up asks only the send operator, under the same time limits as a tick. With no answer it asks again in
-  // this process: posts in the journal are better served by a poster that is up the moment the operator is back.
-  // An error the operator itself answered with is not a wait: it ends the start, as any refusal does.
+  // The start-up asks only the send operator, under the same time limits as a tick. With no answer, or with an error
+  // of its own (its rate limit, a node behind, anything), it asks again in this process a tick apart, saying which:
+  // posts in the journal are better served by a poster that is up the moment the operator is back. Ending the start
+  // instead would either leave them without their cancels until a person comes (a refusal), or have the supervisor
+  // start it again at once, with no pause, at an operator that may be limiting us.
   const tickMs = tickSeconds * 1000;
   const started = async <T>(what: string, f: () => Promise<T>): Promise<T> => {
     for (;;) {
       try {
         return await f();
       } catch (e) {
-        if (!(e instanceof RpcError) || e.answered) throw e;
-        console.log(`${now()} start: ${what}: no answer from the send operator (${e.message.slice(0, 200)}); asking again`);
+        if (!(e instanceof RpcError)) throw e;
+        const words = e.message.slice(0, 200);
+        const said = e.answered || e.rateLimited ? `the send operator answered: ${words}` : `no answer from the send operator (${words})`;
+        console.log(`${now()} start: ${what}: ${said}; asking again`);
         await pause(tickMs, stop.signal);
         if (stop.signal.aborted) throw new Stopped("stop");
       }
@@ -281,7 +285,8 @@ async function runMirror(c: FileConfig): Promise<void> {
 main().catch((e) => {
   // Stopped while starting: nothing was running yet.
   if (e instanceof Stopped) process.exit(0);
-  const refused = !running && !(e instanceof RpcError);
+  // Before the first tick nothing an operator says ends the program (`started` asks again): what does is a refusal.
+  const refused = !running;
   console.error(`${refused ? "refused to start: " : ""}${(e as Error).message}`);
   process.exit(refused ? REFUSED_EXIT : 1);
 });

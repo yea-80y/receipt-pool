@@ -16,7 +16,7 @@ import { Store } from "../src/store.ts";
 /**
  * A start refused: what it was given (its configuration, key files or journal, or a send operator that shows its
  * pool) refuses the same start again, so the supervisor must not restart it (the README's RestartPreventExitStatus).
- * Exit code 1 is left to what a restart may change.
+ * The send operator's own answers are never a refusal: the start asks again, in the same process.
  */
 const REFUSED = 2;
 
@@ -89,8 +89,8 @@ const MAIN = new URL("../src/main.ts", import.meta.url).pathname;
  * The program, stopped once its output shows `done` or at `limitMs`: what a test waits for is a condition, so a loaded
  * machine makes it wait longer, never fail.
  */
-async function runUntil(cfg: Record<string, unknown>, done: (out: string) => boolean, limitMs: number): Promise<{ out: string; err: string; done: boolean }> {
-  const { path } = configured(cfg, 0o600);
+async function runUntil(cfg: Record<string, unknown>, done: (out: string) => boolean, limitMs: number): Promise<{ out: string; err: string; done: boolean; dataDir: string }> {
+  const { path, dataDir } = configured(cfg, 0o600);
   return new Promise((resolve) => {
     const child = spawn(process.execPath, ["--import", "tsx", MAIN, path], { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
@@ -107,10 +107,17 @@ async function runUntil(cfg: Record<string, unknown>, done: (out: string) => boo
     child.stderr.on("data", (d) => (err += String(d)));
     child.on("close", () => {
       clearTimeout(limit);
-      resolve({ out, err, done: reached });
+      resolve({ out, err, done: reached, dataDir });
     });
   });
 }
+
+/**
+ * The program, stopped once it says the send operator answered its question for the gas keys' nonces with an error
+ * (this server knows no such method unless `nonce` is set): its start got that far, and asks again, never exits.
+ */
+const toTheNonces = (cfg: Record<string, unknown>) =>
+  runUntil(cfg, (out) => / start: reading the gas keys' nonces: the send operator answered: eth_getTransactionCount: method not found; asking again\n/.test(out), 30_000);
 
 function configured(cfg: Record<string, unknown>, mode: number): { path: string; dataDir: string } {
   const d = mkdtempSync(join(tmpdir(), "rp-main-"));
@@ -152,15 +159,15 @@ test("a send operator that shows its pool is refused before the journal is opene
   assert.equal(existsSync(shown.dataDir), false, "nothing opened, nothing sent");
   assert.deepEqual(asked, ["txpool_status"]);
   asked.length = 0;
-  const own = await run({ marginSeconds: 30, sendPrivate: true });
-  // The send operator answers the nonce with an error of its own: not a refusal, as its next answer may differ.
-  assert.equal(own.code, 1);
-  assert.ok(asked.includes("eth_getTransactionCount"), "past the check: the engine's start reads the gas key's nonce");
+  const own = await toTheNonces({ marginSeconds: 30, sendPrivate: true });
+  // Past the check: the engine's start reads the gas key's nonce, and the operator's error is asked again.
+  assert.ok(own.done, own.out + own.err);
+  assert.ok(asked.includes("eth_getTransactionCount"));
   // A null answer shows nothing; every method is asked before the start goes on.
   pool = "null";
   asked.length = 0;
-  const nothing = await run({ marginSeconds: 30 });
-  assert.doesNotMatch(nothing.err, /shows its pool/);
+  const nothing = await toTheNonces({ marginSeconds: 30 });
+  assert.ok(nothing.done, nothing.out + nothing.err);
   assert.deepEqual(asked.slice(0, 3), ["txpool_status", "txpool_content", "txpool_inspect"]);
   assert.ok(asked.includes("eth_getTransactionCount"));
   // txpool_content or txpool_inspect alone shows the pool too.
@@ -195,8 +202,8 @@ test("the margin has no default; every other sending setting does", async () => 
   assert.equal(none.code, REFUSED);
   assert.match(none.err, /marginSeconds: required/);
   asked.length = 0;
-  const set = await run({ marginSeconds: 30 });
-  assert.equal(set.code, 1, "the nonce answered with the operator's error: not a refusal");
+  const set = await toTheNonces({ marginSeconds: 30 });
+  assert.ok(set.done, set.out + set.err);
   assert.doesNotMatch(set.err, /Seconds/, "the engine took the defaults");
   assert.ok(asked.includes("eth_getTransactionCount"));
   assert.equal(existsSync(set.dataDir), true);
