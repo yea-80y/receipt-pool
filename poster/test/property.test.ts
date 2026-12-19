@@ -5,7 +5,7 @@
 // a control that needs more schedules than the property runs would show the runs too few to guard that rule. Two run
 // in scenes of their own instead, driven by hand on the real Engine, since the schedules reach their harm too seldom:
 // "bare-dropped", and "no-clock-cancel" (about one schedule in ten at every rate-limit scale, so 20 caught it only
-// about 88% of the time).
+// about 88% of the time). An excuse no schedule has needed is a tripwire (TRIPWIRES): a sweep that reaches one fails.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -18,6 +18,7 @@ import {
   boundary,
   frontRunExcused,
   frontRunExcusedByRoot,
+  hungSend,
   judging,
   putBackLate,
   rateLimited,
@@ -49,18 +50,30 @@ if (RATE !== undefined && !(Number(RATE) >= 0)) throw new Error(`PROP_RATE_LIMIT
 const OPTS = { profile: PROFILE, ...(RATE === undefined ? {} : { rateLimits: Number(RATE) }) } as const;
 const scaleOf = (seed: number) => (RATE === undefined ? rateScale(seed) : Number(RATE));
 
+/**
+ * The excuses no schedule here has needed (Fable's fix3 sign-off): a refusal mined after a reorg put its post back late;
+ * a pair whose later payload's cancel lost the race; a bare sighting; a refusal excused only by a send its operator
+ * held. Each is a tripwire, not an excuse: the first schedule that needs one fails, with its seed, and a person judges
+ * that case before it is allowed.
+ */
+const TRIPWIRES = ["putBackLate", "publicPairsLostRace", "publicPairsBare", "downByHungSend"] as const;
+
 test(`privacy, turns and no refusal on chain, over ${RUNS} seeded schedules of ${STEPS} steps (${PROFILE})`, async (t) => {
   const problems: string[] = [];
+  const fired: string[] = [];
   const byScale = new Map<number, { seeds: number; problems: number; bare: number; rateLimited: number }>();
   for (let seed = FIRST; seed < FIRST + RUNS; seed++) {
     const [bare, limited] = [stats.publicPairsBare, stats.rateLimited];
+    const wires = TRIPWIRES.map((k) => stats[k]);
     const got = await runSchedule(seed, STEPS, null, "none", OPTS);
     problems.push(...got);
+    TRIPWIRES.forEach((k, i) => stats[k] > wires[i]! && fired.push(`${k} at seed ${seed}`));
     const row = byScale.get(scaleOf(seed)) ?? { seeds: 0, problems: 0, bare: 0, rateLimited: 0 };
     byScale.set(scaleOf(seed), { seeds: row.seeds + 1, problems: row.problems + got.length, bare: row.bare + stats.publicPairsBare - bare, rateLimited: row.rateLimited + stats.rateLimited - limited });
   }
   for (const [scale, row] of [...byScale].sort(([a], [b]) => a - b)) t.diagnostic(`rate limits at ${scale}: ${JSON.stringify(row)}`);
   assert.deepEqual(problems, []);
+  assert.deepEqual(fired, [], "an excuse no schedule needed before fired: run that seed with a trace and judge it before allowing it");
   // The schedules do exercise it: payloads shown and batches landed, both sets posting, strangers' copies, every
   // fault the model injects, long spells of failing reads, and batches taken apart with their places shown again.
   const { safeLags, ...counts } = stats;
@@ -75,13 +88,11 @@ test(`privacy, turns and no refusal on chain, over ${RUNS} seeded schedules of $
   // the clock's step's own); never a cut tick that did not end.
   assert.ok(stats.hangSpells > RUNS && stats.hungCalls > RUNS * 10 && stats.cuts > RUNS && stats.busyTurns > RUNS, s);
   assert.ok(stats.hungSends > RUNS && stats.stepZeroHungSends > 0, s);
+  // Walks that ended on a send with no answer, each judged for its alarm.
+  assert.ok(stats.silentWalks > RUNS, s);
   assert.equal(stats.stuck, 0, "every cut tick ended at once");
   t.diagnostic(s);
-  t.diagnostic(
-    stats.publicPairsBare > 0
-      ? `bare verdicts: ${stats.publicPairsBare}`
-      : "bare verdicts: 0 - no schedule reached one; that verdict ran only in the boundary table test and its scene",
-  );
+  t.diagnostic(`tripwires, none fired: ${TRIPWIRES.join(", ")}; the bare verdict ran only in the boundary table test and its scene`);
   t.diagnostic("controls in scenes of their own, not in these schedules: bare-dropped, no-clock-cancel");
 });
 
@@ -134,6 +145,8 @@ for (const [control, expect] of [
   ["swallowed-cut", /after its tick \d+ was cut/],
   ["tick-overlap", /after its tick \d+ was cut|without a look at the clock's cancels/],
   ["step0-skipped", /without a look at the clock's cancels/],
+  // The alarm a walk that ended on a send with no answer owes, not said.
+  ["silent-alarm-dropped", /got no "cancel not sent" alarm/],
 ] as const) {
   test(`control ${control}: the oracle catches it`, async (t) => {
     const caught = await firstCatch(control, expect);
@@ -178,7 +191,8 @@ test("the front-run excuse: the same signed Post, landed by a third party in the
 
 // The refusals counted apart because the poster could not act, on a chain built by hand. SPEC 5.1's put-back is
 // judged in event order (a tick in the same millisecond before the reorg does not count). A tick is silent for a
-// refusal only if the schedule failed that refusal's own broadcast, or every broadcast.
+// refusal only if the schedule failed that refusal's own broadcast, or every broadcast, or held a send of its key at
+// its nonce or above.
 test("the put-back and unattended excuses: in event order, and silent only for the refused post's own broadcast", async () => {
   const fees = { maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n, gas: 250_000n };
   const margin = 30n;
@@ -186,7 +200,11 @@ test("the put-back and unattended excuses: in event order, and silent only for t
     const clock = { t: 1_000_000_000 };
     const chain = new FakeChain(1, () => clock.t);
     const ticks: TickRecord[] = [];
-    const tick: Tick = (side, t, f = {}) => void ticks.push({ side, t, order: chain.nextEvent(), dropped: f.dropped ?? false, lost: new Set(f.lost ?? []) });
+    const tick: Tick = (side, t, f = {}) => {
+      const record: TickRecord = { side, t, order: chain.nextEvent(), dropped: f.dropped ?? false, lost: new Set(f.lost ?? []), hung: new Map() };
+      for (const [key, nonce] of f.hung ?? []) hungSend(record, { key, nonce });
+      ticks.push(record);
+    };
     const deadline = BigInt(clock.t / 1000) + 100n;
     const payload = buildBatch(Array.from({ length: 25 }, () => crypto.getRandomValues(new Uint8Array(160))));
     const call = { payload, seq: 0, deadline, sig: await chain.signPost(0, chunkAddress(payload), deadline, 0) };
@@ -235,6 +253,23 @@ test("the put-back and unattended excuses: in event order, and silent only for t
     assert.equal(s.due, 1_000_071_000);
     assert.equal(unattended(s.ticks, "main", s.x, margin), excused, `never mined, ${what}`);
     assert.equal(putBackLate(s.chain, s.ticks, "main", s.x, margin), false, `never mined, ${what}: no put-back`);
+  }
+  // A send its operator held excuses its own key at that nonce and below (a walk runs highest nonce first and stops
+  // there), never the tick's other keys, and never a higher nonce of its key. The refusal is key 0's at nonce 0, and
+  // the same refusal read as nonce 1 for the nonce below it.
+  const held: [string, [number, number][], number, boolean][] = [
+    ["its own send held", [[0, 0]], 0, true],
+    ["a send of a higher nonce of its key held", [[0, 2]], 0, true],
+    ["a send of another key held, at its nonce", [[1, 0]], 0, false],
+    ["a send of another key held, at a higher nonce", [[1, 5]], 0, false],
+    ["a send of a lower nonce of its key held", [[0, 0]], 1, false],
+    ["a send of a lower nonce of its key and of another key held", [[0, 0], [1, 1]], 1, false],
+  ];
+  for (const [what, hung, nonce, excused] of held) {
+    const s = await scene("never mined", 1_000_000_000, none, (k) => k("main", 1_000_071_000, { hung }));
+    const x = { ...s.x, nonce };
+    assert.equal(unattended(s.ticks, "main", x, margin), excused, `never mined, ${what}`);
+    assert.equal(unattended(s.ticks, "main", x, margin, false), false, `never mined, ${what}: nothing but the held send`);
   }
 });
 
@@ -462,4 +497,4 @@ test("the clock's cancel: a post held past its margin while no read answers is c
   assert.ok(none.held && problems.some((p) => /posts mined refused \(Expired/.test(p)), problems.join("\n"));
 });
 
-type Tick = (side: SetName, t: number, f?: { dropped?: boolean; lost?: string[] }) => void;
+type Tick = (side: SetName, t: number, f?: { dropped?: boolean; lost?: string[]; hung?: [number, number][] }) => void;

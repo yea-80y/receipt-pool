@@ -280,7 +280,8 @@ export interface Scene {
  * the next tick started at the cut, before the cut one ended; "step0-skipped", the looks before the reads re-arm the
  * deadline and send nothing, so the clock's step runs only at a tick's start. A look that does not re-arm the deadline
  * and a request never given up, only cut, are no controls here: the first only cuts sooner, the second only waits for
- * the cut, and neither does harm these oracles see (the loop and transport tests pin both).
+ * the cut, and neither does harm these oracles see (the loop and transport tests pin both). "silent-alarm-dropped":
+ * each tick's report handed back without the cancels its walks got no answer for, so no "cancel not sent" alarm.
  */
 export type Control =
   | "none"
@@ -299,7 +300,8 @@ export type Control =
   | "no-deadline"
   | "swallowed-cut"
   | "tick-overlap"
-  | "step0-skipped";
+  | "step0-skipped"
+  | "silent-alarm-dropped";
 
 /**
  * An operator hung for a spell, one set's own (`who`) or one both sets use: one of the two read operators, or the send
@@ -327,7 +329,7 @@ export function hanging(
   offset: number,
   clock: ModelClock,
   owner: string,
-  now: { hang: () => Hang | null; tick: () => AbortSignal | null; sendHung: () => void; sendWaited: () => void },
+  now: { hang: () => Hang | null; tick: () => AbortSignal | null; sendHung: (raw: Hex) => void; sendWaited: () => void },
   draw: () => number,
   control: Control,
 ): ChainPort {
@@ -383,8 +385,9 @@ export function hanging(
     broadcast: async (raw, signal) => {
       const h = hung("send");
       if (!h) return port.broadcast(raw, signal);
-      // The tick's every send is as good as lost: a cancel the walk never reached behind it, included.
-      now.sendHung();
+      // This send is as good as lost, and with it every lower nonce of its key, which a walk (highest first) does not
+      // reach behind it. The tick's other keys lose nothing by it: their sends go at once and on their own.
+      now.sendHung(raw);
       if (draw() < 0.5) await port.broadcast(raw, signal);
       else {
         const tx = chain["byRaw"].get(raw);
@@ -418,6 +421,15 @@ class StepZeroOnce extends Engine {
         if (!(answer === null || /nonce too low/i.test(answer))) break;
       }
     }
+  }
+}
+
+/** The "cancel not sent" alarm suppressed: every tick hands back its report without the cancels it got no answer for. */
+class SilentAlarmDropped extends Engine {
+  override async tick(opts?: Parameters<Engine["tick"]>[0]): Promise<TickReport> {
+    const report = await super.tick(opts);
+    report.silentCancels = [];
+    return report;
   }
 }
 
@@ -668,7 +680,8 @@ export function frontRunExcusedByRoot(chain: FakeChain, x: Refused): boolean {
 
 /**
  * A tick as the schedule ran it: its set, its clock, its place in the chain's event order, and what of its sending
- * the schedule failed (every broadcast, in an outage or with its send operator hung; or single ones, by key and nonce).
+ * the schedule failed: every broadcast, in an outage (`dropped`); single ones, by key and nonce (`lost`); and, by key,
+ * the highest nonce a send of it hung at (`hung`), see `hungSend`.
  */
 export interface TickRecord {
   side: SetName;
@@ -676,24 +689,47 @@ export interface TickRecord {
   order: number;
   dropped: boolean;
   lost: Set<string>;
+  hung: Map<number, number>;
 }
 
-/** No tick of the set that `counts` and came before refusal x sent x's own key and nonce: each dropped it or lost it. */
-function silentFor(ticks: readonly TickRecord[], side: SetName, x: Refused, counts: (m: TickRecord) => boolean): boolean {
-  return ticks.every((m) => m.side !== side || !counts(m) || m.order > x.order || m.dropped || m.lost.has(`${x.key}:${x.nonce}`));
+/** A walk's send of a cancel as the schedule saw it, and whether it got no answer (null: not yet, or ended by a cut). */
+interface WalkSend {
+  raw: Hex;
+  silent: boolean | null;
+}
+
+/**
+ * A send of the tick that its operator held (hung): lost for its own key at that nonce and every nonce below it, as a
+ * walk of cancels runs highest nonce first and stops at a send with no answer. Never for the tick's other keys: their
+ * sends go at once and on their own, so a hung send on one costs another nothing (Fable's fix3 sign-off).
+ */
+export function hungSend(record: TickRecord, tx: { key: number; nonce: number }): void {
+  record.hung.set(tx.key, Math.max(record.hung.get(tx.key) ?? -1, tx.nonce));
+}
+
+/**
+ * No tick of the set that `counts` and came before refusal x sent x's own key and nonce: each dropped it, lost it, or
+ * (`withHung`) held a send of its key at that nonce or above.
+ */
+function silentFor(ticks: readonly TickRecord[], side: SetName, x: Refused, counts: (m: TickRecord) => boolean, withHung = true): boolean {
+  const held = (m: TickRecord) => withHung && x.nonce !== null && (m.hung.get(x.key) ?? -1) >= x.nonce;
+  return ticks.every((m) => m.side !== side || !counts(m) || m.order > x.order || m.dropped || m.lost.has(`${x.key}:${x.nonce}`) || held(m));
 }
 
 /** The first clock millisecond whose second, plus the margin, is past the deadline: where a cancel is due. */
 const cancelPoint = (deadline: bigint, margin: bigint) => Number((deadline - margin + 1n) * 1000n);
 
-/** A post expiring while its set sent nothing for it from its cancel point on (down, or that broadcast lost each tick). */
-export function unattended(ticks: readonly TickRecord[], side: SetName, x: Refused, margin: bigint): boolean {
-  return x.reason === "Expired" && silentFor(ticks, side, x, (m) => m.t >= cancelPoint(x.deadline, margin));
+/**
+ * A post expiring while its set sent nothing for it from its cancel point on (down, or that broadcast lost or held each
+ * tick); `withHung` false, the same without the held sends.
+ */
+export function unattended(ticks: readonly TickRecord[], side: SetName, x: Refused, margin: bigint, withHung = true): boolean {
+  return x.reason === "Expired" && silentFor(ticks, side, x, (m) => m.t >= cancelPoint(x.deadline, margin), withHung);
 }
 
 /** The excuse as it was: every tick from the cancel point lost some broadcast, whichever. */
 function unattendedByAnyLoss(ticks: readonly TickRecord[], side: SetName, x: Refused, margin: bigint): boolean {
-  return x.reason === "Expired" && ticks.every((m) => m.side !== side || m.t < cancelPoint(x.deadline, margin) || m.order > x.order || m.dropped || m.lost.size > 0);
+  return x.reason === "Expired" && ticks.every((m) => m.side !== side || m.t < cancelPoint(x.deadline, margin) || m.order > x.order || m.dropped || m.lost.size > 0 || m.hung.size > 0);
 }
 
 /**
@@ -744,9 +780,9 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
      * Per set, the tick of it running (its index in `ticks`; between two, the index halfway), its record, and what of
      * its sending the schedule failed. A tick can wait on a hung request while the other set's run.
      */
-    const now = new Map<SetName, { tick: number; lost: Set<string> | null; record: TickRecord | null }>([
-      ["main", { tick: -0.5, lost: null, record: null }],
-      ["standby", { tick: -0.5, lost: null, record: null }],
+    const now = new Map<SetName, { tick: number; lost: Set<string> | null; record: TickRecord | null; walks: Map<number, WalkSend> | null }>([
+      ["main", { tick: -0.5, lost: null, record: null, walks: null }],
+      ["standby", { tick: -0.5, lost: null, record: null, walks: null }],
     ]);
     /** Per set, every sighting of each batch by its reads; and the tick that first signed each payload of ours. */
     const sightings = new Map<SetName, Map<Hex, Sighting[]>>([
@@ -783,9 +819,10 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     const hungFor = (name: SetName) => ({
       hang: () => (hang !== null && (hang.who === "both" || hang.who === name) ? hang : null),
       tick: () => bySide.get(name)?.signal ?? null,
-      sendHung: () => {
+      sendHung: (raw: Hex) => {
         const record = now.get(name)!.record;
-        if (record) record.dropped = true;
+        const tx = chain.txOf(raw);
+        if (record && tx) hungSend(record, tx);
       },
       sendWaited: () => {
         stats.hungSends++;
@@ -863,7 +900,21 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
           // An outage that began while a tick waited on a hung request drops its later sends: each lost, as one alone.
           const tx = chain["byRaw"].get(raw);
           if (chain.dropBroadcasts && tx) now.get(name)!.lost?.add(`${tx.key}:${tx.nonce}`);
-          return port.broadcast(raw, signal);
+          const answer = port.broadcast(raw, signal);
+          // A send of a cancel in a walk (the looks, or the cancels at the read): each key's last is the one its walk
+          // ended on. The upkeep's sends are no walk's. Its answer is read beside the tick, never in its way: the tick
+          // awaits the very promise returned, so the schedule runs as it did without this record.
+          const walks = now.get(name)!.walks;
+          const s = bySide.get(name);
+          if (walks && s && tx?.kind === "cancel" && (s.inLook || s.engine["stepName"] === "cancelling at the read")) {
+            const send: WalkSend = { raw, silent: null };
+            walks.set(tx.key - viewOf(name), send);
+            answer.then(
+              (a) => void (send.silent = a !== null && a.startsWith(noAnswer(""))),
+              () => {},
+            );
+          }
+          return answer;
         },
         signCancel: async (k, nonce, fees) => {
           cancelsSent.push({ side: name, key: viewOf(name) + k, nonce, t: clock.t });
@@ -910,7 +961,9 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
                 ? StepZeroOnce
                 : control === "no-clock-cancel"
                   ? NoClockCancel
-                  : Engine;
+                  : control === "silent-alarm-dropped"
+                    ? SilentAlarmDropped
+                    : Engine;
       // Every engine tells the schedule when its clock's step runs; the control's looks below that send nothing.
       const Told = class extends (K as EngineClass) {
         protected override async clockCancels(report: TickReport, again = false): Promise<void> {
@@ -1073,12 +1126,33 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         if (s.alive && !s.starting && !s.running) launch(s);
       });
     };
+    /**
+     * A completed tick's "cancel not sent" alarms, from the schedule's own record of its sends: one for each key whose
+     * last send in a walk got no answer, naming that cancel's post (a later walk of the key always sends again, so the
+     * last send says how the last walk ended); none for any other key. F2 lived where the model hung sends and judged
+     * no alarm.
+     */
+    const unalarmed = new Set<SetName>();
+    const silentAlarms = (s: Side, index: number, walks: ReadonlyMap<number, WalkSend>, said: readonly string[]) => {
+      const owed = [...walks].filter(([, w]) => w.silent === true).map(([k, w]) => s.store.lane(k).find((a) => a.cancel?.raw === w.raw));
+      stats.silentWalks += owed.length;
+      const lines = said.filter((l) => l.startsWith("cancel not sent:"));
+      const missing = owed.filter((a) => !a || !lines.some((l) => l.includes(`of ${a.root} (deadline ${a.deadline})`))).length;
+      if ((missing === 0 && lines.length === owed.length) || unalarmed.has(s.name)) return;
+      unalarmed.add(s.name);
+      problems.push(
+        missing > 0
+          ? `seed ${seed}: ${s.name} tick ${index}: ${missing} of its ${owed.length} walks that ended on a cancel the send operator gave no answer for got no "cancel not sent" alarm`
+          : `seed ${seed}: ${s.name} tick ${index}: ${lines.length} "cancel not sent" alarms for ${owed.length} walks that ended on a send with no answer`,
+      );
+    };
     const oneTick = async (s: Side): Promise<TickRun<TickReport>> => {
-      const record: TickRecord = { side: s.name, t: clock.t, order: chain.nextEvent(), dropped: chain.dropBroadcasts, lost: new Set() };
+      const record: TickRecord = { side: s.name, t: clock.t, order: chain.nextEvent(), dropped: chain.dropBroadcasts, lost: new Set(), hung: new Map() };
       ticks.push(record);
       const index = ticks.length - 1;
       const at = now.get(s.name)!;
-      Object.assign(at, { tick: index, lost: record.lost, record });
+      const walks = new Map<number, WalkSend>();
+      Object.assign(at, { tick: index, lost: record.lost, record, walks });
       inStep0.add(s.name);
       const kept: Evidence = { tick: index, unread: new Set(), alarmed: null };
       const engine = s.engine;
@@ -1118,6 +1192,8 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         const rep = run.result!;
         const said = control === "unread-quiet-when-gone" && rep.unread.gone === rep.unread.count ? alarms(rep).filter((l) => !l.startsWith("unread:")) : alarms(rep);
         kept.alarmed = said.some((l) => l.startsWith("unread:"));
+        // The control "step0-once" stands in its own clock's step, which keeps no such record: not judged by it.
+        if (control !== "step0-once") silentAlarms(s, index, walks, said);
         if (rep.turn) stats.turns[s.name]++;
         if (rep.failed.length) stats.readFailures++;
         stats.requeued += rep.requeued.length;
@@ -1141,7 +1217,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         // The store on every tick, the alarm only where the tick gave a report.
         kept.unread = new Set(s.store.unread);
         evidence.get(s.name)!.push(kept);
-        if (at.tick === index) Object.assign(at, { tick: ticks.length - 0.5, lost: null, record: null });
+        if (at.tick === index) Object.assign(at, { tick: ticks.length - 0.5, lost: null, record: null, walks: null });
         inStep0.delete(s.name);
       }
       return run;
@@ -1489,6 +1565,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       if (tight) stats.frontRunRefusals++;
       else if (unattended(ticks, sideOf(x), x, margin)) {
         stats.downRefusals++;
+        if (!unattended(ticks, sideOf(x), x, margin, false)) stats.downByHungSend++;
         outside.add(x);
       } else {
         if (unattendedByAnyLoss(ticks, sideOf(x), x, margin)) stats.downByAnyLossOnly++;
@@ -1700,6 +1777,8 @@ export const stats = {
   /** Of the hung requests, sends; and those the clock's step itself sent. */
   hungSends: 0,
   stepZeroHungSends: 0,
+  /** Walks of a completed tick that ended on a send with no answer: each judged for its "cancel not sent" alarm. */
+  silentWalks: 0,
   /**
    * The widest time between two looks of a set at the clock's cancels, as judged (ms): any; any with a hung send in
    * it; any with a hung send of the clock's step itself in it (it starts at that step's look, so its sends are in it).
@@ -1714,8 +1793,9 @@ export const stats = {
   carriedCancels: 0,
   /** The safe block's lag behind the head, seconds, after each step. */
   safeLags: [] as number[],
-  /** Posts that expired while their poster sent nothing from their cancel point on. */
+  /** Posts that expired while their poster sent nothing from their cancel point on; of those, excused only by a held send. */
   downRefusals: 0,
+  downByHungSend: 0,
   /** Refusals the excuse as it was (a tick silent on any lost broadcast) let through and this one does not. */
   downByAnyLossOnly: 0,
   /** Posts the third party landed (signed, shown, unexpired; cancelled or not). */
