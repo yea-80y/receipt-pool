@@ -742,6 +742,39 @@ test("a batch a read shows without its bytes: its root is journaled and alarmed 
   assert.deepEqual([...p.store.unread], []);
 });
 
+test("a tick cut before its latest read still says what is unread: what the journal held at its start, and what a read of its own noted", async () => {
+  const shownWithout = async (safe: boolean) => {
+    const p = await setup(1);
+    const e = entry();
+    p.store.add(e, TILL, T0);
+    const payload = carrying(e);
+    const root = toHex(chunkAddress(payload)) as Hex;
+    p.chain.hidden.add(root);
+    p.chain.external(payload, OTHER);
+    if (safe) p.chain.makeSafe();
+    return { p, root };
+  };
+  const cutAt = async (p: P, tag: BlockTag) => {
+    const ctl = new AbortController();
+    p.hooks.around = async (name, args, go) => (name === "posters" && args[0] === tag ? (ctl.abort(new Stopped("deadline")), new Promise<never>(() => {})) : go());
+    const e = await ending(p.engine.tick({ signal: ctl.signal }));
+    p.hooks.around = null;
+    return e as TickCut;
+  };
+  const says = (root: Hex) => `unread: 1 batch(es) a read showed in a block without their bytes (first ${root}): an entry one carries could go out in another payload`;
+  const unreadLines = (e: TickCut) => alarms(reportOf(e)).filter((l) => l.startsWith("unread: "));
+  // Noted by an earlier tick; this one cut at its first read: the journal's note, where it stands unknown.
+  const held = await shownWithout(false);
+  await held.p.tick();
+  held.p.advance(2);
+  const first = await cutAt(held.p, "finalized");
+  assert.deepEqual([first.step, unreadLines(first)], ["the finalised read", [says(held.root)]]);
+  // Noted by this tick's own safe read, then cut at its latest: said too.
+  const fresh = await shownWithout(true);
+  const latest = await cutAt(fresh.p, "latest");
+  assert.deepEqual([latest.step, [...fresh.p.store.unread], unreadLines(latest)], ["the latest read", [fresh.root], [says(fresh.root)]]);
+});
+
 test("a batch without its bytes is not noted when it is final already, or one of ours; taken in as final, a note ends", async () => {
   // Final already: it cannot leave the chain, and the finalised read holds everything behind it anyway.
   const p = await setup(1);

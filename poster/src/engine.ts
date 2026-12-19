@@ -561,6 +561,9 @@ export class Engine {
       this.endStretch(report);
       return report;
     } catch (e) {
+      // Ended before its latest read judged them: the batches the journal holds unread as it ends, where they stand
+      // unknown, so a hung operator that cuts every tick early cannot keep the alarm quiet.
+      if (report.unread.gone === null) this.noteUnread(report, null);
       // Every call made at once has ended by now (`all`), so nothing writes to the report after it is handed back.
       throw e instanceof Stopped ? new TickCut(this.step, e.message, report) : new TickFailed(report, e);
     } finally {
