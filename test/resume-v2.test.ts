@@ -240,8 +240,8 @@ test("a read stopped by a version it cannot read leaves no checkpoint", () => {
 });
 
 test("a settled read with a sale it did not judge leaves no checkpoint (the stream at the event's first batch, its version unread)", () => {
-  // Fable's case: start = count and the first version is one this reader cannot read. No batch is read, the read is
-  // settled, and every sale is not-read: a checkpoint would hold a sale with no verdict.
+  // A case found in review: start = count and the first version is one this reader cannot read. No batch is read, the
+  // read is settled, and every sale is not-read: a checkpoint would hold a sale with no verdict.
   const w = new WorldV2("resume/unread-sale", { classes: SEAT_CLASSES, seatBook: W.book.addr });
   w.setKey(W.issuer);
   w.terms(w.termsV2({ claimKey: UNSUPPORTED_KEY }));

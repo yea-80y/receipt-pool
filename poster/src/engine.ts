@@ -1,7 +1,7 @@
 // The poster's loop, one tick at a time. It reads the batches of the two poster sets' keys and of no one else, each
-// key's through its own chain (SPEC §9, D19): a batch of any other key settles nothing. Each tick: first, from the
-// journal and the machine's clock alone, cancel every post past its margin; take in newly final batches; at the
-// agreed safe block, find our batches that died and take apart a dead one only once one of its
+// key's through its own chain (SPEC §9, Bound entries): a batch of any other key settles nothing. Each tick: first,
+// from the journal and the machine's clock alone, cancel every post past its margin; take in newly final batches;
+// at the agreed safe block, find our batches that died and take apart a dead one only once one of its
 // entries has landed in another batch of either poster set; at the agreed latest block, keep each key's post in
 // flight (sent again, raised, or cancelled at its margin); hold back every entry a batch of either set carries past
 // the final points, and post filler only while one of those batches' payloads is unknown; then, only in a turn (SPEC
@@ -201,7 +201,7 @@ export interface EngineConfig {
   role: "main" | "standby";
   /**
    * The other poster set's published keys: the main's for a standby, the standby's for the main. Its batches and our
-   * own set's are the only ones read (D19); a standby's turns are read from the main's.
+   * own set's are the only ones read (SPEC §9, Bound entries); a standby's turns are read from the main's.
    */
   otherKeys: readonly Hex[];
   /** Places of every base batch each till is sure of (lowercase address -> places, at most 18 in all). */
@@ -217,10 +217,10 @@ export interface EngineConfig {
 
 export const ROLE_DEFAULTS = { role: "main", otherKeys: [] } as const satisfies Pick<EngineConfig, "role" | "otherKeys">;
 
-/** Sending defaults the decisions give (P); the margin has none and must be set. */
+/** This library's sending defaults; the margin has none and must be set. */
 export const SEND_DEFAULTS = { freshnessSeconds: 10, stuckSeconds: 6, resendSeconds: 30, blockSeconds: 2 } as const;
 
-/** Fee raises a post may have at one nonce; a third failure is a cancel at the margin (D11). */
+/** Fee raises a post may have at one nonce; a third failure is a cancel at the margin (SPEC §9, Sending). */
 export const MAX_RAISES = 2;
 
 export interface TickReport {
@@ -276,7 +276,7 @@ export interface TickReport {
   failed: string[];
   /**
    * This tick's posts carry filler only: a batch of either set has a payload no source gave, or the safe read is
-   * missing (D19).
+   * missing (SPEC §9, Bound entries).
    */
   filler: boolean;
   /** The turn this tick could sign under (its window and deadline), or null: no new Post this tick. */
@@ -388,7 +388,7 @@ export class Engine {
   private lastTick: number | null = null;
   /** Per attempt, the block time its post was last sent at, and the price it was then. */
   private readonly sentAt = new Map<Attempt, { at: bigint; version: number; since: bigint }>();
-  /** Our set's keys, then the other set's: the only batches read (D19). */
+  /** Our set's keys, then the other set's: the only batches read (SPEC §9, Bound entries). */
   private readonly keys: readonly Hex[];
   private readonly own: ReadonlySet<Hex>;
   private readonly other: ReadonlySet<Hex>;
@@ -679,12 +679,13 @@ export class Engine {
     }
     this.store.retiredDuplicates.clear();
 
-    // D19: an entry whose own bytes a batch of either set carries, final but not yet taken in, safe or latest, is not
-    // placed again (a tag under other bytes may be junk, and settles nothing); once that batch is final it leaves for
-    // good. If a reorg takes that batch out of the chain, its bytes stay public to whoever kept the replaced block, so
-    // the entry stays bound to them: it goes out in no other payload, only in those bytes again, until a batch
-    // carrying it is final. Before any batch carries entries, every batch of both sets up to the latest block both
-    // operators show has been read with its payload: while one is unknown, or the safe read is missing, filler only.
+    // SPEC §9, Bound entries: an entry whose own bytes a batch of either set carries, final but not yet taken in, safe
+    // or latest, is not placed again (a tag under other bytes may be junk, and settles nothing); once that batch is
+    // final it leaves for good. If a reorg takes that batch out of the chain, its bytes stay public to whoever kept
+    // the replaced block, so the entry stays bound to them: it goes out in no other payload, only in those bytes
+    // again, until a batch carrying it is final. Before any batch carries entries, every batch of both sets up to the
+    // latest block both operators show has been read with its payload: while one is unknown, or the safe read is
+    // missing, filler only.
     const held = new Set<Hex>();
     let unknown = safe === null;
     for (const b of [...unread, ...(safe ? batchesOf(safe) : []), ...batchesOf(lat)]) {
@@ -1301,9 +1302,9 @@ export class Engine {
   }
 
   /**
-   * From configuration and the published ceiling, never the queue (D11): twice the base fee plus the tip, capped
-   * where two raises still fit under the ceiling; never below what lands in the latest block. Above the ceiling
-   * (the timetable's hourly minimum) that floor is over it.
+   * From configuration and the published ceiling, never the queue (SPEC §9, Sending and Fee ceiling): twice the base
+   * fee plus the tip, capped where two raises still fit under the ceiling; never below what lands in the latest
+   * block. Above the ceiling (the timetable's hourly minimum) that floor is over it.
    */
   private fees(baseFee: bigint): Fees {
     const cap = beforeRaise(beforeRaise(this.cfg.schedule.feeCeilingWei));

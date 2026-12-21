@@ -1,7 +1,7 @@
 // The sending rules and the turns as a seeded property (the runner and the oracle are in property-schedule.ts).
 // PROP_RUNS (default 20) schedules of PROP_STEPS (default 600) steps, from seed PROP_SEED (default 1); set them higher
 // for a sweep. A failure names its seed: test/property-schedule.ts runs one again with a trace. Each control breaks one
-// rule the decisions settled and must fail the same oracle within the same schedules (CONTROL_SEEDS, default PROP_RUNS):
+// rule the design settled and must fail the same oracle within the same schedules (CONTROL_SEEDS, default PROP_RUNS):
 // a control that needs more schedules than the property runs would show the runs too few to guard that rule. Two run
 // in scenes of their own instead, driven by hand on the real Engine, since the schedules reach their harm too seldom:
 // "bare-dropped", and "no-clock-cancel" (about one schedule in ten at every rate-limit scale, so 20 caught it only
@@ -51,9 +51,9 @@ const OPTS = { profile: PROFILE, ...(RATE === undefined ? {} : { rateLimits: Num
 const scaleOf = (seed: number) => (RATE === undefined ? rateScale(seed) : Number(RATE));
 
 /**
- * The excuses no schedule here has needed (Fable's fix3 sign-off): a refusal mined after a reorg put its post back late;
+ * The excuses no schedule here has needed (all found in review): a refusal mined after a reorg put its post back late;
  * a pair whose later payload's cancel lost the race; a bare sighting; a refusal excused only by a send its operator
- * held; and (Fable's follow-up look) a "cancel not sent" alarm owed by no one, the upkeep's send at that nonce having
+ * held; and a "cancel not sent" alarm owed by no one, the upkeep's send at that nonce having
  * been taken. Each is a tripwire, not an excuse: the first schedule that needs one fails, with its seed, and a person
  * judges that case before it is allowed.
  */

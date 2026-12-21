@@ -1,4 +1,4 @@
-// What the poster reads (SPEC §9, D19; Fable's round-2 F4): the batches of its own set's keys and the other set's,
+// What the poster reads (SPEC §9, Bound entries): the batches of its own set's keys and the other set's,
 // each key's through its own chain, and nobody else's. A batch of any other key settles nothing; a batch of either
 // set whose payload no source gives makes every batch filler only; a read below the block the points were read at is
 // an operator's lag, tried again, and at or past it a key with fewer batches than its point is a contradiction.

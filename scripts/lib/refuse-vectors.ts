@@ -1,5 +1,5 @@
-// vectors/refuse.json: the bytes of a signed Refuse (src/refuse.ts), PROVISIONAL until the sign-off. Every key is a
-// test key from a public label.
+// vectors/refuse.json: the bytes of a signed Refuse (src/refuse.ts), PROVISIONAL: may change before it freezes. Every
+// key is a test key from a public label.
 
 import { concat, encodeSignedRefuse, recoverRefuse, refuseText, signRefuse, toHex, type Bytes } from "../../src/index.ts";
 import { CTX, TEST_CHAIN_ID, TEST_POOL, testBytes32, testKey } from "./fixtures.ts";

@@ -55,7 +55,7 @@ export class TurnRule {
   // Private, so only this constructor makes a TurnRule: an object of the same shape is not one.
   readonly #checked = true;
 
-  /** No default for the margin: it is the operator's policy (decision D12 starts it at 30 s), set where it is used. */
+  /** No default for the margin: it is the operator's policy (SPEC §5.1 proposes 30 s), set where it is used. */
   constructor(windowSeconds: number, marginSeconds: number) {
     // Even, so both halves are the same whole number of seconds.
     if (!Number.isSafeInteger(windowSeconds) || windowSeconds <= 0 || windowSeconds % 2 !== 0) {

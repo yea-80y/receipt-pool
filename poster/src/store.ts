@@ -4,7 +4,7 @@
 // (hash and raw bytes, at its gas nonce) before it is simulated or sent: after a crash anywhere the same bytes go out
 // again or are cancelled, never different ones (SPEC §9, Sending). Final batches are taken in per poster key of the
 // two poster sets, each key's point with the finalised block it was read at, so a read below that block is known for
-// a lag and not taken for a contradiction (Fable's round-2 F4).
+// a lag and not taken for a contradiction.
 
 import { closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
@@ -150,7 +150,8 @@ export class Store {
   /**
    * Ids of every place of every final batch of either poster set: those exact bytes never go out again. A tag final
    * under other bytes blocks nothing: the reader keeps a tag awaited past an entry that fails, so the real one still
-   * counts. A batch of any other key is never taken in: a stranger's copy of a waiting entry settles nothing (D19).
+   * counts. A batch of any other key is never taken in: a stranger's copy of a waiting entry settles nothing (SPEC §9,
+   * Bound entries).
    */
   readonly finalIds = new Set<Hex>();
   /**

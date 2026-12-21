@@ -670,7 +670,7 @@ test("the notes a verdict carries: a list that is not final, a stale sync, the d
 });
 
 test("a chain that rewrote what the checkpoint showed is reported, also once the pass pins everything shown", () => {
-  // The review's case D1. At the checkpoint: one batch (count 1); version 0, and version 1 registered at count 1. The
+  // A case found in review. At the checkpoint: one batch (count 1); version 0, and version 1 registered at count 1. The
   // pass pins version 0 only, so the checkpoint holds two states: pinned (version 0) and shown (versions 0 and 1).
   const syncOf = (event: EventSnapshot, batches: PosterBatch[], atBlock: bigint): DoorSyncV2 => ({
     event,

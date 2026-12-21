@@ -422,7 +422,7 @@ test("property, no reorg: every main batch that lands in a window is in each sna
   assert.ok(counts.mainLanded > 1000 && counts.standbyLanded > 1000 && counts.stayedOut > 1000 && counts.tornActs > 0, JSON.stringify(counts));
 });
 
-// The reviewer's model of the turn rule (decision D12, the table under it), driving these functions. Block n is
+// A reviewer's model of the turn rule (SPEC §9, Turns), driving these functions. Block n is
 // timed T0 + floor(n / 5) (five blocks a second, as on Base). A post lands at a block an adversary picks after the
 // one it was sent on, and counts only while that block's time <= its deadline (Stream.sol). Up to three times a
 // run the head is replaced up to REORG_DEPTH blocks back, never below a block that was that far behind a head

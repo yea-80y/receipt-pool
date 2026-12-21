@@ -1,7 +1,7 @@
-// A signed Refuse as bytes (PROVISIONAL until the sign-off): what an organiser's device, a delegate with VOID or the
-// witness that signed a promise hands a door, by file or as a QR, so that doors and devices by different makers can
-// pass one to another. A refusal can only refuse; which signer counts is the door's rule (§7.7), judged at every
-// scan against the terms in force, never here.
+// A signed Refuse as bytes (PROVISIONAL: may change before it freezes): what an organiser's device, a delegate with
+// VOID or the witness that signed a promise hands a door, by file or as a QR, so that doors and devices by different
+// makers can pass one to another. A refusal can only refuse; which signer counts is the door's rule (§7.7), judged at
+// every scan against the terms in force, never here.
 //
 //   0        format = 0x52 (a signed Refuse; a ticket QR begins with its version, 1)
 //   1        version = 1

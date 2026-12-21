@@ -39,7 +39,7 @@
 //   - while a tick of a set runs, and from a tick of it that was cut to the next, no more than the deadline (and half
 //     a second: a cut tick here ends at once) passes between the starts of two runs of the clock's step;
 //   - a cut tick asks nothing of the chain and writes nothing to its journal from its cut to its end.
-// A control swaps one rule for the one the decisions rejected; each must fail the oracle (property.test.ts).
+// A control swaps one rule for a rejected alternative; each must fail the oracle (property.test.ts).
 // The runner lives here, out of the test glob, so one seed can be run again with a trace (`trace` below).
 
 import { mkdtempSync, rmSync } from "node:fs";
@@ -263,9 +263,9 @@ export interface Scene {
 }
 
 /**
- * The rule each control breaks: "latest-main", the main's right read at the latest block (Fable case 5);
- * "latest-both", both sets' (case 4); "no-gate", rule M's second deadline without its own batch read in the first
- * half (case 3); "stranger-settles", the main reading a stranger's key as the other set's, so its batches settle;
+ * The rule each control breaks: "latest-main", the main's right read at the latest block;
+ * "latest-both", both sets'; "no-gate", rule M's second deadline without its own batch read in the first
+ * half; "stranger-settles", the main reading a stranger's key as the other set's, so its batches settle;
  * "refill", a dead batch signed again with new filler (the frozen payload); "never-cancel", no cancel ever sent (no
  * refusal on chain); "free-when-spent", a key free once its nonces are spent although a cancelled Post can still land
  * (rule 3); "step0-once", the clock's step as it was before it sent its cancels again (each cancel sent once, at its
@@ -706,7 +706,7 @@ interface WalkSend {
 /**
  * A send of the tick that its operator held (hung): lost for its own key at that nonce and every nonce below it, as a
  * walk of cancels runs highest nonce first and stops at a send with no answer. Never for the tick's other keys: their
- * sends go at once and on their own, so a hung send on one costs another nothing (Fable's fix3 sign-off).
+ * sends go at once and on their own, so a hung send on one costs another nothing (found in review).
  */
 export function hungSend(record: TickRecord, tx: { key: number; nonce: number }): void {
   record.hung.set(tx.key, Math.max(record.hung.get(tx.key) ?? -1, tx.nonce));
@@ -1144,7 +1144,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
      * last send in a walk got no answer, naming that cancel's post (a later walk of the key always sends again, so the
      * last send says how the last walk ended), unless the upkeep's send of a cancel at that nonce was taken after it;
      * none for any other key. The post is found by the nonce, as an upkeep's re-price replaces the cancel journaled.
-     * F2 lived where the model hung sends and judged no alarm.
+     * A bug found in review lived where the model hung sends and judged no alarm.
      */
     const unalarmed = new Set<SetName>();
     const silentAlarms = (s: Side, index: number, walks: ReadonlyMap<number, WalkSend>, said: readonly string[]) => {
