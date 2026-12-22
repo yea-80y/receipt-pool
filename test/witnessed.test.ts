@@ -68,9 +68,9 @@ const drbg = (n: number): Bytes => {
 };
 
 /** One ticket as the device ordered it, and the witness's two signatures for `slot`. */
-function sale(slot: number, o: { paidBy?: Bytes; promiseBy?: Bytes; paid?: Partial<PaidMessage>; promise?: Partial<PromiseMessage>; expiresAt?: bigint } = {}) {
+function sale(slot: number, o: { ordered?: number; paidBy?: Bytes; promiseBy?: Bytes; paid?: Partial<PaidMessage>; promise?: Partial<PromiseMessage>; expiresAt?: bigint } = {}) {
   const x = hiddenKeyPair(drbg);
-  const sent = { eventKey: EK, tag: x.hidden, owner: A.owner, ref: keccakString(`ref/${slot}`), flags: 0 };
+  const sent = { eventKey: EK, classId: o.ordered ?? 1, tag: x.hidden, owner: A.owner, ref: keccakString(`ref/${slot}`), flags: 0 };
   const pm: PaidMessage = { eventKey: EK, slot, tag: sent.tag, flags: 0, owner: sent.owner, ref: sent.ref, ...o.paid };
   const qm: PromiseMessage = { eventKey: EK, slot, epoch: 0, owner: sent.owner, ref: sent.ref, expiresAt: o.expiresAt ?? 1_500n, ...o.promise };
   const paid = { message: pm, sig: signPaid(ctx, o.paidBy ?? K.w1, pm) };
@@ -133,11 +133,40 @@ test("a ticket no reader could count is refused before any signature is judged",
 test("the slot must be in a class of the terms that takes hidden claims", () => {
   assert.equal(reason(check(sale(45))), "no-class");
   assert.equal(reason(check(sale(N + 5))), "no-class");
-  assert.equal(reason(check(sale(33, { paidBy: K.w2 }))), "not-hidden-claim");
+  assert.equal(reason(check(sale(33, { ordered: 2, paidBy: K.w2 }))), "not-hidden-claim");
   // A slot past uint32 cannot be signed at all; the check refuses it before it judges any signature.
   const s = sale(5);
   const huge = { ...s, paid: { ...s.paid, message: { ...s.paid.message, slot: 2 ** 32 } } };
   assert.equal(reason(check(huge)), "no-class");
+});
+
+test("the slot must be of the class ordered: a witness that sells two classes cannot answer one with the other", () => {
+  // One witness for both of two hidden-claim classes: 1 (slots 0-29) and 3 (40-49).
+  const t = terms({
+    classes: [...terms().classes, { id: 3, moveMode: MOVE_MODE.GIFT, maxMoves: 3, payMode: PAY_MODE.HIDDEN_CLAIM, firstSlot: 40, slotCount: 10 }],
+    witnesses: [{ key: A.w1, notAfter: 2_000n, firstSlot: 0, slotCount: 50 }],
+  });
+  assert.equal(reason(check(sale(5, { ordered: 1 }), NOW, t)), "ok");
+  assert.equal(reason(check(sale(45, { ordered: 3 }), NOW, t)), "ok");
+  assert.equal(reason(check(sale(5, { ordered: 3 }), NOW, t)), "wrong-class");
+  assert.equal(reason(check(sale(45, { ordered: 1 }), NOW, t)), "wrong-class");
+  // The classes' edges, and an order for a class the terms do not have.
+  assert.equal(reason(check(sale(29, { ordered: 1 }), NOW, t)), "ok");
+  assert.equal(reason(check(sale(40, { ordered: 1 }), NOW, t)), "wrong-class");
+  assert.equal(reason(check(sale(5, { ordered: 9 }), NOW, t)), "wrong-class");
+  // An order that names no class (a caller in plain JavaScript) never passes.
+  const s = sale(5);
+  const { classId: _, ...unnamed } = s.sent;
+  assert.equal(reason(checkWitnessed(ctx, t, s.paid, s.promise, { sent: unnamed as never, now: NOW })), "wrong-class");
+});
+
+test("a promise whose expiresAt is no uint64 is refused, never thrown", () => {
+  const s = sale(5);
+  for (const expiresAt of [2n ** 64n, -1n, 1_500 as never]) {
+    const promise = { ...s.promise, message: { ...s.promise.message, expiresAt } };
+    assert.equal(reason(checkWitnessed(ctx, terms(), s.paid, promise, { sent: s.sent, now: NOW })), "promise-mismatch", String(expiresAt));
+  }
+  assert.equal(reason(check(sale(5, { expiresAt: 2n ** 64n - 1n }))), "ok", "the largest uint64");
 });
 
 test("the Paid signer must be a witness listed for that slot, in its time; never a stranger, never the issuer key here", () => {

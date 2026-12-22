@@ -4,7 +4,7 @@
 // to the terms in force:
 //   - the `Paid` names the ticket the device ordered (event, hidden tag, owner, ref, flags), and that ticket is one a
 //     reader can count (owner neither zero nor RETURN, ref not zero, no reserved flag bit);
-//   - its slot is in a class of the terms with pay mode 1 (hidden claims);
+//   - its slot is in the class the device ordered, a class of the terms with pay mode 1 (hidden claims);
 //   - it recovers to a witness listed for that slot, its range holding the slot, at a time no later than its notAfter;
 //   - the promise names the same event, slot, owner and ref at epoch 0, recovers to a witness listed for the slot in
 //     its time, and has not run out.
@@ -12,7 +12,11 @@
 // a sale the organiser makes itself is not this check's.
 //
 // The device's clock, not the chain's, decides "in time" here; the reader later judges the claim by its batch's time,
-// so a claim must land in a batch timed no later than `postBy`.
+// so a claim must land in a batch timed no later than `postBy`. That holds while these terms are in force: an update
+// that removes the witness ends it sooner.
+//
+// One ticket is checked at a time. What only the whole order shows is the caller's: two answers that name one slot
+// are one ticket, so the device refuses an order whose answers repeat a slot.
 
 import { equal, isZero, type Bytes } from "./bytes.ts";
 import { RETURN_ADDRESS } from "./domains.ts";
@@ -34,6 +38,8 @@ export interface SignedPromise {
 /** One ticket as the device sent it with its order. */
 export interface OrderedTicket {
   eventKey: Bytes;
+  /** The class ordered: a `Paid` names a slot and no class, so only this ties the slot to what the buyer chose. */
+  classId: number;
   /** The hidden tag of the device's fresh key for this ticket. */
   tag: Bytes;
   owner: Bytes;
@@ -46,11 +52,12 @@ export interface OrderedTicket {
  * bad-ticket             the ticket as sent is one no reader counts (owner zero or RETURN, ref zero, a reserved flag)
  * paid-mismatch          the Paid names another event, tag, owner, ref or flags than the device sent
  * no-class               its slot is in no class of the terms (or is no uint32)
+ * wrong-class            its slot is in another class than the device ordered
  * not-hidden-claim       the slot's class does not take hidden claims (pay mode 1)
  * paid-signature         the Paid signature breaks the signature rule (§4.10)
  * not-a-witness          the Paid signer is no witness listed for the slot in the terms, or its notAfter has passed
- * promise-mismatch       the promise names another event, slot, owner or ref, or an epoch other than 0
- * promise-signature      the promise signature breaks the signature rule
+ * promise-mismatch       the promise names another event, slot, owner or ref, an epoch other than 0, or a time that is no uint64
+ * promise-signature     the promise signature breaks the signature rule
  * promise-not-a-witness  the promise signer is no witness listed for the slot, or its notAfter has passed
  * promise-expired        the device clock is past the promise's expiresAt
  */
@@ -58,6 +65,7 @@ export type WitnessedRefusal =
   | "bad-ticket"
   | "paid-mismatch"
   | "no-class"
+  | "wrong-class"
   | "not-hidden-claim"
   | "paid-signature"
   | "not-a-witness"
@@ -89,6 +97,7 @@ function witnessUntil(terms: TermsV2, signer: Bytes, slot: number, now: bigint):
 }
 
 const isUint32 = (n: number) => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
+const isUint64 = (n: bigint) => typeof n === "bigint" && n >= 0n && n < 1n << 64n;
 
 /**
  * Checks a witness's `Paid` and `Promise` for one ticket of an order against the VALID terms in force, at the device
@@ -123,6 +132,7 @@ export function checkWitnessed(
   const slot = p.slot;
   const cls = isUint32(slot) ? terms.classes.find((c) => c.firstSlot <= slot && slot < c.firstSlot + c.slotCount) : undefined;
   if (!cls) return no("no-class");
+  if (cls.id !== sent.classId) return no("wrong-class");
   if (cls.payMode !== PAY_MODE.HIDDEN_CLAIM) return no("not-hidden-claim");
   const signer = recoverPaid(ctx, p, paid.sig);
   if (!signer) return no("paid-signature");
@@ -130,7 +140,7 @@ export function checkWitnessed(
   if (postBy === null) return no("not-a-witness");
 
   const q = promise.message;
-  if (!equal(q.eventKey, sent.eventKey) || q.slot !== slot || q.epoch !== 0 || !equal(q.owner, sent.owner) || !equal(q.ref, sent.ref)) {
+  if (!equal(q.eventKey, sent.eventKey) || q.slot !== slot || q.epoch !== 0 || !equal(q.owner, sent.owner) || !equal(q.ref, sent.ref) || !isUint64(q.expiresAt)) {
     return no("promise-mismatch");
   }
   const promiser = recoverPromise(ctx, q, promise.sig);
