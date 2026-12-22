@@ -137,8 +137,8 @@ export type SyncFailure =
    * carries no block, so this is also what an honest operator lagging below the block the point was read at gives
    * (the sync reads at the lower of the two operators' blocks): the same point carries on once both are past it.
    * Such a caller should try again before treating it as a contradiction. syncDoorV2 compares its checkpoint's block
-   * first, and syncStream and syncPosters the block given as `fromBlock`: each answers a lag with "behind-checkpoint"
-   * instead, so from them this is a contradiction.
+   * first, syncStream and syncPosters the block given as `fromBlock`, and every read that takes `notBelow` that block:
+   * each answers a lag with "behind-checkpoint" instead, so from them this is a contradiction.
    */
   | "head-below-checkpoint"
   /** No source gave records that continue from the starting pair to the head. */

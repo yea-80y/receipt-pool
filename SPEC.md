@@ -4,7 +4,8 @@ Status: draft, pre-release, not audited. This text specifies terms schema 2. Sch
 schema 2 reader reads a schema 1 version as unsupported (§4.15); its text is in this repository's history
 (`git show ad6cb68:SPEC.md`). The formats (§4), the contracts (§5) and the reader rule (§6) are firm in shape.
 Numbers marked (P) are proposed and freeze with the test vectors in this repository; the contracts freeze at their
-first deployment (immutable, no admin). The seat book (§5.4) is a DRAFT: specified as built, it freezes after review.
+first deployment to a main network (immutable, no admin); one on a test chain may still be replaced by another build.
+The seat book (§5.4) is a DRAFT: specified as built, it freezes after review.
 Sections marked *informative* describe practice; the rest is normative. Practice marked *(not yet built)* has no
 implementation in this repository.
 
@@ -1005,6 +1006,10 @@ their fold to the head of sales (§5.4). The device reads, fetches what each rea
 book in needSeatBook) and reads again, until neither read names anything. Batches below the event's start are never
 fetched for it. Two RPC operators agreeing is never enough to add or remove a signer (§7.4).
 
+**A device never replaces its view by one read at a lower block.** A finalised block that both operators show can be
+below one they showed before (their backends lag by different amounts); a read there is true but older, and shows a
+ticket voided or moved since as it was. The device keeps the view it has and syncs again later.
+
 ### 7.3 What a read says of one slot
 
 In this order:
@@ -1114,8 +1119,8 @@ e is that promise's epoch. A refusal by a witness therefore counts only through 
 ticket that is already owned on chain, the refusal must come from the issuer key or a delegate with VOID.
 
 **A refusal as bytes** (PROVISIONAL), for a file or a QR (base45 text, as a ticket): 106 bytes = `0x52 || version 1 ||
-eventKey (32) || slot (uint32) || epoch (uint32) || the compact Refuse signature (64)`, integers big-endian. A decoder refuses another
-length, format or version; whether the signer counts is judged at each scan as above. Vectors: `refuse.json`.
+eventKey (32) || slot (uint32) || epoch (uint32) || the compact Refuse signature (64)`, integers big-endian. A decoder
+refuses another length, format or version; whether the signer counts is judged at each scan as above. Vectors: `refuse.json`.
 
 The scanner should be installable, work with no network, and have its build pinned by hash.
 
@@ -1148,10 +1153,10 @@ neither state (the organiser accepted part of it), or the reader finds the file 
 the start and the sync says why. A contradiction fails the sync ("checkpoint contradicted"): shown, never silently
 replaced. A finalised block of the sync below the file's atBlock is an operator lagging, not a contradiction: the
 sync fails before anything else is read ("behind checkpoint"), and the device keeps its view and its file and syncs
-again later. **A device never replaces its view by one read at a lower block**, whether or not it has a file: the
-view in use can be newer than the file kept, and an older read shows a voided or moved ticket as it was. It hands the
-sync the block of the view in use (`notBelow`), which fails the same way. Each key's records are fetched from its head in the file, the sales from the head of sales in the file when
-the book is the state's; a head below the file's fails the sync ("head below checkpoint"), and records or sales that
+again later. The file does not guard the view in use, which can be newer than it (§7.2): the device hands the sync
+that view's block (`notBelow`), and a lower one fails the same way; `DoorV2` refuses an older view when it is set.
+Each key's records are fetched from its head in the file, the sales from the head of sales in the file when the book
+is the state's; a head below the file's fails the sync ("head below checkpoint"), and records or sales that
 do not fold from the file's point to the chain's head fail it ("own records do not reach head", "sales not proven").
 
 **Bytes.** Integers are unsigned big-endian: u8, u32, u64; chainId 32 bytes. `maybe X` is one byte 0 (none) or 1 then
@@ -1482,7 +1487,7 @@ Limits, for technical readers:
 | A sequencer leaves a post out | The poster sends it through the base layer with a deadline far enough ahead for a deposit's delay, and sends nothing else under that key meanwhile, or its seq goes stale |
 | Copied tag with a different body | Fails the mac, the iv or the signature; ignored |
 | The witness's operator gone for good | Sold tickets still enter: QR with promise + a lead device with the claim secret + a scanner installed in advance + any two RPCs. No new sales through that witness |
-| An RPC gives false answers | Signers come only from what the pass pins or the organiser accepted on the lead device. ONE operator alone holds the view back: the sync reads at the lower of the two finalised blocks (§7.2), so an operator that lags, or names an older finalised block, hides every batch and sale since. The door then answers from that older block, never "cannot confirm" for it: a ticket moved or voided since admits its old holder (a stale admit), its new holder reads "another owner" and a ticket claimed since "no ticket" (a promise in the code still admits, §7.6). Only the notes flag it: "cannot confirm this is current" once the block is more than 30 minutes from the device clock, and "list not final" before transferCutoff (§7.5). Two operators together can also show a false change or a false cancel: a false change can only make the door answer "cannot confirm" or "event changed" (unpinned data never admits, §7.4), a false cancel "event cancelled" |
+| An RPC gives false answers | Signers come only from what the pass pins or the organiser accepted on the lead device. ONE operator alone holds the view back: the sync reads at the lower of the two finalised blocks (§7.2), so an operator that lags, or names an older finalised block, hides every batch and sale since. A door that has read a later block keeps that view (§7.2). One that has not (its first sync, or an operator that stays behind) answers from the older block, never "cannot confirm" for it: a ticket moved or voided since admits its old holder (a stale admit), its new holder reads "another owner" and a ticket claimed since "no ticket" (a promise in the code still admits, §7.6). Only the notes flag it: "cannot confirm this is current" once the block is more than 30 minutes from the device clock, and "list not final" before transferCutoff (§7.5). Two operators together can also show a false change or a false cancel: a false change can only make the door answer "cannot confirm" or "event changed" (unpinned data never admits, §7.4), a false cancel "event cancelled" |
 | A refund while nothing can be posted | A signed refusal reaches the door by any channel |
 | A copied door code | Admits once; the real holder then reads "already in". With live codes required, a copy works for at most twice the tolerance |
 | Nodes stop serving old blocks | The Swarm mirror and the record pages, checked against stored roots and fingerprints |

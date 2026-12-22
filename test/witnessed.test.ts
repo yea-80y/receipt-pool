@@ -134,6 +134,8 @@ test("the slot must be in a class of the terms that takes hidden claims", () => 
   assert.equal(reason(check(sale(45))), "no-class");
   assert.equal(reason(check(sale(N + 5))), "no-class");
   assert.equal(reason(check(sale(33, { ordered: 2, paidBy: K.w2 }))), "not-hidden-claim");
+  // Not the class ordered either: the class is said first.
+  assert.equal(reason(check(sale(33, { ordered: 1, paidBy: K.w2 }))), "wrong-class");
   // A slot past uint32 cannot be signed at all; the check refuses it before it judges any signature.
   const s = sale(5);
   const huge = { ...s, paid: { ...s.paid, message: { ...s.paid.message, slot: 2 ** 32 } } };

@@ -295,6 +295,23 @@ test("checkpoints: resume from (count, acc); a wrong acc is loud; the accept rul
   assert.match(r5.restarted ?? "", /checkpoint does not match/);
   assert.equal(r5.sync.from.count, 0);
   assert.deepEqual(strip(r5.view.read), strip(r4.view.read));
+  // `notBelow` holds on a resumed read, on a read from a starting pair, and on the read from the start that follows a
+  // checkpoint that no longer fits: here the operator steps back a block after its first answer.
+  const notBelow = r5.sync.block.number;
+  const steppingBack = (after: number) => {
+    let asked = 0;
+    return lying(a.url, async (req, res: any, inner) => {
+      if (req.method !== "eth_getBlockByNumber" || req.params[0] !== "finalized" || ++asked <= after) return res;
+      const params = ["0x" + (BigInt(res.number) - 1n).toString(16), false];
+      return ((await inner.send([{ jsonrpc: "2.0", id: 0, method: "eth_getBlockByNumber", params }])) as Res[])[0]!.result;
+    });
+  };
+  await expectFailure(syncDoor(ops(steppingBack(0)), pinsNew, sc.openings, now, accepted, { notBelow }), "behind-checkpoint");
+  await expectFailure(syncDoor(ops(steppingBack(1)), pinsNew, sc.openings, now, r3.checkpoint, { notBelow }), "behind-checkpoint");
+  assert.notEqual((await syncDoor(ops(steppingBack(1)), pinsNew, sc.openings, now, r3.checkpoint)).restarted, null, "without it, the older block is read");
+  const target = { chainId: TEST_CHAIN_ID, stream: TEST_POOL, registry: TEST_REGISTRY, eventKey: sc.eventKey, account: K.account.addr };
+  const from = { count: accepted.pinned.count, acc: accepted.acc };
+  await expectFailure(syncEvent(ops(steppingBack(0)), target, now, { from, notBelow }), "behind-checkpoint");
   // Accepting only the terms, not the key: also a read from the start.
   const partial = { ...pinsNew, keys: pinsOld.keys };
   const r6 = await syncDoor(ops(), partial, sc.openings, now, accepted);

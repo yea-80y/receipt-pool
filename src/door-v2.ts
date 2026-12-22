@@ -106,6 +106,8 @@ export interface DoorViewV2 extends DoorSide {
    */
   snapshot: DoorSide;
   cancelled: boolean;
+  /** The block it was read at. What a sync that is to replace it takes as `notBelow`. */
+  atBlock: bigint;
   syncTime: bigint;
   deviceTimeAtSync: bigint;
   latestBlockTime: bigint | null;
@@ -273,6 +275,7 @@ export function buildDoorViewV2(pins: DoorPins, sync: DoorSyncV2, claimSecret: B
     hidden,
     snapshot,
     cancelled: ev.cancelled,
+    atBlock: sync.atBlock,
     syncTime: sync.syncTime,
     deviceTimeAtSync: sync.deviceTimeAtSync,
     latestBlockTime: sync.latestBlockTime,
@@ -544,19 +547,22 @@ const copyOf = (a: AdmissionV2): AdmissionV2 => ({ eventKey: a.eventKey.slice(),
  * the last of `admissions()`) before it shows the verdict. A reopened door is given its stored admissions back.
  *
  * What the app around it keeps to:
- * - One `DoorV2` an event on a device, for as long as the door is open. A sync sets `view` on it. A second one built
- *   from the store while a write is pending does not know that slot is taken, and admits the same ticket again; so
- *   does one in another tab.
+ * - One `DoorV2` an event on a device, for as long as the door is open. A sync sets `view` on it, which refuses a view
+ *   read at an earlier block (a ticket voided since would be good again) or of another event. A second one built from
+ *   the store while a write is pending does not know that slot is taken, and admits the same ticket again; so does
+ *   one in another tab.
  * - Refusals are the app's to keep: a door is handed them at every scan and holds none. The app stores a refusal
  *   before it says it has it, and reads them back with the admissions before its first scan.
  */
 export class DoorV2 {
   private admitted = new Map<number, AdmissionV2>();
+  private current: DoorViewV2;
   constructor(
-    public view: DoorViewV2,
+    view: DoorViewV2,
     public policy: DoorPolicy = DEFAULT_DOOR_POLICY,
     admitted: Iterable<AdmissionV2> = [],
   ) {
+    this.current = view;
     for (const a of admitted) {
       if (
         !(a.eventKey instanceof Uint8Array) ||
@@ -572,6 +578,20 @@ export class DoorV2 {
       }
       if (!this.admitted.has(a.slot)) this.admitted.set(a.slot, copyOf(a));
     }
+  }
+
+  get view(): DoorViewV2 {
+    return this.current;
+  }
+
+  /** Throws, and keeps the view it has, for one of another event or read at an earlier block. */
+  set view(next: DoorViewV2) {
+    const [a, b] = [this.current.pins, next.pins];
+    if (a.chainId !== b.chainId || !equal(a.pool, b.pool) || !equal(a.eventKey, b.eventKey)) throw new Error("the view is of another event");
+    if (next.atBlock < this.current.atBlock) {
+      throw new Error(`the view was read at block ${next.atBlock}, before block ${this.current.atBlock} of the view in use`);
+    }
+    this.current = next;
   }
 
   /** Every admission, in the order made (those given back first), as fresh records. */

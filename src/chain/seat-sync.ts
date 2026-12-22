@@ -286,6 +286,8 @@ async function salesAt(
 /**
  * Reads one event's sales in a seat book at one finalised block both operators show: the head from both, the sales
  * from `from` (a head already proven this way, or the start) to it from one source at a time, proven by their fold.
+ * A caller that already holds a list passes the block it was read at as `notBelow`: a list read from the start at an
+ * earlier block is true and shorter.
  */
 export async function syncSeatSales(
   ops: [Operator, Operator],
@@ -391,9 +393,9 @@ const posterBatch = (b: StreamBatchRecord): PosterBatch => ({
  * below its block, the sync throws "behind-checkpoint" before reading anything else: no alarm, the caller keeps its
  * view and its checkpoint and tries again later.
  *
- * A door that has a view passes that view's block as `notBelow` (a result's `block.number`; for a view rebuilt from a
- * door file, the checkpoint's `pinned.atBlock`). The checkpoint alone does not guard it: a view can be newer than the
- * checkpoint kept, or have none.
+ * A door that has a view passes that view's block as `notBelow` (`view.atBlock`), and an older read ends before it
+ * asks for more; without it `DoorV2` still refuses the older view when it is set. The checkpoint alone guards neither:
+ * a view can be newer than the checkpoint kept, or have none.
  */
 export async function syncDoorV2(
   ops: [Operator, Operator],

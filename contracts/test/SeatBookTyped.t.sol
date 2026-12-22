@@ -4,7 +4,7 @@ pragma solidity 0.8.33;
 import {SeatBook} from "../src/SeatBook.sol";
 import {SeatBookKit} from "./SeatBookKit.sol";
 
-/// The witnesses' messages as EIP-712 typed data:SeatPass and SeatPaid in the book's own domain
+/// The witnesses' messages as EIP-712 typed data: SeatPass and SeatPaid in the book's own domain
 /// {"Receipt Pool", "1", chainId, the book}, the separator built from block.chainid at each call. The buyer's P-256
 /// messages are unchanged and tested in SeatBook.t.sol. Run with FOUNDRY_PROFILE=osaka.
 contract SeatBookTypedTest is SeatBookKit {

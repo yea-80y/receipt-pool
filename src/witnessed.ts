@@ -56,8 +56,9 @@ export interface OrderedTicket {
  * not-hidden-claim       the slot's class does not take hidden claims (pay mode 1)
  * paid-signature         the Paid signature breaks the signature rule (§4.10)
  * not-a-witness          the Paid signer is no witness listed for the slot in the terms, or its notAfter has passed
- * promise-mismatch       the promise names another event, slot, owner or ref, an epoch other than 0, or a time that is no uint64
- * promise-signature     the promise signature breaks the signature rule
+ * promise-mismatch       the promise names another event, slot, owner or ref, an epoch other than 0, or a time that is
+ *                        no uint64
+ * promise-signature      the promise signature breaks the signature rule
  * promise-not-a-witness  the promise signer is no witness listed for the slot, or its notAfter has passed
  * promise-expired        the device clock is past the promise's expiresAt
  */

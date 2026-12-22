@@ -767,12 +767,37 @@ test("a door's admissions come out as records and go back in: a reopened door re
     "another reason": { ...good, reason: "refused" },
     "a time that is a number": { ...good, at: 1 },
     "another event's": { ...good, eventKey: keccakString("last week's event") },
+    "another event's, by its last byte": { ...good, eventKey: EK.map((x, i) => (i === 31 ? x ^ 1 : x)) },
     "no event named": { slot: 1, at: 1n, reason: "on-chain" },
     "an event key as text": { ...good, eventKey: "0x00" },
   };
   for (const [name, bad] of Object.entries(bads)) {
     assert.throws(() => new DoorV2(view, undefined, [bad as never]), /not an admission of this event/, name);
   }
+});
+
+test("a door takes no view older than the one it has, and none of another event", () => {
+  const c = claim(7, A.a);
+  const older = viewOf({ batches: [batch(0, A.poster, [c.entry])] });
+  const newer = viewOf({ batches: [batch(0, A.poster, [c.entry])], sync: { atBlock: 10_001n } });
+  assert.deepEqual([older.atBlock, newer.atBlock], [10_000n, 10_001n]);
+  const door = new DoorV2(older);
+  door.view = newer;
+  assert.equal(door.view, newer);
+  // Read again at the same block (new pins, say): taken.
+  const same = viewOf({ batches: [batch(0, A.poster, [c.entry])], sync: { atBlock: 10_001n } });
+  door.view = same;
+  assert.throws(() => (door.view = older), /read at block 10000, before block 10001/);
+  assert.equal(door.view, same, "the door keeps the view it had");
+  assert.equal(door.scan(qr(7, K.a), NOW).result, "admit");
+
+  // Another event's, on any of the three things that name one; the block does not excuse it.
+  const other = (pins: object): DoorViewV2 => ({ ...newer, atBlock: 20_000n, pins: { ...newer.pins, ...pins } });
+  const lastByte = (b: Uint8Array) => b.map((x, i) => (i === b.length - 1 ? x ^ 1 : x));
+  for (const pins of [{ eventKey: lastByte(EK) }, { pool: lastByte(newer.pins.pool) }, { chainId: newer.pins.chainId + 1n }]) {
+    assert.throws(() => (door.view = other(pins)), /another event/);
+  }
+  assert.equal(door.view, same);
 });
 
 test("a door's refusals are its app's to keep: left out after a reopening, a refused ticket is green again", () => {
