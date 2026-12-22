@@ -28,3 +28,11 @@ runs = 512
 evm_version = "osaka"
 out = "out-osaka"
 cache_path = "cache-osaka"
+
+# FOR MEASURING ONLY: the osaka build with every top-level call a transaction of its own, so SeatBookGas.t.sol prints
+# what a sender pays.
+[profile.gas]
+evm_version = "osaka"
+out = "out-osaka"
+cache_path = "cache-osaka"
+isolate = true

@@ -97,6 +97,13 @@ contract DeployTest is Test {
         _assertAllFour();
     }
 
+    function test_aChainWithoutTheFactory_isRefusedByName() public {
+        vm.etch(CREATE2_FACTORY, bytes(""));
+        (bool ok, bytes memory ret) = _run();
+        assertFalse(ok, "run must refuse");
+        assertEq(ret, abi.encodeWithSignature("Error(string)", "this chain has no CREATE2 factory at 0x4e59b44847b379578588920cA78FbF26c0B4956C"));
+    }
+
     /// Another build of the stream at its address (here one byte changed, the length the same): refused.
     function test_otherCodeAtTheStream_refusesBeforeSending() public {
         bytes memory c = _streamRuntime();

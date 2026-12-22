@@ -11,7 +11,8 @@ import {SeatBook} from "../src/SeatBook.sol";
 /// the pinned build and the salt: the same on every chain that has the factory. No constructor takes an owner.
 /// Only what is missing is sent. An address that already holds the build's runtime code is skipped; any other code at
 /// any of the four addresses refuses the whole run before anything is sent, since CREATE2 cannot replace it and a pool
-/// wired to other code is not this build.
+/// wired to other code is not this build. The checks after the sends run in forge's simulation, so the check of the
+/// chain itself is a second run: it must find all four already there and send nothing.
 contract Deploy is Script {
     bytes32 public constant SALT = keccak256("receipt-pool/v1");
 
@@ -45,6 +46,9 @@ contract Deploy is Script {
             if (at[i].code.length == 0) missing[i] = true;
             else if (keccak256(at[i].code) != want[i]) revert(string.concat(names[i], ": the code at its address is not the pinned build's"));
         }
+        if (missing[0] || missing[1] || missing[2] || missing[3]) {
+            require(CREATE2_FACTORY.code.length != 0, "this chain has no CREATE2 factory at 0x4e59b44847b379578588920cA78FbF26c0B4956C");
+        }
         for (uint256 i; i < 4; i++) {
             if (!missing[i]) {
                 console.log(names[i], "already there, skipped:", at[i]);
@@ -54,7 +58,8 @@ contract Deploy is Script {
             (bool ok, bytes memory ret) = CREATE2_FACTORY.call(abi.encodePacked(SALT, init[i]));
             vm.stopBroadcast();
             require(ok && ret.length == 20 && address(bytes20(ret)) == at[i], string.concat(names[i], ": the factory did not deploy it"));
-            console.log(names[i], "deployed:", at[i]);
+            // Printed by forge's simulation, before anything is sent, and in a run without --broadcast too.
+            console.log(names[i], "missing, to deploy:", at[i]);
         }
         for (uint256 i; i < 4; i++) require(keccak256(at[i].code) == want[i], string.concat(names[i], ": code after the run is not the build's"));
         (s, r, k, b) = (Stream(at[0]), Registry(at[1]), KeyStore(at[2]), SeatBook(at[3]));

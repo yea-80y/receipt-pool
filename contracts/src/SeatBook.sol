@@ -7,7 +7,7 @@ pragma solidity 0.8.33;
 /// event's witness for the buyer's fresh key, and that key must sign what it asks for. So nothing is recorded without
 /// the witness's say, a refused call leaves no trace, and anyone can simulate a call to learn its fate before paying.
 /// The witness signs for a key it can see, so it knows which seat a buyer took; it cannot move, take or resell one.
-/// Every witness signature carries the time it stops working, so an old one cannot wake up later (review 12-10, F1).
+/// Every witness signature carries the time it stops working, so an old one cannot wake up later.
 /// No platform admin and no upgrade. An event's sizes are fixed at registration. Its CONTROLLER (the organiser's own
 /// account, named at registration) has two powers over its own event and no other: to close sales at once, and to
 /// replace the two witnesses after a notice period nobody can shorten. Neither touches a sold seat or a live

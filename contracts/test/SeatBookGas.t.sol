@@ -6,15 +6,24 @@ import {SeatBook} from "../src/SeatBook.sol";
 import {SeatBookKit} from "./SeatBookKit.sol";
 
 /// MEASURES GAS, asserts nothing about the contract's rules except a loose ceiling. One line a measurement, read with
-/// `FOUNDRY_PROFILE=osaka forge test --match-path test/SeatBookGas.t.sol -vv` (lines start with GAS).
-/// The number is `vm.lastCallGas().gasTotalUsed` of the call into the book: the gas the book's own frame used, with
-/// every account and storage slot COLD (`vm.cool(book)` before the call, as the first touch in a transaction is). It
-/// leaves out the 21,000 every transaction pays and the data cost of the calldata. The calldata bytes are printed.
+/// `npm run contracts:gas` (FOUNDRY_PROFILE=gas; lines start with GAS).
+/// A call that changes the book is a transaction of its own (the profile's `isolate`), and its number is what the
+/// sender pays: the 21,000 and the calldata included. Without `isolate` a whole test is one transaction, and a slot an
+/// earlier call wrote is priced as already written (100 for a write that costs 2,900 in a new transaction): a buy
+/// after its reservation then reads low by about 2,800 x (seats + 2), and `vm.cool` does not change that. So under any
+/// other profile these tests are skipped, and say so.
+/// Checked against Base Sepolia receipts of 2026-12 (buy after reserving, not the event's first sale): 1, 2 and 4
+/// seats used 72,575, 88,883 and 121,433 gas there, as here; a signature with more or fewer zero bytes moves a row by
+/// 12 gas a byte. The P-256 check is priced by the EVM it runs on: 6,900 here and there (EIP-7951); a chain with
+/// RIP-7212's price pays 3,450.
+/// The rows of the views are the call alone, storage cold: a view is asked by eth_call and pays nothing.
 contract SeatBookGasTest is SeatBookKit {
     bytes32 internal ev;
-    uint256 internal constant A = 7001;
 
     function setUp() public {
+        if (keccak256(bytes(vm.envOr("FOUNDRY_PROFILE", string("default")))) != keccak256("gas")) {
+            vm.skip(true, "gas is measured a transaction at a time: run npm run contracts:gas (FOUNDRY_PROFILE=gas)");
+        }
         _kitSetUp();
         ev = _register(bytes32("gas"), 1000, WINDOW, NOTICE, 255);
     }
@@ -29,7 +38,6 @@ contract SeatBookGasTest is SeatBookKit {
     }
 
     function test_gas_register() public {
-        vm.cool(address(book));
         book.register(bytes32("another"), vm.addr(PAY), vm.addr(PASS), ORGANISER, 1000, WINDOW, NOTICE, 255);
         _row("register", _used(), abi.encodeCall(SeatBook.register, (bytes32("another"), vm.addr(PAY), vm.addr(PASS), ORGANISER, 1000, WINDOW, NOTICE, 255)).length);
     }
@@ -37,7 +45,6 @@ contract SeatBookGasTest is SeatBookKit {
     function _reserveRow(uint256 n, uint256 pk, bytes32 e) internal {
         uint32[] memory seats = _run(uint32(pk % 100) * 8, n);
         (SeatBook.Key memory k, bytes[] memory passes) = _reservation(e, pk, seats, PASS);
-        vm.cool(address(book));
         book.reserve(e, seats, k, passes, FAR);
         _row(string.concat("reserve ", vm.toString(n), " seat(s)"), _used(), abi.encodeCall(SeatBook.reserve, (e, seats, k, passes, FAR)).length);
     }
@@ -53,7 +60,6 @@ contract SeatBookGasTest is SeatBookKit {
         SeatBook.Purchase memory p = _purchase(e, pk, seats, PAY);
         SeatBook.Key memory k = _buyKey(e, pk, p);
         (uint48 before,) = book.headOf(e);
-        vm.cool(address(book));
         book.buy(e, p, k);
         _row(
             string.concat("buy ", vm.toString(n), " seat(s), ", reserved ? "after reserving" : "no reservation", ", event had ", vm.toString(before), " sales"),
@@ -92,23 +98,18 @@ contract SeatBookGasTest is SeatBookKit {
 
     function test_gas_the_controller_calls() public {
         vm.startPrank(ORGANISER);
-        vm.cool(address(book));
         book.closeSales(ev);
         _row("closeSales", _used(), abi.encodeCall(SeatBook.closeSales, (ev)).length);
-        vm.cool(address(book));
         book.proposeWitnesses(ev, vm.addr(PAY2), vm.addr(PASS2));
         _row("proposeWitnesses (no proposal before)", _used(), abi.encodeCall(SeatBook.proposeWitnesses, (ev, vm.addr(PAY2), vm.addr(PASS2))).length);
-        vm.cool(address(book));
         book.proposeWitnesses(ev, vm.addr(PAY3), vm.addr(PASS3));
         _row("proposeWitnesses (replacing a proposal)", _used(), 0);
         vm.stopPrank();
         vm.warp(block.timestamp + NOTICE);
-        vm.cool(address(book));
         book.replaceWitnesses(ev);
         _row("replaceWitnesses", _used(), abi.encodeCall(SeatBook.replaceWitnesses, (ev)).length);
         vm.startPrank(ORGANISER);
         book.proposeWitnesses(ev, vm.addr(PAY), vm.addr(PASS));
-        vm.cool(address(book));
         book.withdrawProposal(ev);
         _row("withdrawProposal", _used(), 0);
         vm.stopPrank();
@@ -145,18 +146,15 @@ contract SeatBookGasTest is SeatBookKit {
         _row("one P-256 check, lastCallGas of the same call", _used(), 0);
     }
 
-    /// The two methods side by side for one buy, so the table's method is checked against a second one.
-    function test_gas_methods_agree_for_a_buy_of_one() public {
-        SeatBook.Purchase memory p = _purchase(ev, 7800, _s(1), PAY);
-        SeatBook.Key memory k = _buyKey(ev, 7800, p);
-        vm.cool(address(book));
-        uint256 before = gasleft();
+    /// The rows are whole transactions: a buy straight after its reservation costs what one costs on a chain, where the
+    /// reservation was an earlier transaction. Measured inside one transaction it would read about 36,000.
+    function test_gas_a_buy_after_its_reservation_is_priced_as_its_own_transaction() public {
+        _buyRow(1, 7800, ev, false, 900);
+        uint32[] memory seats = _run(800, 1);
+        _reserve(ev, 7801, seats);
+        SeatBook.Purchase memory p = _purchase(ev, 7801, seats, PAY);
+        SeatBook.Key memory k = _buyKey(ev, 7801, p);
         book.buy(ev, p, k);
-        uint256 spent = before - gasleft();
-        uint256 used = _used();
-        _row("buy 1 seat via gasleft difference", spent, 0);
-        _row("buy 1 seat via lastCallGas", used, 0);
-        // gasleft around the call also pays the test's own encoding of the call and its memory: about 4,500 here
-        assertApproxEqAbs(spent, used, 6000, "the two methods differ only by the call's own overhead");
+        assertApproxEqAbs(_used(), 72_575, 500, "the receipts of Base Sepolia");
     }
 }

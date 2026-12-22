@@ -810,7 +810,7 @@ contract SeatBookTest is SeatBookBase {
         assertEq(count, n);
     }
 
-    // ---- Review 12-10 (independent reviewer), F1 and F4: witness signatures carry the time they stop working. ----
+    // ---- Witness signatures carry the time they stop working. ----
 
     function _passUntil(bytes32 e, uint256 pk, uint256 i, uint48 until) internal view returns (bytes memory) {
         return _sig(PASS, _passDigest(address(book), e, pk, i, until));
@@ -858,9 +858,9 @@ contract SeatBookTest is SeatBookBase {
         assertEq(_state(ev, 3), 2);
     }
 
-    /// F1: A paid for seat 5 but another buyer's reservation was in the way. Before the fix A's signature worked
+    /// A paid for seat 5 but another buyer's reservation was in the way. Before the fix A's signature worked
     /// again once that reservation ran out, even after a refund. Now it has run out first.
-    function test_review_F1_a_payment_signature_does_not_wake_up_when_the_seat_frees() public {
+    function test_a_payment_signature_does_not_wake_up_when_the_seat_frees() public {
         uint48 until = uint48(T0 + 120); // shorter than a reservation (WINDOW)
         assertLt(120, WINDOW);
         SeatBook.Purchase memory p = _purchaseOf(ev, A, _s(5));
@@ -879,9 +879,9 @@ contract SeatBookTest is SeatBookBase {
         assertEq(_state(ev, 5), 0);
     }
 
-    /// F4: a reservation that lost its race could be sent again by anyone once its seats freed up, using up the
+    /// A reservation that lost its race could be sent again by anyone once its seats freed up, using up the
     /// buyer's key. Now the old call dies with its passes, and the buyer's key is still good for a new one.
-    function test_review_F4_a_lost_reservation_cannot_be_replayed_after_its_passes_run_out() public {
+    function test_a_lost_reservation_cannot_be_replayed_after_its_passes_run_out() public {
         uint48 until = uint48(T0 + 120);
         uint32[] memory seats = _s(10, 11);
         SeatBook.Key memory k = _reserveKey(ev, A, seats);

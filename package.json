@@ -13,7 +13,7 @@
     "./chain": "./src/chain/index.ts"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.11"
   },
   "scripts": {
     "check": "tsc --noEmit",
@@ -28,6 +28,7 @@
     "fixtures:contracts:check": "node --import tsx scripts/gen-contract-fixtures.ts --check",
     "contracts:test": "cd contracts && forge test",
     "contracts:test:osaka": "cd contracts && FOUNDRY_PROFILE=osaka forge test",
+    "contracts:gas": "cd contracts && FOUNDRY_PROFILE=gas forge test --match-path test/SeatBookGas.t.sol -vv",
     "test:chain": "cd contracts && forge build -q && cd .. && node --import tsx --test test/chain/*.test.ts"
   },
   "dependencies": {
