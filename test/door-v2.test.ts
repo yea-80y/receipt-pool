@@ -738,8 +738,15 @@ test("a door's admissions come out as records and go back in: a reopened door re
   const handed = door.admissions()[0]!;
   handed.at = 0n;
   handed.reason = "by-promise";
+  // Compared with a copy taken before: a key shared with the door would be this file's own EK, zeroed on both sides.
+  const key = EK.slice();
   handed.eventKey.fill(0);
-  assert.deepEqual(door.admissions()[0], { eventKey: EK, slot: 7, at: NOW, reason: "on-chain" });
+  assert.deepEqual(door.admissions()[0], { eventKey: key, slot: 7, at: NOW, reason: "on-chain" });
+  const given = { eventKey: EK.slice(), slot: 7, at: NOW, reason: "on-chain" as const };
+  const reopened = new DoorV2(view, undefined, [given]);
+  given.eventKey.fill(0);
+  given.at = 0n;
+  assert.deepEqual(reopened.admissions(), [{ eventKey: key, slot: 7, at: NOW, reason: "on-chain" }]);
 
   // Closed and reopened on the same view (or a newer one): its admissions come back in.
   const again = new DoorV2(view, undefined, door.admissions());
@@ -790,6 +797,10 @@ test("scanAndKeep: an admission is written to the store before green is shown, a
   shown = true;
   assert.equal(v.result, "admit");
   assert.deepEqual(store, [{ eventKey: EK, slot: 7, at: NOW, reason: "on-chain" }]);
+  // What the store was handed is a copy too.
+  const key = EK.slice();
+  (store[0] as { eventKey: Uint8Array }).eventKey.fill(0);
+  assert.deepEqual(door.admissions(), [{ eventKey: key, slot: 7, at: NOW, reason: "on-chain" }]);
 
   // A refused scan writes nothing.
   const none = await door.scanAndKeep(qr(7, K.a), NOW, [], () => {
