@@ -729,8 +729,8 @@ test("a door's admissions come out as records and go back in: a reopened door re
   assert.equal(door.scan(qr(7, K.b), NOW + 1n).result, "refuse");
   assert.equal(door.scan(qr(9, K.a, { promise: { by: K.witness } }), NOW + 2n).reason, "by-promise");
   assert.deepEqual(door.admissions(), [
-    { slot: 7, at: NOW, reason: "on-chain" },
-    { slot: 9, at: NOW + 2n, reason: "by-promise" },
+    { eventKey: EK, slot: 7, at: NOW, reason: "on-chain" },
+    { eventKey: EK, slot: 9, at: NOW + 2n, reason: "by-promise" },
   ]);
   // The records are copies: changing them changes nothing in the door.
   door.admissions().pop();
@@ -738,7 +738,8 @@ test("a door's admissions come out as records and go back in: a reopened door re
   const handed = door.admissions()[0]!;
   handed.at = 0n;
   handed.reason = "by-promise";
-  assert.deepEqual(door.admissions()[0], { slot: 7, at: NOW, reason: "on-chain" });
+  handed.eventKey.fill(0);
+  assert.deepEqual(door.admissions()[0], { eventKey: EK, slot: 7, at: NOW, reason: "on-chain" });
 
   // Closed and reopened on the same view (or a newer one): its admissions come back in.
   const again = new DoorV2(view, undefined, door.admissions());
@@ -747,12 +748,32 @@ test("a door's admissions come out as records and go back in: a reopened door re
   assert.equal(again.scan(qr(8, K.b), NOW + 10n).result, "admit");
   assert.deepEqual(again.admissions().map((a) => a.slot), [7, 9, 8]);
   // A record given twice is read once, the first kept.
-  const twice = new DoorV2(view, undefined, [{ slot: 7, at: 5n, reason: "on-chain" }, { slot: 7, at: 6n, reason: "by-promise" }]);
-  assert.deepEqual(twice.admissions(), [{ slot: 7, at: 5n, reason: "on-chain" }]);
+  const twice = new DoorV2(view, undefined, [{ eventKey: EK, slot: 7, at: 5n, reason: "on-chain" }, { eventKey: EK, slot: 7, at: 6n, reason: "by-promise" }]);
+  assert.deepEqual(twice.admissions(), [{ eventKey: EK, slot: 7, at: 5n, reason: "on-chain" }]);
   // A store that is not admissions of this event is refused, never read as "nobody in".
-  for (const bad of [{ slot: N, at: 1n, reason: "on-chain" }, { slot: -1, at: 1n, reason: "on-chain" }, { slot: 1.5, at: 1n, reason: "on-chain" }, { slot: 1, at: 1n, reason: "refused" }, { slot: 1, at: 1, reason: "on-chain" }]) {
-    assert.throws(() => new DoorV2(view, undefined, [bad as never]), /admission/, JSON.stringify(bad, (_, x) => (typeof x === "bigint" ? `${x}n` : x)));
+  const good = { eventKey: EK, slot: 1, at: 1n, reason: "on-chain" };
+  assert.doesNotThrow(() => new DoorV2(view, undefined, [good as never]));
+  const bads: Record<string, object> = {
+    "slot N": { ...good, slot: N },
+    "slot -1": { ...good, slot: -1 },
+    "slot 1.5": { ...good, slot: 1.5 },
+    "another reason": { ...good, reason: "refused" },
+    "a time that is a number": { ...good, at: 1 },
+    "another event's": { ...good, eventKey: keccakString("last week's event") },
+    "no event named": { slot: 1, at: 1n, reason: "on-chain" },
+    "an event key as text": { ...good, eventKey: "0x00" },
+  };
+  for (const [name, bad] of Object.entries(bads)) {
+    assert.throws(() => new DoorV2(view, undefined, [bad as never]), /not an admission of this event/, name);
   }
+});
+
+test("a door's refusals are its app's to keep: left out after a reopening, a refused ticket is green again", () => {
+  const view = viewOf({ batches: [batch(0, A.poster, [claim(7, A.a).entry])] });
+  const kept = [refuse(7, 0, K.org)];
+  assert.equal(new DoorV2(view).scan(qr(7, K.a), NOW, kept).reason, "refused-by-organiser");
+  // Why SPEC 7.6 has the device store a refusal before it says it has it, and read it back before the first scan.
+  assert.equal(new DoorV2(view).scan(qr(7, K.a), NOW).result, "admit");
 });
 
 test("scanAndKeep: an admission is written to the store before green is shown, and a failed write shows no green", async () => {
@@ -768,7 +789,7 @@ test("scanAndKeep: an admission is written to the store before green is shown, a
   });
   shown = true;
   assert.equal(v.result, "admit");
-  assert.deepEqual(store, [{ slot: 7, at: NOW, reason: "on-chain" }]);
+  assert.deepEqual(store, [{ eventKey: EK, slot: 7, at: NOW, reason: "on-chain" }]);
 
   // A refused scan writes nothing.
   const none = await door.scanAndKeep(qr(7, K.a), NOW, [], () => {

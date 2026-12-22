@@ -455,15 +455,19 @@ test("a door file is strict: another format, a cut, a byte more or a changed byt
 
   // Sealed here the same way, a file opens; one whose clear count or block is not its content's is refused even
   // though it opens (only a holder of the key can write one, and it is still not used).
-  const sealAt = async (count: bigint, atBlock: bigint) => {
+  const sealAt = async (count: bigint, atBlock: bigint, to = bindingBytes) => {
     const h = concat(new Uint8Array([0x25]), header.slice(1, 33), be(count, 8), be(atBlock, 8));
     const enc = await crypto.subtle.importKey("raw", bits.slice(0, 32), "AES-GCM", false, ["encrypt"]);
-    return concat(h, new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: bits.slice(32), additionalData: new Uint8Array(concat(h, bindingBytes)) }, enc, new Uint8Array(plain))));
+    return concat(h, new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: bits.slice(32), additionalData: new Uint8Array(concat(h, to)) }, enc, new Uint8Array(plain))));
   };
   const count = BigInt(cp.pinned.count);
   assert.deepEqual(await openDoorFileV2(await sealAt(count, cp.pinned.atBlock), binding, DEVICE, CLAIM.secret), { checkpoint: cp, kept });
   assert.equal(await openDoorFileV2(await sealAt(count + 1n, cp.pinned.atBlock), binding, DEVICE, CLAIM.secret), null);
   assert.equal(await openDoorFileV2(await sealAt(count, cp.pinned.atBlock - 1n), binding, DEVICE, CLAIM.secret), null);
+  // Sealed to another event's binding with this event's content inside: it opens there, and is refused for its content.
+  const elsewhere = { ...binding, eventKey: keccakString("another event") };
+  const elsewhereBytes = concat(be(elsewhere.chainId, 32), elsewhere.pool, elsewhere.registry, elsewhere.eventKey, be(BigInt(elsewhere.N), 4), elsewhere.root);
+  assert.equal(await openDoorFileV2(await sealAt(count, cp.pinned.atBlock, elsewhereBytes), elsewhere, DEVICE, CLAIM.secret), null);
 
   // A file is sealed only to its own event's binding.
   for (const other of [{ ...binding, eventKey: keccakString("another event") }, { ...binding, root: keccakString("another root") }, { ...binding, N: N + 1 }, { ...binding, chainId: 1n }]) {

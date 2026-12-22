@@ -29,6 +29,8 @@ function below(bound: number, random: (n: number) => Bytes): number {
   const limit = Math.floor(0x1_0000_0000 / bound) * bound;
   for (;;) {
     const b = random(4);
+    // Bytes a source leaves out would read as zeros: a skewed draw, silently.
+    if (b.length !== 4) throw new Error(`the random source gave ${b.length} bytes, not 4`);
     const x = ((b[0]! << 24) | (b[1]! << 16) | (b[2]! << 8) | b[3]!) >>> 0;
     if (x < limit) return x % bound;
   }

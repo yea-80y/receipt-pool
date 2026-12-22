@@ -521,12 +521,19 @@ export function checkTicketV2(
   return verdict("refuse", "no-ticket", slot);
 }
 
-/** One admission a door made: the slot, the device time of the scan and why it was green. */
+/**
+ * One admission a door made: the event, the slot, the device time of the scan and why it was green. It names its event
+ * so that a store used again for another event is refused, never read as that event's guests being in. `at` is a
+ * bigint: IndexedDB keeps one, JSON does not (and a door refuses one read back as a number).
+ */
 export interface AdmissionV2 {
+  eventKey: Bytes;
   slot: number;
   at: bigint;
   reason: "on-chain" | "by-promise";
 }
+
+const copyOf = (a: AdmissionV2): AdmissionV2 => ({ eventKey: a.eventKey.slice(), slot: a.slot, at: a.at, reason: a.reason });
 
 /**
  * One lead device: keeps its own admissions, one per slot.
@@ -535,6 +542,13 @@ export interface AdmissionV2 {
  * is closed (a crash, a flat battery, the app swiped away) before it writes reopens without that admission, and the
  * same code is green again. `scanAndKeep` does it in that order; a caller of `scan` must write the admission (it is
  * the last of `admissions()`) before it shows the verdict. A reopened door is given its stored admissions back.
+ *
+ * What the app around it keeps to:
+ * - One `DoorV2` an event on a device, for as long as the door is open. A sync sets `view` on it. A second one built
+ *   from the store while a write is pending does not know that slot is taken, and admits the same ticket again; so
+ *   does one in another tab.
+ * - Refusals are the app's to keep: a door is handed them at every scan and holds none. The app stores a refusal
+ *   before it says it has it, and reads them back with the admissions before its first scan.
  */
 export class DoorV2 {
   private admitted = new Map<number, AdmissionV2>();
@@ -545,6 +559,8 @@ export class DoorV2 {
   ) {
     for (const a of admitted) {
       if (
+        !(a.eventKey instanceof Uint8Array) ||
+        !equal(a.eventKey, view.pins.eventKey) ||
         !Number.isInteger(a.slot) ||
         a.slot < 0 ||
         a.slot >= view.pins.N ||
@@ -554,19 +570,21 @@ export class DoorV2 {
         // A store that holds something else is not "nobody in yet": refuse it rather than admit a second time.
         throw new Error(`not an admission of this event: slot ${String(a.slot)}`);
       }
-      if (!this.admitted.has(a.slot)) this.admitted.set(a.slot, { slot: a.slot, at: a.at, reason: a.reason });
+      if (!this.admitted.has(a.slot)) this.admitted.set(a.slot, copyOf(a));
     }
   }
 
   /** Every admission, in the order made (those given back first), as fresh records. */
   admissions(): AdmissionV2[] {
-    return [...this.admitted.values()].map((a) => ({ ...a }));
+    return [...this.admitted.values()].map(copyOf);
   }
 
   /** Checks a code and records a green in memory only: see the rule above. */
   scan(qr: Bytes, deviceTime: bigint, refusals: SignedRefuse[] = []): Verdict {
     const v = checkTicketV2(this.view, qr, { deviceTime, refusals, admitted: new Set(this.admitted.keys()), policy: this.policy });
-    if (v.result === "admit" && v.slot !== null) this.admitted.set(v.slot, { slot: v.slot, at: deviceTime, reason: v.reason as AdmissionV2["reason"] });
+    if (v.result === "admit" && v.slot !== null) {
+      this.admitted.set(v.slot, copyOf({ eventKey: this.view.pins.eventKey, slot: v.slot, at: deviceTime, reason: v.reason as AdmissionV2["reason"] }));
+    }
     return v;
   }
 
@@ -574,13 +592,18 @@ export class DoorV2 {
    * Checks a code and, when it is green, has `keep` write the admission before the verdict is returned. The slot is
    * taken at once, so a second scan of the same code while the write runs says "already in". If `keep` fails, the
    * slot is given back and the error is thrown: no verdict, so no green. A non-green verdict writes nothing.
+   *
+   * `keep` settles only when the admission would survive a crash (in IndexedDB, the transaction's `complete` with
+   * durability "strict", not a request's `success`), and it must settle: a write that never ends holds the slot. A
+   * camera reads one code many times a second, so an app ignores a code it is still writing: the second read would say
+   * "already in" of someone whose write may yet fail.
    */
   async scanAndKeep(qr: Bytes, deviceTime: bigint, refusals: SignedRefuse[], keep: (a: AdmissionV2) => Promise<void> | void): Promise<Verdict> {
     const v = this.scan(qr, deviceTime, refusals);
     if (v.result !== "admit" || v.slot === null) return v;
     const a = this.admitted.get(v.slot)!;
     try {
-      await keep({ ...a });
+      await keep(copyOf(a));
     } catch (e) {
       this.admitted.delete(v.slot);
       throw e;

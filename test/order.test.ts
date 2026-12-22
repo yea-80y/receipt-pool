@@ -55,6 +55,9 @@ test("a draw in the uneven top of the 32-bit range is drawn again, so no place i
 test("a random source that gives fewer or more bytes than asked is refused, never padded with a short decoy", () => {
   assert.throws(() => padOrder(claims(1), (n) => new Uint8Array(n - 1).fill(7)), /random source gave 159 bytes/);
   assert.throws(() => padOrder(claims(3), (n) => new Uint8Array(n + 1).fill(7)), /random source gave 161 bytes/);
+  // The draws for the places too: a full set of claims asks for no decoy, only 4 bytes a draw.
+  assert.throws(() => padOrder(claims(4), (n) => new Uint8Array(n - 1).fill(7)), /random source gave 3 bytes, not 4/);
+  assert.throws(() => padOrder(claims(4), (n) => new Uint8Array(n + 1).fill(7)), /random source gave 5 bytes, not 4/);
 });
 
 test("the set holds every claim exactly once and decoys for the rest, every entry 160 bytes and no two alike", () => {
