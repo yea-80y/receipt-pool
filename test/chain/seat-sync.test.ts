@@ -15,6 +15,7 @@ import {
   SALES_START,
   buildBatch,
   buildMove,
+  buildVoid,
   checkTicketV2,
   claimKeyOf,
   classRoot,
@@ -1540,6 +1541,60 @@ test("resume: operators whose finalised block is below the checkpoint's are behi
   sameAsFull(d2, await syncDoorV2(ops(), pins, ev.claim.secret, t2), cp.pinned.count, codes, t2);
   door.view = d2.view;
   assert.equal(door.scan(qr(ev, 14, K.holderC), t2).reason, "on-chain");
+});
+
+test("notBelow: a sync at a block below the view in use is refused before anything else is asked, with no checkpoint and with an older one", async () => {
+  const ev = await eventOn("door-not-below");
+  const claim = claimOf(ev, 3, K.holderA.addr);
+  await postBatch(POSTER, [claim.entry]); // batch 0
+  await buy(ev, bought(ev, [12], [K.holderB]));
+  await a.finalise();
+  const pins = await pinsOf(ev);
+  const t = async () => (await a.time()) + 5n;
+  const older = await syncDoorV2(ops(), pins, ev.claim.secret, await t());
+  const cp = await kept(older.checkpoint!, pins, ev.claim.secret);
+  assert.equal(says(older.view, qr(ev, 3, K.holderA), await t()), "admit/on-chain");
+
+  // A void lands. The door syncs and refuses the ticket: this is the view in use, at `inUse`.
+  await postBatch(ORG, [buildVoid(CTX, ev.eventKey, claim.secret, 0, ORG.priv)]);
+  await a.finalise();
+  const newer = await syncDoorV2(ops(), pins, ev.claim.secret, await t());
+  const inUse = newer.block.number;
+  assert.equal(says(newer.view, qr(ev, 3, K.holderA), await t()), "refuse/no-ticket");
+
+  const finalisedAt = (n: bigint): Transport =>
+    lying(a.url, (req, res) =>
+      req.method === "eth_getBlockByNumber" && req.params[0] === "finalized" ? a.rpc("eth_getBlockByNumber", [quantity(n), false]) : res,
+    );
+  // Without the option an operator that steps back takes the door back: the voided ticket is green again.
+  const back = cp.pinned.atBlock;
+  assert.ok(back < inUse);
+  const taken = await syncDoorV2(ops(finalisedAt(back)), pins, ev.claim.secret, await t());
+  assert.equal(says(taken.view, qr(ev, 3, K.holderA), await t()), "admit/on-chain");
+
+  // With it: refused, and nothing asked but the chain id and the blocks. The checkpoint is not behind here, the view is.
+  for (const checkpoint of [null, cp]) {
+    const w = watched(finalisedAt(back));
+    await fails(syncDoorV2(w.ops, pins, ev.claim.secret, await t(), { checkpoint, notBelow: inUse }), "behind-checkpoint", `is ${back},`, `${inUse}`);
+    assert.deepEqual([...new Set([...w.a(), ...w.b()].map((r) => r.method))].sort(), ["eth_chainId", "eth_getBlockByNumber"]);
+    await fails(syncDoorV2(ops(finalisedAt(inUse - 1n)), pins, ev.claim.secret, await t(), { checkpoint, notBelow: inUse }), "behind-checkpoint");
+    // At the view's own block, and at the operators' block: used.
+    assert.equal((await syncDoorV2(ops(finalisedAt(inUse)), pins, ev.claim.secret, await t(), { checkpoint, notBelow: inUse })).block.number, inUse);
+  }
+  // An older notBelow never loosens the checkpoint's own rule.
+  await fails(syncDoorV2(ops(finalisedAt(back - 1n)), pins, ev.claim.secret, await t(), { checkpoint: cp, notBelow: 0n }), "behind-checkpoint", `checkpoint's ${back}`);
+
+  // The same for a book's sales read alone.
+  const w = watched(finalisedAt(back));
+  await fails(syncSeatSales(w.ops, target(ev), SALES_START, { notBelow: inUse }), "behind-checkpoint", `is ${back},`);
+  assert.deepEqual([...new Set([...w.a(), ...w.b()].map((r) => r.method))].sort(), ["eth_chainId", "eth_getBlockByNumber"]);
+  assert.equal((await syncSeatSales(ops(finalisedAt(inUse)), target(ev), SALES_START, { notBelow: inUse })).block.number, inUse);
+
+  // Misuse throws before anything is asked.
+  for (const notBelow of [-1n, 5 as never]) {
+    await assert.rejects(syncDoorV2(refusing(), pins, ev.claim.secret, 0n, { notBelow }), /^Error: notBelow must be a block number/);
+    await assert.rejects(syncSeatSales(refusing(), target(ev), SALES_START, { notBelow }), /^Error: notBelow must be a block number/);
+  }
 });
 
 test("seat sales: an operator that cannot find the read's block is passed over; both, block-unavailable; another failure is shown instead", async () => {

@@ -31,12 +31,15 @@ import {
   agreedBlock,
   decoded,
   fillPayloads,
+  notBelowOk,
   ownLimits,
   postersAt,
+  refuseBelow,
   send,
   snapshotAt,
   stoppable,
   type AgreedBlock,
+  type NotBelow,
   type Operator,
   type PayloadSource,
   type Stoppable,
@@ -288,15 +291,17 @@ export async function syncSeatSales(
   ops: [Operator, Operator],
   target: { chainId: bigint; book: Bytes; eventKey: Bytes },
   from: SalesHead = SALES_START,
-  opts: SeatSalesOptions = {},
+  opts: SeatSalesOptions & NotBelow = {},
 ): Promise<SeatSalesSync> {
   assertLength(target.book, 20, "book");
   assertLength(target.eventKey, 32, "eventKey");
   assertLength(from.fingerprint, SALES_FINGERPRINT_SIZE, "from.fingerprint");
   if (!Number.isSafeInteger(from.count) || from.count < 0) throw new Error("from.count is not a count");
   const limits = seatLimits(opts, opts.signal);
+  notBelowOk(opts.notBelow);
   ops = stoppable(ops, [], opts.signal).ops;
   const ab = await agreedBlock(ops, target.chainId, "finalized");
+  refuseBelow(ab.at.number, opts.notBelow);
   const r = await salesAt(ops, ab, target.book, target.eventKey, { count: from.count, fingerprint: from.fingerprint.slice() }, limits);
   return { block: { number: ab.at.number, hash: ab.at.hash, time: ab.at.time }, ...r };
 }
@@ -326,7 +331,7 @@ async function versionBlocksAt(
   return versions.map((v) => blockOf.get(v.fromBatch) ?? null);
 }
 
-export interface DoorSyncV2Options extends Stoppable {
+export interface DoorSyncV2Options extends Stoppable, NotBelow {
   /** Where payloads may come from besides the operators: tried first, in order; checked against the roots. */
   payloadSources?: PayloadSource[];
   /** Records per ownRecords call (default 256). */
@@ -385,6 +390,10 @@ const posterBatch = (b: StreamBatchRecord): PosterBatch => ({
  * its points, the sync throws: shown, never silently replaced. When the finalised block the operators agree on is
  * below its block, the sync throws "behind-checkpoint" before reading anything else: no alarm, the caller keeps its
  * view and its checkpoint and tries again later.
+ *
+ * A door that has a view passes that view's block as `notBelow` (a result's `block.number`; for a view rebuilt from a
+ * door file, the checkpoint's `pinned.atBlock`). The checkpoint alone does not guard it: a view can be newer than the
+ * checkpoint kept, or have none.
  */
 export async function syncDoorV2(
   ops: [Operator, Operator],
@@ -400,6 +409,7 @@ export async function syncDoorV2(
   ops = stopping;
   const maxRounds = opts.maxRounds ?? 8;
   if (!Number.isSafeInteger(maxRounds) || maxRounds < 1) throw new Error("maxRounds must be a whole number above 0");
+  notBelowOk(opts.notBelow);
   const cp = opts.checkpoint ?? null;
   if (cp !== null) {
     const s = cp.pinned;
@@ -414,6 +424,7 @@ export async function syncDoorV2(
   if (cp !== null && ab.at.number < cp.pinned.atBlock) {
     throw new SyncError("behind-checkpoint", `the finalised block both operators show is ${ab.at.number}, the checkpoint's ${cp.pinned.atBlock}`);
   }
+  refuseBelow(ab.at.number, opts.notBelow);
   const { head, event } = await snapshotAt(ops, ab.call, {
     chainId: pins.chainId,
     stream: pins.pool,

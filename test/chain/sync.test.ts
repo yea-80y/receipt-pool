@@ -113,6 +113,14 @@ test("operators: they must agree byte for byte at one finalised block; a lagging
   assert.equal(lagged.block.number, good.block.number - 1n);
   assert.deepEqual(strip(buildDoorView(pins, lagged, sc.openings).read), strip(buildDoorView(pins, good, sc.openings).read));
 
+  // A caller that already holds a result at the later block says so: the earlier one is refused, not returned.
+  const notBelow = good.block.number;
+  await expectFailure(syncEvent(ops(lag), target, now, { notBelow }), "behind-checkpoint");
+  await expectFailure(syncDoor(ops(lag), pins, sc.openings, now, null, { notBelow }), "behind-checkpoint");
+  assert.equal((await syncEvent(ops(), target, now, { notBelow })).block.number, notBelow, "at the block itself it is not below");
+  assert.equal((await syncDoor(ops(lag), pins, sc.openings, now, null, { notBelow: notBelow - 1n })).sync.block.number, notBelow - 1n);
+  await assert.rejects(syncEvent(ops(), target, now, { notBelow: -1n }), /^Error: notBelow must be a block number/);
+
   // Not this event: unregistered (also when asked for the zero account), or another account's.
   await expectFailure(syncEvent(ops(), { ...target, eventKey: testBytes32("chain/none") }, now), "not-this-event");
   await expectFailure(syncEvent(ops(), { ...target, eventKey: testBytes32("chain/none"), account: new Uint8Array(20) }, now), "not-this-event");

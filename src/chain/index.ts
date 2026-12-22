@@ -26,6 +26,7 @@ export {
   type StreamSync,
   type StreamSyncOptions,
   type DoorSyncResult,
+  type NotBelow,
   type Operator,
   type PayloadBudget,
   type PayloadSource,

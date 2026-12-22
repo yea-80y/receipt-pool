@@ -54,6 +54,31 @@ export interface Stoppable {
   signal?: AbortSignal;
 }
 
+/**
+ * What a read takes when its result replaces one the caller already holds. Only the reads that enforce it take it: an
+ * option a read ignored would look like a guard.
+ */
+export interface NotBelow {
+  /**
+   * The block of the result in use. An operator's finalised block can step back, and two that agree can both be behind;
+   * a read there is true but older, and in place of a newer one it makes a voided ticket good again. A read at a block
+   * below this throws "behind-checkpoint" before asking anything more: keep what you have and try again later.
+   */
+  notBelow?: bigint;
+}
+
+/** Throws unless `n`, when given, is a block number. Internal. */
+export function notBelowOk(n: bigint | undefined): void {
+  if (n !== undefined && (typeof n !== "bigint" || n < 0n)) throw new Error("notBelow must be a block number");
+}
+
+/** Throws "behind-checkpoint" when the agreed block is below the result in use. Internal. */
+export function refuseBelow(at: bigint, notBelow: bigint | undefined): void {
+  if (notBelow !== undefined && at < notBelow) {
+    throw new SyncError("behind-checkpoint", `the finalised block both operators show is ${at}, the result in use was read at ${notBelow}`);
+  }
+}
+
 export interface SyncOptions extends Stoppable {
   /** Where the records start: the stream's start, or a checkpoint's (count, acc). */
   from?: StreamPoint;
@@ -142,8 +167,8 @@ export type SyncFailure =
    */
   | "checkpoint-contradicted"
   /**
-   * The block both operators show (the finalised one, or the tag a read asked for) is below the block the checkpoint
-   * or the starting points were read at: an operator lags (load-balanced backends differ by a few blocks, and the
+   * The block both operators show (the finalised one, or the tag a read asked for) is below the block the checkpoint,
+   * the starting points or the result in use (`notBelow`) were read at: an operator lags (load-balanced backends differ by a few blocks, and the
    * sync takes the lower). Nothing was read and nothing contradicts the checkpoint: not an alarm. Keep the view and
    * the checkpoint, and try again later.
    */
@@ -1082,7 +1107,7 @@ export async function syncEvent(
   ops: [Operator, Operator],
   target: SyncTarget,
   deviceTime: bigint,
-  opts: SyncOptions = {},
+  opts: SyncOptions & NotBelow = {},
 ): Promise<ChainSync> {
   const from = opts.from ?? STREAM_START;
   const perCall = opts.recordsPerCall ?? 512;
@@ -1090,7 +1115,9 @@ export async function syncEvent(
   ops = o;
 
   // (1) + (2)
+  notBelowOk(opts.notBelow);
   const ab = await agreedBlock(ops, target.chainId, "finalized");
+  refuseBelow(ab.at.number, opts.notBelow);
   const at = ab.at;
   const latest = ab.latest;
   const call = ab.call;
@@ -1258,7 +1285,8 @@ export interface DoorSyncResult {
 /**
  * Syncs a lead device: resumes from its checkpoint when it fits; when the chain shows a change the checkpoint
  * did not know (or the organiser accepted only part of one), reads from the start and says why. A head below the
- * checkpoint, or records that do not continue it, throw: shown, never silently replaced.
+ * checkpoint, or records that do not continue it, throw: shown, never silently replaced. A door that already has a view
+ * passes its block (`sync.block.number`) as `notBelow`.
  */
 export async function syncDoor(
   ops: [Operator, Operator],
@@ -1266,7 +1294,7 @@ export async function syncDoor(
   slots: SlotOpening[],
   deviceTime: bigint,
   checkpoint: Checkpoint | null = null,
-  opts: Omit<SyncOptions, "from"> = {},
+  opts: Omit<SyncOptions, "from"> & NotBelow = {},
 ): Promise<DoorSyncResult> {
   const target: SyncTarget = {
     chainId: pins.chainId,
