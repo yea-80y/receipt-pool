@@ -1081,9 +1081,13 @@ order; every failure names its reason.
    "by promise" (or "already in"); with one, the change is hidden or it holds under the pinned or the shown terms ->
    grey "event changed".
 8. Otherwise: owned -> red "another owner"; a hidden change -> grey "event changed"; else red "no ticket".
-9. One admission per slot: the device writes the admission (slot, device time, "on chain" or "by promise") to its own
-   store **before** it shows green, and a store write that fails shows no green. A door reopened after it was closed
-   reads its stored admissions back before its first scan (`DoorV2`, `scanAndKeep`).
+9. One admission per slot: the device writes the admission (event, slot, device time, "on chain" or "by promise") to
+   its own store **before** it shows green, and a store write that fails shows no green. A door reopened after it was
+   closed reads its stored admissions back before its first scan (`DoorV2`, `scanAndKeep`).
+   Refusals (§7.7) are kept the same way: the device stores one before it says it has it, and reads them back before
+   its first scan. Left out, a refused ticket is green again.
+   One door at a time holds an event's admissions on a device. A sync changes that door's view, never the door: a
+   second one read from the store while a write is pending would admit the same ticket again.
 10. Live codes (door policy, §7.7): when the policy asks for live codes, a code that is static ("live code needed"),
    or live with `at` more than the tolerance from the device clock either way ("code out of date"), is held back
    (amber, "show the code again") wherever it would be admitted or grey. An amber answer is not an admission attempt.
@@ -1110,7 +1114,7 @@ e is that promise's epoch. A refusal by a witness therefore counts only through 
 ticket that is already owned on chain, the refusal must come from the issuer key or a delegate with VOID.
 
 **A refusal as bytes** (PROVISIONAL), for a file or a QR (base45 text, as a ticket): 106 bytes = `0x52 || version 1 ||
-eventKey (32) || slot (uint32) || epoch (uint32) || the compact Refuse signature (64)`. A decoder refuses another
+eventKey (32) || slot (uint32) || epoch (uint32) || the compact Refuse signature (64)`, integers big-endian. A decoder refuses another
 length, format or version; whether the signer counts is judged at each scan as above. Vectors: `refuse.json`.
 
 The scanner should be installable, work with no network, and have its build pinned by hash.
@@ -1144,7 +1148,9 @@ neither state (the organiser accepted part of it), or the reader finds the file 
 the start and the sync says why. A contradiction fails the sync ("checkpoint contradicted"): shown, never silently
 replaced. A finalised block of the sync below the file's atBlock is an operator lagging, not a contradiction: the
 sync fails before anything else is read ("behind checkpoint"), and the device keeps its view and its file and syncs
-again later. Each key's records are fetched from its head in the file, the sales from the head of sales in the file when
+again later. **A device never replaces its view by one read at a lower block**, whether or not it has a file: the
+view in use can be newer than the file kept, and an older read shows a voided or moved ticket as it was. It hands the
+sync the block of the view in use (`notBelow`), which fails the same way. Each key's records are fetched from its head in the file, the sales from the head of sales in the file when
 the book is the state's; a head below the file's fails the sync ("head below checkpoint"), and records or sales that
 do not fold from the file's point to the chain's head fail it ("own records do not reach head", "sales not proven").
 
@@ -1209,8 +1215,13 @@ the state's pin. `doorViewAtCheckpoint(pins, checkpoint, kept, claimSecret)` reb
 states and the kept versions and resumes both reads at the checkpoint's own count and block, with no batch or sale
 after it: under the same pins every code gets the verdict it got under the view the sync returned. Under pins that
 accept part of what the checkpoint showed it throws `CheckpointNotResumable`: the door syncs before it scans. A
-device reopened writes nothing new into the file; its admissions it keeps itself (§7.6 step 9). Covered by
-`test/door-file.test.ts`.
+device reopened writes nothing new into the file; its admissions and refusals it keeps itself (§7.6 step 9).
+
+A door reopened from its file stands at the last sync that left one, which can be older than the view it had when it
+closed (a sync that leaves no checkpoint leaves no file): it syncs before it scans when it can, and its verdicts say
+the sync's age. An older file put back in the device's storage opens too; no seal can tell. These bytes never leave
+the device that sealed them, so no two makers need to agree on them: a device may keep the same data another way, and
+a change here costs one sync. Covered by `test/door-file.test.ts`.
 
 ## 8. Flows (informative)
 
@@ -1222,8 +1233,9 @@ device reopened writes nothing new into the file; its admissions it keeps itself
   order. After payment the witness picks a free slot **at random** in its range (never in index order: i would be the
   count), signs `Paid` and a `Promise` (epoch 0, live until the doors close) and returns them. The device checks both
   against the terms in force before it seals (`checkWitnessed`): the `Paid` names the ticket it ordered, its slot is in
-  a class of pay mode 1, its signer is a witness listed for that slot in its time, and the promise names the same slot,
-  owner and ref at epoch 0, by such a witness, not run out. The device then seals each claim to the claim key, pads the
+  the class it ordered, of pay mode 1, its signer is a witness listed for that slot in its time, and the promise names
+  the same slot, owner and ref at epoch 0, by such a witness, not run out. It refuses an order whose answers name one
+  slot twice: only one of the two could be a ticket. The device then seals each claim to the claim key, pads the
   order and submits it to the posting services. The ticket works from that moment by its promise.
   The order sealed to the organiser carries, per ticket, slot and tag (the sale log).
 - **Sale, seated.** Pick seats -> reserve (pass witness) -> pay -> buy (pay witness). The purchase is final when the
@@ -1493,7 +1505,7 @@ Limits, for technical readers:
 - Terms: at most 8,192 bytes a version. A key store note: at most 2,048 bytes.
 - Booking: `ceil(2S / 18)` batches: 34 for 300 tickets.
 - A poster's list keeps five batch numbers to a storage word, so one batch in five of a poster writes a new word.
-- Gas is not specified here. The contracts' tests measure it (`contracts/test/SeatBookGas.t.sol` for the seat book);
+- Gas is not specified here. The contracts' tests measure it (`npm run contracts:gas` for the seat book);
   the figures are to be re-measured on a test network before anything freezes.
 
 ## 15. Conformance

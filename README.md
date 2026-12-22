@@ -32,8 +32,11 @@ can be asked for the latest one instead).
     `claim.ts` the hidden first claim, with `elligator.ts` and `x25519.ts` · `seatbook.ts` the seat book's bytes ·
     `seat-sale.ts` a seat sale as a reader sees it · `reader-v2.ts` the reader rule (hidden claims, seat sales,
     fetch by poster; resumable from a checkpoint) · `checkpoint-v2.ts` a door's checkpoint as bytes, sealed
-    (AES-256-GCM under a key from a device-only secret and the claim secret) · `door-v2.ts` scanner checks for one
-    lead device
+    (AES-256-GCM under a key from a device-only secret and the claim secret), and the door file a door reopens from
+    without the network (PROVISIONAL) · `door-v2.ts` scanner checks for one lead device; `scanAndKeep` writes an
+    admission before green is shown · `refuse.ts` a signed refusal as bytes and QR text (PROVISIONAL)
+  - the buyer's device: `witnessed.ts` checks what a payment witness answered against the order and the terms ·
+    `order.ts` pads an order with decoys, so its size shows only to within a step
   - `chain/` (entry point `receipt-pool/chain`) reads one event at one finalised block from two RPC operators,
     which must agree byte for byte; records and payloads from either, or any other source, checked against the
     head and the roots; resumes from a checkpoint (schema 1). On schema 2 (`seat-sync.ts`) it reads the batches of
@@ -57,10 +60,11 @@ can be asked for the latest one instead).
   notes are kept as contract code. A pinned build (`foundry.toml`, no metadata hash) and a CREATE2 deploy script,
   so the addresses follow from the build alone; `test/Build.t.sol` fails if the bytecode moves. The tests read
   `vectors/` and a fixture made by this library (`scripts/gen-contract-fixtures.ts`). Also the seat book
-  (`SeatBook.sol`, DRAFT: not in the deploy script yet; `src/seatbook.ts` is its mirror), whose tests need the
-  P-256 check at 0x100 and run under the `osaka` profile; `test/SeatBookBuild.t.sol` pins its build under both.
-  `test/SeatBookGas.t.sol` measures its costs.
-- `vectors/` - frozen test vectors (JSON). Every key in them is a TEST key derived from a public label.
+  (`SeatBook.sol`, DRAFT; `src/seatbook.ts` is its mirror), whose tests need the P-256 check at 0x100 and run under
+  the `osaka` profile; `test/SeatBookBuild.t.sol` pins its build under both. `test/SeatBookGas.t.sol` measures what
+  its calls cost a sender (`npm run contracts:gas`).
+- `vectors/` - test vectors (JSON), pinned by `npm run vectors:check`; a format marked PROVISIONAL in the spec may
+  still change, and its vectors with it. Every key in them is a TEST key derived from a public label.
 - `scripts/gen-vectors.ts` - regenerates the vectors; refuses to write a reader or door case whose
   result differs from its hand-written expectation (`scripts/lib/*-cases.ts`).
 - `py/` - a second reader in Python, standard library only, written from the format text and the vectors
@@ -74,7 +78,10 @@ can be asked for the latest one instead).
 
 ## Use
 
+Node 20.11 or later; the contracts need [Foundry](https://getfoundry.sh) (measured and pinned with 1.5.1).
+
 ```
+git submodule update --init   # forge-std, for the contracts' tests: a plain clone leaves its folder empty
 npm install
 npm test                   # cross-checks (viem, Swarm BMT), properties, vector runner, freshness
 npm run vectors:check      # the vector files match the generator
@@ -85,12 +92,34 @@ npm run fixtures:contracts:check   # the contracts' fixtures match the generator
 npm run bee-check -- --bee http://127.0.0.1:11633 --batch <batch id>   # local test cluster only
 npm run contracts:test     # the contracts (Foundry); the seat book's tests are skipped here, and say so
 npm run contracts:test:osaka  # the same under the osaka EVM, which has the P-256 check: includes the seat book
+npm run contracts:gas      # what each seat book call costs a sender, one transaction at a time
 npm run test:chain         # the chain reader against local anvil chains (needs anvil and forge)
 cd poster && npm install && npm test && npm run test:chain   # the poster, alone and against anvil
 ```
 
 Writing another implementation: start from `test/vectors.test.ts`, which reads only `vectors/`;
 `vectors/README.md` describes the files.
+
+### Deploying the contracts
+
+To a test chain only, for now: nothing here is audited, and a deployed contract cannot be changed.
+
+```
+cd contracts
+forge script script/Deploy.s.sol --rpc-url <rpc>                         # a simulation: says what is missing
+forge script script/Deploy.s.sol --rpc-url <rpc> --broadcast --account <a forge keystore account>
+forge script script/Deploy.s.sol --rpc-url <rpc>                         # the check: all four "already there, skipped"
+```
+
+The chain needs the CREATE2 factory at `0x4e59b44847b379578588920cA78FbF26c0B4956C`, an EVM of Prague's level and, for
+the seat book, the P-256 check at `0x100`. Use the default profile, which is the pinned build; `osaka` and `gas` are
+for tests. The addresses follow from the build and the salt, so they are the same on every such chain. The script
+sends only what is missing, and refuses before sending anything if other code is at one of the four addresses. Its own
+final checks run in forge's simulation: the third command is the one that reads the chain.
+
+## Security
+
+See [SECURITY.md](SECURITY.md).
 
 ## License
 
