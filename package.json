@@ -13,10 +13,11 @@
     "./chain": "./src/chain/index.ts"
   },
   "engines": {
-    "node": ">=20.11"
+    "node": ">=20.19"
   },
   "scripts": {
     "check": "tsc --noEmit",
+    "example": "node --import tsx examples/one-ticket.ts",
     "test": "node --import tsx --test test/*.test.ts",
     "vectors": "node --import tsx scripts/gen-vectors.ts",
     "vectors:check": "node --import tsx scripts/gen-vectors.ts --check",

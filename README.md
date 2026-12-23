@@ -1,126 +1,173 @@
 # Receipt Pool
 
-A privacy pool for tickets: a shared public stream of sealed, fixed-size entries in which a
-ticket's sale, gift, return, void and reissue are recorded without revealing which event an entry
-is for, whether it is real, or how many tickets were sold. Supply is fixed in public when an event
-is created. The holder keeps the ticket; the chain keeps fingerprints. No proof system, no trusted
-setup, no pairing curve: keccak-256, secp256k1 signatures, X25519 key agreement (schema 2's claim key),
-P-256 signatures (a seat buyer's key, checked by the chain's P-256 precompile) and domain-separated hashing.
+[![tests](https://github.com/yea-80y/receipt-pool/actions/workflows/tests.yml/badge.svg)](https://github.com/yea-80y/receipt-pool/actions/workflows/tests.yml)
 
-This repository is the reference library and the test vectors. Status: pre-release, not audited, nothing frozen.
-[SPEC.md](SPEC.md) specifies schema 2: classes, a hidden first claim found only with the event's claim key, and
-seats sold through a seat book. The library also still reads schema 1 (an event's slots opened from a root the
-organiser publishes), which was never deployed; a schema 2 reader reads it as unsupported, and its specification is
-in this repository's history (`git show ad6cb68:SPEC.md`). The contracts are in
-`contracts/` and run on local and test chains only. The readers evaluate the batches they are given: which of
-them are final is the caller's business; the chain readers (`src/chain/`) read at a finalised block (schema 1
-can be asked for the latest one instead).
+**A privacy pool for tickets.** Tickets live on a public chain, so a door can check one without asking anybody's
+server. The personal part is sealed, so the public can't see who bought a ticket or who they passed it on to.
 
-## Layout
+> **Pre-release, not audited.** Nothing is frozen and the contracts are for test chains only. Please don't use it for
+> real tickets yet. We'd love you to read it, run it and [tell us what's wrong](CONTRIBUTING.md).
 
-- `SPEC.md` - the schema 2 specification: formats, contracts (the seat book a DRAFT), the reader rule with seat
-  sales and checkpoints, the door
-- `src/` - the library (TypeScript, runtime dependencies `@noble/hashes` and `@noble/curves` only)
-  - `slots.ts` event key, slot secrets, slot tree and paths · `tags.ts` holder and organiser tags
-  - `entry.ts` 160-byte entries (synthetic IV, keystream) · `eip712.ts`, `sig.ts` signed types, strict EIP-2098
-  - `terms.ts` TermsV1 canonical encoding, schema from raw bytes, validity
-  - `batch.ts` 4,000-byte batches as Swarm chunks (BMT) · `stream.ts` the `acc` fingerprint · `stamp.ts` timestamps
-  - `qr.ts` the ticket QR payload, `base45.ts` its text form · `records.ts` batch records and record pages
-  - `reader.ts` the reader rule, resumable · `checkpoint.ts` a reader's state as bytes · `door.ts` scanner checks
-    for one lead device
-  - schema 2: `terms-v2.ts` TermsV2 and its validity · `classes.ts` the class table and its root ·
-    `claim.ts` the hidden first claim, with `elligator.ts` and `x25519.ts` · `seatbook.ts` the seat book's bytes ·
-    `seat-sale.ts` a seat sale as a reader sees it · `reader-v2.ts` the reader rule (hidden claims, seat sales,
-    fetch by poster; resumable from a checkpoint) · `checkpoint-v2.ts` a door's checkpoint as bytes, sealed
-    (AES-256-GCM under a key from a device-only secret and the claim secret), and the door file a door reopens from
-    without the network (PROVISIONAL) · `door-v2.ts` scanner checks for one lead device; `scanAndKeep` writes an
-    admission before green is shown · `refuse.ts` a signed refusal as bytes and QR text (PROVISIONAL)
-  - the buyer's device: `witnessed.ts` checks what a payment witness answered against the order and the terms ·
-    `order.ts` pads an order with decoys, so its size shows only to within a step
-  - `chain/` (entry point `receipt-pool/chain`) reads one event at one finalised block from two RPC operators,
-    which must agree byte for byte; records and payloads from either, or any other source, checked against the
-    head and the roots; resumes from a checkpoint (schema 1). On schema 2 (`seat-sync.ts`) it reads the batches of
-    the keys the reader asks for, each key's records proven against its own head, and a seat book's sales, proven
-    against the book's head of the event's sales: only that head must agree between the operators. It resumes
-    from a checkpoint: each key's records from its own head there, the sales from the head of sales there; one it
-    cannot carry on from is read from the start (and says why), one the chain contradicts fails
-- `poster/` - a poster (its own package; dependency `viem`). Takes entries from tills and, through an open
-  endpoint, from holders; a till signs each request with its own key (the poster holds no till secret) and
-  is sure of its share of each batch, so one till's flood holds no other back; posts a batch each timetable window and each booked slot, from keys in rotation, at
-  times, fees and keys that never depend on what is queued. Every entry and every signed transaction is on disk
-  (an fsynced journal) before it is acknowledged or sent; an entry leaves only when its batch is final, and goes
-  back only when nothing can bring its batch back. A standby mode posts in turns decided from block times (§9): the
-  main poster every window's first half, and the second half once its own batch landed in the first; the standby
-  only the second half of a window with no main batch in it, so no window holds a batch of each. Each reads the
-  batches of the two poster sets' keys and no others: an entry a batch of either set carries is not placed again,
-  and a batch of any other key settles nothing. A mirror mode stores every final batch, junk included,
-  on Swarm as the chunk it already is (`POST /chunks`, span and payload) and checks the address the Bee gives back
-  against the stream's root; it never skips a batch whose payload it could not get. Record pages are not written yet.
-- `contracts/` - the stream, the registry and the key store (Solidity, Foundry; immutable, no admin). Terms and
-  notes are kept as contract code. A pinned build (`foundry.toml`, no metadata hash) and a CREATE2 deploy script,
-  so the addresses follow from the build alone; `test/Build.t.sol` fails if the bytecode moves. The tests read
-  `vectors/` and a fixture made by this library (`scripts/gen-contract-fixtures.ts`). Also the seat book
-  (`SeatBook.sol`, DRAFT; `src/seatbook.ts` is its mirror), whose tests need the P-256 check at 0x100 and run under
-  the `osaka` profile; `test/SeatBookBuild.t.sol` pins its build under both. `test/SeatBookGas.t.sol` measures what
-  its calls cost a sender (`npm run contracts:gas`).
-- `vectors/` - test vectors (JSON), pinned by `npm run vectors:check`; a format marked PROVISIONAL in the spec may
-  still change, and its vectors with it. Every key in them is a TEST key derived from a public label.
-- `scripts/gen-vectors.ts` - regenerates the vectors; refuses to write a reader or door case whose
-  result differs from its hand-written expectation (`scripts/lib/*-cases.ts`).
-- `py/` - a second reader in Python, standard library only, written from the format text and the vectors
-  without this library's code: schema 1 (`read.py`) and schema 2 with seat sales (`read_v2.py`).
-- `scripts/differential.ts` - random streams read by both readers; every output must agree.
-  `scripts/differential-v2.ts` does the same on schema 2, holds each kind of verdict to a minimum count, and
-  checks that a read never changes its mind: a stream cut at an earlier block judges every sale as the whole does.
-- `scripts/bee-check.ts` - stores the vectors' chunks on a local test Bee and compares addresses (run against a
-  Bee with API 7.3.0 on an fdp-play cluster: all four addresses match and read back; `npm test` checks the same
-  addresses against Swarm's own JavaScript library).
+## The problem
 
-## Use
+Selling tickets today means trusting one company's database: it decides who gets in, and it knows everyone who
+bought. Putting tickets on a chain fixes the first part and makes the second worse: now everybody can watch each sale,
+each transfer and each wallet.
 
-Node 20.11 or later; the contracts need [Foundry](https://getfoundry.sh) (measured and pinned with 1.5.1).
+Receipt Pool keeps the good half of both:
+
+| | A ticket company | Ordinary tickets on a chain | Receipt Pool |
+|---|---|---|---|
+| Who bought a ticket | the company knows | anyone can see the wallet | hidden from the public |
+| Who it was passed on to | the company knows | anyone can see the wallet | hidden from the public |
+| How many have sold | the company knows | anyone can count them | hidden from the public, except for seated events |
+| What the door relies on | the company's server | the chain | the chain |
+
+The organiser still sees their own event, and whoever takes a payment still sees that sale.
+[Who can see what](#who-can-see-what) has the detail.
+
+## How it works
+
+```mermaid
+flowchart LR
+  O[Organiser] -- "PUBLIC: event and total tickets" --> R[(Registry)]
+  B[Buyer's phone] -- "order, with a random-looking tag" --> W[Payment witness]
+  W -- "signs: paid, slot 42" --> B
+  B -- "SEALED: the sale" --> P[Poster]
+  P -- "SEALED: 25 entries a batch, real and filler" --> S[(Stream)]
+  B -- "QR code" --> D[Door phone]
+  S --> D
+  R --> D
+```
+
+Anyone can see that an event exists and how many tickets it has in total. The public can't see who bought them or,
+unless the event is seated, how many have sold.
+
+1. **The organiser registers an event** with a fixed number of tickets. The supply is public and can never grow, so an
+   event can't be oversold.
+2. **The buyer's phone makes the ticket's secret.** Whoever takes the payment signs "paid" for one numbered slot. They
+   never learn the secret, so they can't follow the ticket afterwards.
+3. **The sale becomes a sealed 160-byte entry.** A gift, return, void or reissue is one too, and they all look alike.
+4. **A poster sends entries to the chain in batches of 25** on a timetable, filling the empty places with random
+   bytes. Without an event's key, nobody can tell an entry from filler.
+5. **The door reads the chain and decides for itself.** It holds the event's key, so it finds the event's own entries.
+   Once it has synced it works offline.
+
+There is no zero-knowledge proof system, trusted setup or token. It is built from hashes, ordinary signatures and one
+key agreement: keccak-256, secp256k1, P-256 and X25519.
+
+**Seated events are different.** Their seats are sold through a contract that checks each sale itself, so the public
+can see which seats are sold and when, but not who bought them or where they go next.
+
+## Try it
+
+You need Node 22 or later. Nothing here touches a real chain.
 
 ```
-git submodule update --init   # forge-std, for the contracts' tests: a plain clone leaves its folder empty
+git clone https://github.com/yea-80y/receipt-pool.git
+cd receipt-pool
 npm install
-npm test                   # cross-checks (viem, Swarm BMT), properties, vector runner, freshness
-npm run vectors:check      # the vector files match the generator
-npm run test:python        # the Python reader against the vectors
-npm run differential -- --streams 300 --seed 1
-npm run differential:v2    # schema 2: 300 streams, both readers, with seat sales
-npm run fixtures:contracts:check   # the contracts' fixtures match the generator
-npm run bee-check -- --bee http://127.0.0.1:11633 --batch <batch id>   # local test cluster only
-npm run contracts:test     # the contracts (Foundry); the seat book's tests are skipped here, and say so
-npm run contracts:test:osaka  # the same under the osaka EVM, which has the P-256 check: includes the seat book
-npm run contracts:gas      # what each seat book call costs a sender, one transaction at a time
-npm run test:chain         # the chain reader against local anvil chains (needs anvil and forge)
-cd poster && npm install && npm test && npm run test:chain   # the poster, alone and against anvil
+npm run example
 ```
 
-Writing another implementation: start from `test/vectors.test.ts`, which reads only `vectors/`;
-`vectors/README.md` describes the files.
-
-### Deploying the contracts
-
-To a test chain only, for now: nothing here is audited, and a deployed contract cannot be changed.
+That runs one ticket's life in memory, from sale to door to gift ([`examples/one-ticket.ts`](examples/one-ticket.ts)):
 
 ```
-cd contracts
-forge script script/Deploy.s.sol --rpc-url <rpc>                         # a simulation: says what is missing
-forge script script/Deploy.s.sol --rpc-url <rpc> --broadcast --account <a forge keystore account>
-forge script script/Deploy.s.sol --rpc-url <rpc>                         # the check: all four "already there, skipped"
+Alice, before her entry is on the stream         admit (by-promise)
+Alice, once it is                                admit (on-chain)
+the same code again                              refuse (already-in)
+a code Bob made up                               refuse (another-owner)
+after the gift: Alice's old code                 refuse (another-owner)
+after the gift: Bob's code                       admit (on-chain)
 ```
 
-The chain needs the CREATE2 factory at `0x4e59b44847b379578588920cA78FbF26c0B4956C`, an EVM of Prague's level and, for
-the seat book, the P-256 check at `0x100`. Use the default profile, which is the pinned build; `osaka` and `gas` are
-for tests. The addresses follow from the build and the salt, so they are the same on every such chain. The script
-sends only what is missing, and refuses before sending anything if other code is at one of the four addresses. Its own
-final checks run in forge's simulation: the third command is the one that reads the chain.
+The heart of it, from that file. The buyer's phone seals the sale, and the door reads the stream and scans the code:
 
-## Security
+```ts
+import { DoorV2, buildDoorViewV2, sealClaim, startClaim } from "receipt-pool";
 
-See [SECURITY.md](SECURITY.md).
+// On the buyer's phone: a fresh secret. Only the tag is sent with the order.
+const claim = startClaim();
+// ...the witness signs `paid` for that tag, and the phone checks it with checkWitnessed...
+const sealed = sealClaim(ctx, claimKey.public, claim.secret, paid, paidSignature);
+// sealed.entry goes to a poster. sealed.ticketSecret stays on the phone.
+
+// On the door phone: what the chain said at one block, read with the event's claim key.
+const door = new DoorV2(buildDoorViewV2(pins, sync, claimKey.secret));
+const verdict = door.scan(qrBytes, deviceTime); // { result: "admit", reason: "on-chain", slot: 42, ... }
+```
+
+A real door uses `scanAndKeep`, which saves the admission before it shows green. The package isn't on npm yet.
+
+## What works today
+
+| | |
+|---|---|
+| Specification | Written: [SPEC.md](SPEC.md). Numbers marked (P) and formats marked PROVISIONAL may still change |
+| TypeScript library | Built: sealing, reading, the door, and syncing from two chain operators that must agree |
+| Second reader, in Python | Built separately from the spec; both readers must agree on every test vector and on random streams |
+| Contracts | Built: stream, registry, key store. The seat book is a draft. All immutable, with no admin and no funds held |
+| Poster | Built: main, standby and mirror modes |
+| Hiding rushes (rate levels and passes) | Designed, **not built**. Today the poster runs at one steady speed |
+| Several door phones for one event | Sketched, **not built**. Today one phone scans |
+| Buyer and door apps | Not in this repository |
+| Audit | **None yet** |
+
+## Who can see what
+
+| Who | Can see | Can't see |
+|---|---|---|
+| The public | that an event exists and its supply; that batches are posted | which entries are real, how many tickets sold (unseated events), who bought, who gave one to whom |
+| The public, seated events | also which seats are sold, and when | who bought them, or any later transfer |
+| Whoever takes the payment | the sales it signs | where a ticket goes afterwards |
+| The poster | sealed entries as they arrive | what is in them; it can't forge, change or take a ticket |
+| The organiser and its door | everything about their own event, by address | any other event |
+
+This is the short version. [SPEC.md §12](SPEC.md#12-privacy---who-learns-what-informative) has the full table and says
+plainly where the limits are.
+
+## Find your way around
+
+| Path | What's there |
+|---|---|
+| [`SPEC.md`](SPEC.md) | the specification; start with §1 and §2 |
+| [`examples/`](examples/) | the example above |
+| [`src/`](src/) | the TypeScript library; `receipt-pool/chain` is the part that reads a chain |
+| [`contracts/`](contracts/) | the Solidity contracts and their tests (Foundry) |
+| [`poster/`](poster/) | the posting service, with its [operator's guide](poster/README.md) |
+| [`vectors/`](vectors/) | the test vectors, described in [their own README](vectors/README.md) |
+| [`py/`](py/) | the Python reader, standard library only |
+| [`docs/CODE_MAP.md`](docs/CODE_MAP.md) | what each file does, in detail |
+
+**Writing it in another language?** Start from [`test/vectors.test.ts`](test/vectors.test.ts), which reads only
+`vectors/`. If your version agrees with every vector, it reads tickets the way this one does.
+
+## Run the tests
+
+```
+npm test                      # the library: vectors, properties, cross-checks against viem and Swarm's own library
+npm run test:python           # the Python reader against the same vectors
+npm run differential:v2       # random streams through both readers, which must agree
+```
+
+The contracts and the chain tests also need [Foundry](https://getfoundry.sh) 1.5.1:
+
+```
+git submodule update --init   # forge-std
+npm run contracts:test:osaka  # every contract test, the seat book's included
+npm run test:chain            # the chain reader against local chains
+cd poster && npm install && npm test && npm run test:chain
+```
+
+The full suites take several minutes. The [tests workflow](.github/workflows/tests.yml) runs them on every push and
+pull request. [docs/CODE_MAP.md](docs/CODE_MAP.md) lists the other checks and how to deploy to a test chain.
+
+## Help us find what's wrong
+
+- **A question, an idea or a bug:** [open an issue](https://github.com/yea-80y/receipt-pool/issues). See
+  [CONTRIBUTING.md](CONTRIBUTING.md) for what helps most right now.
+- **A security problem:** please report it privately, as [SECURITY.md](SECURITY.md) explains.
 
 ## License
 
-MIT - see [LICENSE](LICENSE).
+[MIT](LICENSE)
