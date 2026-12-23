@@ -22,7 +22,9 @@ contract SeatBookTest is SeatBookBase {
     bytes32 internal constant DOM_PAID = keccak256("receipt-pool/v1/sb-paid");
     bytes32 internal constant DOMAIN_TYPEHASH = keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 internal constant SEAT_PASS = keccak256("SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)");
-    bytes32 internal constant SEAT_PAID = keccak256("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)");
+    bytes32 internal constant SEAT_PAID = keccak256("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32[] seats,uint48 paidUntil)");
+    /// The payment before it named the whole list: one signature a seat.
+    bytes32 internal constant SEAT_PAID_ONE = keccak256("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)");
     bytes32 internal constant DOM_RESERVE = keccak256("receipt-pool/v1/sb-reserve");
     bytes32 internal constant DOM_BUY = keccak256("receipt-pool/v1/sb-buy");
     address internal constant RETURN = address(uint160(uint256(keccak256("receipt-pool/v1/return"))));
@@ -101,16 +103,20 @@ contract SeatBookTest is SeatBookBase {
         for (uint256 i = 0; i < n; i++) p[i] = _pass(e, pk, i);
     }
 
+    function _paidDigest(address at, bytes32 e, uint256 pk, uint32[] memory seats, uint48 until) internal view returns (bytes32) {
+        return _typedAt(at, keccak256(abi.encode(SEAT_PAID, e, _keyId(pk), keccak256(abi.encodePacked(seats)), until)));
+    }
+
     function _paidDigest(address at, bytes32 e, uint256 pk, uint32 seat, uint48 until) internal view returns (bytes32) {
-        return _typedAt(at, keccak256(abi.encode(SEAT_PAID, e, _keyId(pk), seat, until)));
+        return _paidDigest(at, e, pk, _s(seat), until);
     }
 
-    function _paidBy(uint256 signer, bytes32 e, uint256 pk, uint32 seat) internal view returns (bytes memory) {
-        return _sig(signer, _paidDigest(address(book), e, pk, seat, FAR));
+    function _paidBy(uint256 signer, bytes32 e, uint256 pk, uint32[] memory seats) internal view returns (bytes memory) {
+        return _sig(signer, _paidDigest(address(book), e, pk, seats, FAR));
     }
 
-    function _paid(bytes32 e, uint256 pk, uint32 seat) internal view returns (bytes memory) {
-        return _paidBy(PAY, e, pk, seat);
+    function _paid(bytes32 e, uint256 pk, uint32[] memory seats) internal view returns (bytes memory) {
+        return _paidBy(PAY, e, pk, seats);
     }
 
     function _reserveDigest(address at, bytes32 e, uint32[] memory seats) internal view returns (bytes32) {
@@ -137,13 +143,12 @@ contract SeatBookTest is SeatBookBase {
     function _purchaseOf(bytes32 e, uint256 pk, uint32[] memory seats) internal view returns (SeatBook.Purchase memory p) {
         uint256 n = seats.length;
         p.seats = seats;
-        p.paid = new bytes[](n);
+        p.paid = _paid(e, pk, seats);
         p.owners = new address[](n);
         p.refs = new bytes32[](n);
         p.keyPart = keccak256(abi.encode("key part", pk));
         p.paidUntil = FAR;
         for (uint256 i = 0; i < n; i++) {
-            p.paid[i] = _paid(e, pk, seats[i]);
             p.owners[i] = address(uint160(uint256(keccak256(abi.encode("owner", pk, i)))));
             p.refs[i] = keccak256(abi.encode("ref", pk, i));
         }
@@ -262,7 +267,13 @@ contract SeatBookTest is SeatBookBase {
         book.register(bytes32("e3"), pay, pass, ORGANISER, 10, 30, 929, 2); // a notice one second short of a reservation + 15 minutes
         vm.expectRevert(SeatBook.BadEvent.selector);
         book.register(bytes32("e3"), pay, pass, ORGANISER, 10, type(uint32).max, type(uint32).max, 2); // the sum does not wrap round
-        book.register(bytes32("e3"), pay, pass, address(0), 1, 0, 900, 1); // the edges are allowed, and so is no controller
+        vm.expectRevert(SeatBook.BadEvent.selector);
+        book.register(bytes32("e3"), pay, pass, ORGANISER, 10, 0, 900, 2); // reservations that would never be live
+        vm.expectRevert(SeatBook.BadEvent.selector);
+        book.register(bytes32("e3"), pay, pass, pay, 10, 30, 930, 2); // a controller that is the pay witness
+        vm.expectRevert(SeatBook.BadEvent.selector);
+        book.register(bytes32("e3"), pay, pass, pass, 10, 30, 930, 2); // ... or the pass witness
+        book.register(bytes32("e3"), pay, pass, address(0), 1, 1, 901, 1); // the edges are allowed, and so is no controller
         (address stillPay,,,,, address stillPass,, address stillController) = book.events(ev);
         assertEq(stillPay, pay);
         assertEq(stillPass, pass);
@@ -322,11 +333,11 @@ contract SeatBookTest is SeatBookBase {
         address[4] memory others = [address(this), ORGANISER, address(0xBEEF), vm.addr(PAY)];
         for (uint256 i = 0; i < others.length; i++) {
             vm.prank(others[i]);
-            bytes32 k = book.register(salt, vm.addr(PAY), vm.addr(PASS), others[i], SEATS, WINDOW, NOTICE, MAX);
+            bytes32 k = book.register(salt, vm.addr(PAY), vm.addr(PASS), ORGANISER, SEATS, WINDOW, NOTICE, MAX);
             assertTrue(k != poolKey);
             assertEq(k, _poolKey(others[i], salt));
             vm.prank(others[i]);
-            k = book.register(poolKey, vm.addr(PAY), vm.addr(PASS), others[i], SEATS, WINDOW, NOTICE, MAX); // the key as a salt
+            k = book.register(poolKey, vm.addr(PAY), vm.addr(PASS), ORGANISER, SEATS, WINDOW, NOTICE, MAX); // the key as a salt
             assertTrue(k != poolKey);
         }
         (address pay,,,,,,,) = book.events(poolKey);
@@ -511,7 +522,7 @@ contract SeatBookTest is SeatBookBase {
         vm.expectRevert(_taken(7));
         book.reserve(ev, _s(7), junk, p, FAR);
         SeatBook.Purchase memory q = _purchaseOf(ev, B, _s(7));
-        q.paid[0] = new bytes(65);
+        q.paid = new bytes(65);
         _sendReverts(ev, junk, q, _taken(7));
     }
 
@@ -568,35 +579,93 @@ contract SeatBookTest is SeatBookBase {
         uint32[] memory seats = _s(59, 60);
         SeatBook.Purchase memory p = _purchaseOf(ev, A, seats);
         SeatBook.Key memory k = _buyKey(ev, A, p);
-        bytes memory t0 = p.paid[0];
-        bytes memory t1 = p.paid[1];
-        bytes[15] memory wrong = [
-            t1, // paid for the other seat of the group
-            _paid(ev, A, 58), // paid for a seat not asked for
-            _paid(ev, B, 59), // another buyer's
-            _paidBy(PASS, ev, A, 59), // the pass witness cannot sell
-            _paidBy(STRANGER, ev, A, 59),
+        bytes memory good = p.paid;
+        bytes32 listed = keccak256(abi.encodePacked(seats));
+        bytes[21] memory wrong = [
+            _paid(ev, A, _s(59)), // paid for one seat of the group
+            _paid(ev, A, _s(60)), // ... or the other
+            _paid(ev, A, _s(58, 59)), // paid for another group
+            _paid(ev, A, _s(60, 59)), // these seats in another order
+            _paid(ev, A, _s(58, 59, 60)), // paid for more than is asked for
+            _paid(ev, B, seats), // another buyer's
+            _paidBy(PASS, ev, A, seats), // the pass witness cannot sell
+            _paidBy(STRANGER, ev, A, seats),
             _pass(ev, A, 0), // a reservation pass as payment
             _sig(PAY, _passDigest(address(book), ev, A, 59, FAR)), // the pay witness over a pass message
-            _sig(PAY, keccak256(abi.encode(DOM_PAID, address(book), ev, _keyId(A), uint32(59), FAR))), // this payment's OLD raw digest
-            _paid(bytes32("other"), A, 59), // another event's
-            _sig(PAY, _paidDigest(address(0xB00C), ev, A, 59, FAR)), // B: a payment for another book
-            _sig(PAY, keccak256(abi.encode(DOM_PAID, ev, _keyId(A), uint32(59), FAR))), // B: the prototype's message, which named no book
-            _sig(PAY, keccak256(abi.encode(keccak256("receipt-pool/proto-seat5/paid"), address(book), ev, _keyId(A), uint32(59), FAR))), // E
+            _sig(PAY, _typedAt(address(book), keccak256(abi.encode(SEAT_PAID_ONE, ev, _keyId(A), uint32(59), FAR)))), // the one-seat payment before this one
+            _sig(PAY, _typedAt(address(book), keccak256(abi.encode(SEAT_PAID_ONE, ev, _keyId(A), listed, FAR)))), // this payment under the old type
+            _sig(PAY, _typedAt(address(book), keccak256(abi.encode(SEAT_PAID, ev, _keyId(A), keccak256(abi.encode(seats)), FAR)))), // the list with its offset and length
+            _sig(PAY, keccak256(abi.encode(DOM_PAID, address(book), ev, _keyId(A), uint32(59), FAR))), // the raw digest before typed data
+            _paid(bytes32("other"), A, seats), // another event's
+            _sig(PAY, _paidDigest(address(0xB00C), ev, A, seats, FAR)), // B: a payment for another book
+            new bytes(0),
             new bytes(65),
-            _cut(t0, 64),
-            _withV(t0, 0)
+            _cut(good, 64),
+            _withV(good, 0),
+            abi.encodePacked(good, good) // two signatures, one a seat, as before
         ];
         for (uint256 i = 0; i < wrong.length; i++) {
-            p.paid[0] = wrong[i];
+            p.paid = wrong[i];
             _sendReverts(ev, k, p, _sel(SeatBook.BadToken.selector));
         }
-        (p.paid[0], p.paid[1]) = (t1, t0); // the two payments swapped
-        _sendReverts(ev, k, p, _sel(SeatBook.BadToken.selector));
-        (p.paid[0], p.paid[1]) = (_twin(t0), t1);
+        p.paid = _twin(good);
         book.buy(ev, p, k);
         assertEq(_state(ev, 59), 2);
         assertEq(_state(ev, 60), 2);
+    }
+
+    // ---------- one payment, one list: signatures never add up and never divide ----------
+
+    /// A pays for one seat and loses it to a reservation; the witness signs a replacement for the same payment, with
+    /// the same time. The reservation runs out, so both seats are free: A still gets one of them, not both.
+    function test_M1_a_replacement_signature_does_not_add_a_seat() public {
+        _reserve(ev, B, _s(5));
+        bytes memory forFive = _paid(ev, A, _s(5));
+        bytes memory forSix = _paid(ev, A, _s(6));
+        vm.warp(T0 + WINDOW);
+        assertEq(_state(ev, 5), 0);
+        assertEq(_state(ev, 6), 0);
+        SeatBook.Purchase memory both = _purchaseOf(ev, A, _s(5, 6));
+        bytes[4] memory tries = [forFive, forSix, abi.encodePacked(forFive, forSix), abi.encodePacked(forSix, forFive)];
+        for (uint256 i = 0; i < tries.length; i++) {
+            both.paid = tries[i];
+            _buyReverts(ev, A, both, _sel(SeatBook.BadToken.selector));
+        }
+        _send(ev, A, _purchaseOf(ev, A, _s(6)));
+        _buyReverts(ev, A, _purchaseOf(ev, A, _s(5)), _sel(SeatBook.KeyUsed.selector)); // and the first list is dead with it
+        assertEq(_state(ev, 5), 0);
+    }
+
+    /// A pays for a pair, one of its seats is sold to another key, and the witness gives the money back. The payment
+    /// buys nothing any more, though its time has not run out and the other seat is free.
+    function test_M1_a_payment_for_a_pair_is_dead_once_one_of_them_is_sold() public {
+        SeatBook.Purchase memory pair = _purchaseOf(ev, A, _s(5, 6));
+        _send(ev, B, _purchaseOf(ev, B, _s(5)));
+        _buyReverts(ev, A, pair, _taken(5));
+        SeatBook.Purchase memory rest = _purchaseOf(ev, A, _s(6));
+        rest.paid = pair.paid;
+        _buyReverts(ev, A, rest, _sel(SeatBook.BadToken.selector));
+        assertEq(_state(ev, 6), 0);
+    }
+
+    /// Whatever two different lists are, the payment for one never buys the other.
+    function testFuzz_M1_a_payment_buys_its_own_list_only(uint256 paidMask, uint256 askedMask) public {
+        uint32[] memory paidFor = _fromMask(paidMask);
+        uint32[] memory asked = _fromMask(askedMask);
+        SeatBook.Purchase memory p = _purchaseOf(ev, A, asked);
+        p.paid = _paid(ev, A, paidFor);
+        if (keccak256(abi.encode(paidFor)) == keccak256(abi.encode(asked))) _send(ev, A, p);
+        else _buyReverts(ev, A, p, _sel(SeatBook.BadToken.selector));
+    }
+
+    /// 1 to MAX seats, ascending, out of the first six, so that equal, nested and overlapping lists are common.
+    function _fromMask(uint256 mask) internal pure returns (uint32[] memory s) {
+        uint256 n;
+        uint32[] memory all = new uint32[](MAX);
+        for (uint32 q = 0; q < 6 && n < MAX; q++) if ((mask >> q) & 1 == 1) all[n++] = q;
+        if (n == 0) return _s(uint32(mask >> 8) % 6);
+        s = new uint32[](n);
+        for (uint256 i = 0; i < n; i++) s[i] = all[i];
     }
 
     function test_payment_is_for_one_seat_and_a_lost_race_needs_a_new_signature() public {
@@ -606,7 +675,7 @@ contract SeatBookTest is SeatBookBase {
         _buyReverts(ev, A, mine, _taken(5));
         // The same payment cannot be pointed at seat 6...
         SeatBook.Purchase memory moved = _purchaseOf(ev, A, _s(6));
-        moved.paid[0] = mine.paid[0];
+        moved.paid = mine.paid;
         _buyReverts(ev, A, moved, _sel(SeatBook.BadToken.selector));
         // ...until the witness signs for seat 6. A's key was not used up by the lost race.
         _send(ev, A, _purchaseOf(ev, A, _s(6)));
@@ -615,7 +684,7 @@ contract SeatBookTest is SeatBookBase {
 
     function test_one_payment_cannot_pay_for_two_seats() public {
         SeatBook.Purchase memory p = _purchaseOf(ev, A, _s(1, 2));
-        p.paid[1] = p.paid[0];
+        p.paid = _paid(ev, A, _s(1));
         _buyReverts(ev, A, p, _sel(SeatBook.BadToken.selector));
     }
 
@@ -625,9 +694,6 @@ contract SeatBookTest is SeatBookBase {
         _buyReverts(ev, A, p, _sel(SeatBook.BadGroup.selector));
         p = _purchaseOf(ev, A, _s(1, 2));
         p.refs[0] = bytes32(0);
-        _buyReverts(ev, A, p, _sel(SeatBook.BadGroup.selector));
-        p = _purchaseOf(ev, A, _s(1, 2));
-        p.paid = new bytes[](1);
         _buyReverts(ev, A, p, _sel(SeatBook.BadGroup.selector));
         // Lists of the wrong length, every item in them good: only the count is wrong.
         address[] memory owners3 = new address[](3);
@@ -647,11 +713,6 @@ contract SeatBookTest is SeatBookBase {
         p.refs = refs3;
         _buyReverts(ev, A, p, _sel(SeatBook.BadGroup.selector));
         p.refs = refs1;
-        _buyReverts(ev, A, p, _sel(SeatBook.BadGroup.selector));
-        p = _purchaseOf(ev, A, _s(1, 2));
-        bytes[] memory paid3 = new bytes[](3);
-        (paid3[0], paid3[1], paid3[2]) = (p.paid[0], p.paid[1], p.paid[1]);
-        p.paid = paid3;
         _buyReverts(ev, A, p, _sel(SeatBook.BadGroup.selector));
         _buyReverts(ev, A, _purchaseOf(ev, A, new uint32[](0)), _sel(SeatBook.BadGroup.selector));
         _buyReverts(ev, A, _purchaseOf(ev, A, _run(1, MAX + 1)), _sel(SeatBook.BadGroup.selector));
@@ -684,9 +745,8 @@ contract SeatBookTest is SeatBookBase {
         (p.refs[0], p.refs[1]) = (p.refs[1], p.refs[0]);
         SeatBook.Purchase memory moved = _purchaseOf(ev, A, _s(1, 3)); // genuine payments for other seats, the first signature
         _sendReverts(ev, k, moved, _sel(SeatBook.BadSignature.selector));
-        p.paidUntil = FAR - 1; // the key does not sign the payments' time: other payments for the same seats buy the same
-        p.paid[0] = _sig(PAY, _paidDigest(address(book), ev, A, 1, FAR - 1));
-        p.paid[1] = _sig(PAY, _paidDigest(address(book), ev, A, 2, FAR - 1));
+        p.paidUntil = FAR - 1; // the key does not sign the payment's time: another payment for the same seats buys the same
+        p.paid = _sig(PAY, _paidDigest(address(book), ev, A, _s(1, 2), FAR - 1));
         book.buy(ev, p, k);
     }
 
@@ -718,7 +778,7 @@ contract SeatBookTest is SeatBookBase {
         _reserve(ev, A, _s(50));
         _reserveReverts(ev, B, _s(49, 50), _taken(50));
         SeatBook.Purchase memory p = _purchaseOf(ev, C, _s(48, 49));
-        p.paid[1] = p.paid[0];
+        p.paid = _paid(ev, C, _s(48));
         _buyReverts(ev, C, p, _sel(SeatBook.BadToken.selector));
         bytes memory after_ = book.seatMap(ev, 0, SEATS);
         before_[50] = 0x01;
@@ -767,7 +827,7 @@ contract SeatBookTest is SeatBookBase {
         vm.roll(8_000_000);
         _reserveReverts(ev, 1004, _s(10), _taken(10)); // and the block number in the word does not make it look free
         _buyReverts(ev, 1005, _purchaseOf(ev, 1005, _s(11)), _taken(11));
-        vm.warp(type(uint48).max); // nor does any time: a sale never runs out
+        vm.warp(type(uint48).max - WINDOW); // nor does any time a reservation can still be made at: a sale never runs out
         _reserveReverts(ev, 1007, _s(12), _taken(12));
         assertEq(book.seatMap(ev, 12, 1), hex"02");
     }
@@ -843,7 +903,7 @@ contract SeatBookTest is SeatBookBase {
     function test_a_payment_signature_works_until_its_time_and_not_a_second_after() public {
         uint48 until = uint48(T0 + 120);
         SeatBook.Purchase memory p = _purchaseOf(ev, A, _s(3));
-        p.paid[0] = _paidUntil(ev, A, 3, until);
+        p.paid = _paidUntil(ev, A, 3, until);
         SeatBook.Key memory k = _buyKey(ev, A, p);
         p.paidUntil = until + 1;
         _sendReverts(ev, k, p, _sel(SeatBook.BadToken.selector));
@@ -864,7 +924,7 @@ contract SeatBookTest is SeatBookBase {
         uint48 until = uint48(T0 + 120); // shorter than a reservation (WINDOW)
         assertLt(120, WINDOW);
         SeatBook.Purchase memory p = _purchaseOf(ev, A, _s(5));
-        p.paid[0] = _paidUntil(ev, A, 5, until);
+        p.paid = _paidUntil(ev, A, 5, until);
         p.paidUntil = until;
         SeatBook.Key memory k = _buyKey(ev, A, p);
         _reserve(ev, B, _s(5));
@@ -913,17 +973,6 @@ contract SeatBookTest is SeatBookBase {
         book.reserve(ev, seats, k, p, until);
         vm.expectRevert(SeatBook.BadToken.selector);
         book.reserve(ev, seats, k, p, until + 60);
-    }
-
-    function test_payments_of_one_call_share_one_time() public {
-        uint48 until = uint48(T0 + 120);
-        SeatBook.Purchase memory p = _purchaseOf(ev, A, _s(20, 21));
-        (p.paid[0], p.paid[1]) = (_paidUntil(ev, A, 20, until), _paidUntil(ev, A, 21, until + 60));
-        SeatBook.Key memory k = _buyKey(ev, A, p);
-        p.paidUntil = until;
-        _sendReverts(ev, k, p, _sel(SeatBook.BadToken.selector));
-        p.paidUntil = until + 60;
-        _sendReverts(ev, k, p, _sel(SeatBook.BadToken.selector));
     }
 
     // ---- The controller: close sales at once, replace the witnesses after notice. Nothing else, and nobody else. ----
@@ -1032,8 +1081,16 @@ contract SeatBookTest is SeatBookBase {
         (address nowPay, address nowPass) = _witnesses(ev);
         assertEq(nowPay, vm.addr(PAY));
         assertEq(nowPass, vm.addr(PASS));
-        // at the hour, anyone may put it into force
+        // in the last second of the notice an old payment naming that very second still buys, and nothing replaces it
         vm.warp(T0 + 50 + NOTICE);
+        vm.expectRevert(SeatBook.TooEarly.selector);
+        book.replaceWitnesses(ev);
+        SeatBook.Purchase memory last = _purchaseOf(ev, B, _s(2));
+        last.paid = _paidUntil(ev, B, 2, from);
+        last.paidUntil = from;
+        _send(ev, B, last);
+        // a second later anyone may put it into force
+        vm.warp(T0 + 50 + NOTICE + 1);
         vm.expectEmit(true, false, false, true);
         emit WitnessesReplaced(ev, pay, pass);
         vm.prank(address(0xBEEF));
@@ -1052,7 +1109,7 @@ contract SeatBookTest is SeatBookBase {
         _send(ev, B, _purchaseOf(ev, B, _s(9))); // sold under the old witnesses
         vm.prank(ORGANISER);
         book.proposeWitnesses(ev, vm.addr(PAY2), vm.addr(PASS2));
-        vm.warp(T0 + NOTICE);
+        vm.warp(T0 + NOTICE + 1);
         book.replaceWitnesses(ev);
         assertEq(_state(ev, 9), 2); // a sold seat stays sold
         // old passes and old payments are dead
@@ -1063,9 +1120,9 @@ contract SeatBookTest is SeatBookBase {
         book.reserve(ev, seats, _reserveKey(ev, C, seats), _one(_sig(PASS2, _passDigest(address(book), ev, C, 0, FAR))), FAR);
         assertEq(_state(ev, 5), 1);
         SeatBook.Purchase memory p = _purchaseOf(ev, C, seats);
-        p.paid[0] = _sig(PASS2, _paidDigest(address(book), ev, C, 5, FAR)); // the new PASS witness still cannot sell
+        p.paid = _sig(PASS2, _paidDigest(address(book), ev, C, 5, FAR)); // the new PASS witness still cannot sell
         _buyReverts(ev, C, p, _sel(SeatBook.BadToken.selector));
-        p.paid[0] = _sig(PAY2, _paidDigest(address(book), ev, C, 5, FAR));
+        p.paid = _sig(PAY2, _paidDigest(address(book), ev, C, 5, FAR));
         _send(ev, C, p);
         assertEq(_state(ev, 5), 2);
     }
@@ -1075,14 +1132,53 @@ contract SeatBookTest is SeatBookBase {
         book.closeSales(ev);
         book.proposeWitnesses(ev, vm.addr(PAY2), vm.addr(PASS2));
         vm.stopPrank();
-        vm.warp(T0 + NOTICE - 1);
-        _reserveReverts(ev, A, _s(1), _sel(SeatBook.Closed.selector)); // closed through the whole notice: the thief's key is useless
         vm.warp(T0 + NOTICE);
+        _reserveReverts(ev, A, _s(1), _sel(SeatBook.Closed.selector)); // closed through the whole notice: the thief's key is useless
+        vm.warp(T0 + NOTICE + 1);
         book.replaceWitnesses(ev);
         assertEq(_closed(ev), false);
         uint32[] memory seats = _s(1);
         book.reserve(ev, seats, _reserveKey(ev, A, seats), _one(_sig(PASS2, _passDigest(address(book), ev, A, 0, FAR))), FAR);
         assertEq(_state(ev, 1), 1);
+    }
+
+    /// Closing withdraws the proposal made before it: nobody can use it to open the sales again,
+    /// whether its notice had passed or not. A proposal made after the close opens them, by its own notice.
+    function test_closing_withdraws_a_pending_proposal_and_only_a_later_one_reopens() public {
+        for (uint256 ripe = 0; ripe < 2; ripe++) {
+            bytes32 e = _register(bytes32(ripe + 100));
+            vm.startPrank(ORGANISER);
+            book.proposeWitnesses(e, vm.addr(PAY), vm.addr(PASS2)); // the same pay witness: the case the close is for
+            vm.warp(block.timestamp + (ripe == 1 ? NOTICE + 1 : 10));
+            vm.expectEmit(true, false, false, true);
+            emit SalesClosed(e);
+            vm.expectEmit(true, false, false, true);
+            emit ProposalWithdrawn(e);
+            book.closeSales(e);
+            vm.stopPrank();
+            (address pay, uint48 from, address pass) = book.proposals(e);
+            assertEq(pay, address(0));
+            assertEq(from, 0);
+            assertEq(pass, address(0));
+            vm.warp(block.timestamp + 10 * uint256(NOTICE));
+            vm.prank(address(0xBAD));
+            vm.expectRevert(SeatBook.NoProposal.selector);
+            book.replaceWitnesses(e);
+            assertEq(_closed(e), true);
+            _buyReverts(e, A, _purchaseOf(e, A, _s(9)), _sel(SeatBook.Closed.selector));
+            vm.prank(ORGANISER);
+            book.proposeWitnesses(e, vm.addr(PAY2), vm.addr(PASS2));
+            vm.warp(block.timestamp + NOTICE + 1);
+            book.replaceWitnesses(e);
+            assertEq(_closed(e), false);
+        }
+    }
+
+    function test_closing_with_no_proposal_says_only_that() public {
+        vm.recordLogs();
+        vm.prank(ORGANISER);
+        book.closeSales(ev);
+        assertEq(vm.getRecordedLogs().length, 1);
     }
 
     function test_a_proposal_can_be_withdrawn_or_made_again_and_the_notice_starts_again() public {
@@ -1095,6 +1191,10 @@ contract SeatBookTest is SeatBookBase {
         book.proposeWitnesses(ev, vm.addr(PAY2), address(0));
         vm.expectRevert(SeatBook.BadEvent.selector);
         book.proposeWitnesses(ev, vm.addr(PAY2), vm.addr(PAY2));
+        vm.expectRevert(SeatBook.BadEvent.selector);
+        book.proposeWitnesses(ev, ORGANISER, vm.addr(PASS2)); // the controller is never a witness
+        vm.expectRevert(SeatBook.BadEvent.selector);
+        book.proposeWitnesses(ev, vm.addr(PAY2), ORGANISER);
         book.proposeWitnesses(ev, vm.addr(PAY2), vm.addr(PASS2));
         vm.warp(T0 + NOTICE - 10);
         book.proposeWitnesses(ev, address(0x1111), address(0x2222)); // made again: the notice starts again
@@ -1128,14 +1228,14 @@ contract SeatBookTest is SeatBookBase {
         book.proposeWitnesses(e, vm.addr(PAY2), vm.addr(PASS2));
         vm.warp(T0 + 2000);
         _reserve(e, A, _s(4));
-        vm.warp(T0 + 7200 + 900);
+        vm.warp(T0 + 7200 + 900 + 1);
         book.replaceWitnesses(e);
         assertEq(_state(e, 4), 1); // still A's
         _reserveReverts(e, B, _s(4), _taken(4)); // the replacement freed nothing
         _reserveReverts(e, B, _s(5), _sel(SeatBook.BadToken.selector)); // and B's old pass is dead
         SeatBook.Purchase memory p = _purchaseOf(e, A, _s(4));
         _buyReverts(e, A, p, _sel(SeatBook.BadToken.selector)); // A's old payment signature too
-        p.paid[0] = _sig(PAY2, _paidDigest(address(book), e, A, 4, FAR));
+        p.paid = _sig(PAY2, _paidDigest(address(book), e, A, 4, FAR));
         _send(e, A, p);
         assertEq(_state(e, 4), 2);
     }
@@ -1155,7 +1255,7 @@ contract SeatBookTest is SeatBookBase {
         book.reserve(ev, seats, kHere, passThere, FAR);
         other.reserve(ev, seats, _key(A, _reserveDigest(address(other), ev, seats)), passThere, FAR);
         SeatBook.Purchase memory p = _purchaseOf(ev, B, _s(2));
-        p.paid[0] = _sig(PAY, _paidDigest(address(other), ev, B, 2, FAR));
+        p.paid = _sig(PAY, _paidDigest(address(other), ev, B, 2, FAR));
         _buyReverts(ev, B, p, _sel(SeatBook.BadToken.selector));
         other.buy(ev, p, _key(B, _buyDigest(address(other), ev, p)));
         // this book's own still work here, and the other book's sale is not this book's
@@ -1326,7 +1426,7 @@ contract SeatBookTest is SeatBookBase {
         k.s = bytes32(uint256(k.s) ^ 1);
         _sendReverts(ev, k, p, _sel(SeatBook.BadSignature.selector)); // the last check: after the head is folded
         p = _purchaseOf(ev, B, _s(10, 11));
-        p.paid[1] = p.paid[0];
+        p.paid = _paid(ev, B, _s(10));
         _buyReverts(ev, B, p, _sel(SeatBook.BadToken.selector));
         p = _purchaseOf(ev, B, _s(10, 11));
         p.owners[1] = RETURN;
@@ -1336,7 +1436,7 @@ contract SeatBookTest is SeatBookBase {
         _buyReverts(ev, B, p, _sel(SeatBook.BadKeyPart.selector));
         p = _purchaseOf(ev, B, _s(10, 11, 12));
         p.seats[2] = 2;
-        p.paid[2] = _paid(ev, B, 2);
+        p.paid = _paid(ev, B, p.seats);
         _buyReverts(ev, B, p, _badSeat(2));
         _buyReverts(ev, C, _purchaseOf(ev, C, _s(3, 10)), _taken(10));
         vm.prank(ORGANISER);

@@ -45,6 +45,9 @@ contract Registry {
         stream = stream_;
     }
 
+    /// @notice Sets the account's key, for every event it has. The account is `msg.sender`, here and in every call: on
+    /// a chain that takes deposits from another chain that includes code the account delegated to there (EIP-7702), so
+    /// an organiser's account is a contract on this chain, or a key that never signs such an authorisation anywhere.
     function setKey(address key) external {
         if (key == address(0)) revert ZeroKey();
         uint48 fromBatch = uint48(stream.count());

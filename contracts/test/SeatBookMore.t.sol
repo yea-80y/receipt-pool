@@ -282,9 +282,9 @@ contract SeatBookMoreTest is SeatBookKit {
     // ---------- d: signature twins ----------
     function test_d_a_witness_signatures_twin_is_accepted_and_gains_nothing() public {
         SeatBook.Purchase memory p = _purchase(ev, A, _s(5), PAY);
-        (bytes32 r, bytes32 s) = abi.decode(_cut(p.paid[0], 64), (bytes32, bytes32));
-        bytes1 v = p.paid[0][64];
-        p.paid[0] = abi.encodePacked(r, bytes32(SECP_N - uint256(s)), bytes1(uint8(v) == 27 ? 28 : 27)); // the twin
+        (bytes32 r, bytes32 s) = abi.decode(_cut(p.paid, 64), (bytes32, bytes32));
+        bytes1 v = p.paid[64];
+        p.paid = abi.encodePacked(r, bytes32(SECP_N - uint256(s)), bytes1(uint8(v) == 27 ? 28 : 27)); // the twin
         _buy(ev, A, p);
         assertEq(_state(ev, 5), 2); // accepted ...
         // ... and the key is spent and the seat sold: neither form pays for anything more
@@ -335,14 +335,14 @@ contract SeatBookMoreTest is SeatBookKit {
     // ---------- e: witness signature shapes ----------
     function test_e_odd_witness_signatures_are_refused() public {
         SeatBook.Purchase memory good = _purchase(ev, A, _s(5), PAY);
-        (bytes32 r, bytes32 s) = abi.decode(_cut(good.paid[0], 64), (bytes32, bytes32));
-        uint8 v = uint8(good.paid[0][64]);
+        (bytes32 r, bytes32 s) = abi.decode(_cut(good.paid, 64), (bytes32, bytes32));
+        uint8 v = uint8(good.paid[64]);
         bytes[11] memory bad = [
             bytes(""), // empty
-            _cut(good.paid[0], 1),
-            _cut(good.paid[0], 64), // 64 bytes: the compact form is not read
-            abi.encodePacked(good.paid[0], bytes1(0)), // 66
-            abi.encodePacked(good.paid[0], good.paid[0]), // 130
+            _cut(good.paid, 1),
+            _cut(good.paid, 64), // 64 bytes: the compact form is not read
+            abi.encodePacked(good.paid, bytes1(0)), // 66
+            abi.encodePacked(good.paid, good.paid), // 130
             abi.encodePacked(r, s, uint8(v - 27)), // v as 0 or 1
             abi.encodePacked(r, s, uint8(29)),
             abi.encodePacked(r, s, uint8(255)),
@@ -352,7 +352,7 @@ contract SeatBookMoreTest is SeatBookKit {
         ];
         for (uint256 i = 0; i < bad.length; i++) {
             SeatBook.Purchase memory p = _purchase(ev, A, _s(5), PAY);
-            p.paid[0] = bad[i];
+            p.paid = bad[i];
             _buyFails(ev, A, p, _sel(SeatBook.BadToken.selector));
             // the same shapes as a pass
             (SeatBook.Key memory k, bytes[] memory passes) = _reservation(ev, A, _s(5), PASS);
@@ -434,7 +434,7 @@ contract SeatBookMoreTest is SeatBookKit {
 
     // ---------- g: register edges ----------
     function test_g_the_notice_floor_is_reserveWindow_plus_MIN_NOTICE_exactly() public {
-        uint32[5] memory windows = [uint32(0), 1, 600, 86_400, type(uint32).max - 900];
+        uint32[5] memory windows = [uint32(1), 2, 600, 86_400, type(uint32).max - 900];
         for (uint256 i = 0; i < windows.length; i++) {
             bytes32 salt = bytes32(i + 100);
             uint256 floor = uint256(windows[i]) + book.MIN_NOTICE();
@@ -459,28 +459,37 @@ contract SeatBookMoreTest is SeatBookKit {
         (pay, seats, window, maxGroup, closed, passW, notice, controller) = book.events(e);
     }
 
-    /// RECORDED: a reserveWindow of 0 makes every reservation end the second it begins, so it is never live and
-    /// holds nothing. Its key is still spent as a reserver (and may still buy), and its passes are used up.
-    function test_g_a_reserve_window_of_zero_makes_reservations_that_are_never_live() public {
-        bytes32 e = _register(bytes32("zero"), 100, 0, 15 minutes, 4);
+    /// A reserveWindow of 0 would end every reservation the second it began, so it is refused. One second is the least:
+    /// live through its own block, over in the next second.
+    function test_g_the_least_reserve_window_is_one_second() public {
+        vm.expectRevert(_sel(SeatBook.BadEvent.selector));
+        book.register(bytes32("zero"), vm.addr(PAY), vm.addr(PASS), ORGANISER, 100, 0, 15 minutes, 4);
+        bytes32 e = _register(bytes32("one second"), 100, 1, 15 minutes + 1, 4);
         vm.expectEmit(true, false, false, true);
-        emit Reserved(e, _kid(A), _s(3, 4), uint64(T0));
+        emit Reserved(e, _kid(A), _s(3, 4), uint64(T0 + 1));
         _reserve(e, A, _s(3, 4));
-        assertEq(_state(e, 3), 0, "never live");
-        assertEq(_keyWord(e, _kid(A)), 1, "but the key is a reserver now");
-        (SeatBook.Key memory k, bytes[] memory passes) = _reservation(e, A, _s(5), PASS);
-        vm.expectRevert(_sel(SeatBook.KeyUsed.selector));
-        book.reserve(e, _s(5), k, passes, FAR);
-        _reserve(e, B, _s(3)); // another key takes the same seat in the same second
-        assertEq(_state(e, 3), 0);
-        _buy(e, C, _purchase(e, C, _s(3), PAY)); // and anyone may buy it
-        assertEq(_state(e, 3), 2);
-        _buy(e, A, _purchase(e, A, _s(4), PAY)); // the first reserver buys as any key does
-        assertEq(_state(e, 4), 2);
-        // while closed, a window of 0 means no seat can ever be bought: nothing is live to buy
-        vm.prank(ORGANISER);
-        book.closeSales(e);
-        _buyFails(e, B, _purchase(e, B, _s(7), PAY), _sel(SeatBook.Closed.selector));
+        assertEq(_state(e, 3), 1, "live in its own block");
+        vm.warp(T0 + 1);
+        assertEq(_state(e, 3), 0, "and over a second later");
+        _reserve(e, B, _s(3));
+        assertEq(_state(e, 3), 1);
+    }
+
+    /// `until` is added up in 48 bits and kept in 48: the last one that fits is stored whole, and past it the call
+    /// fails rather than keep a time cut short.
+    function test_g_a_reservations_end_never_wraps() public {
+        uint256 last = uint256(type(uint48).max);
+        vm.warp(last - WINDOW);
+        _reserve(ev, A, _s(1));
+        assertEq(_seatWord(ev, 1) & type(uint48).max, last);
+        vm.warp(last - WINDOW + 1);
+        (SeatBook.Key memory k, bytes[] memory passes) = _reservation(ev, B, _s(2), PASS);
+        vm.expectRevert(stdErrorArithmetic());
+        book.reserve(ev, _s(2), k, passes, FAR);
+    }
+
+    function stdErrorArithmetic() internal pure returns (bytes memory) {
+        return abi.encodeWithSignature("Panic(uint256)", 0x11);
     }
 
     event Reserved(bytes32 indexed eventKey, bytes32 keyId, uint32[] seats, uint64 until);
@@ -504,7 +513,7 @@ contract SeatBookMoreTest is SeatBookKit {
         vm.stopPrank();
         (, uint48 from,) = _proposal(ev);
         assertEq(from, T0 + NOTICE);
-        vm.warp(T0 + NOTICE);
+        vm.warp(T0 + NOTICE + 1);
         book.replaceWitnesses(ev);
         (address payNow, , , , bool closed, , ) = _ev(ev);
         assertEq(payNow, vm.addr(PAY));
@@ -567,25 +576,25 @@ contract SeatBookMoreTest is SeatBookKit {
         assertEq(_state(ev2, 5), 2);
     }
 
-    function _with(SeatBook.Purchase memory p, bytes[] memory paid) internal pure returns (SeatBook.Purchase memory q) {
+    function _with(SeatBook.Purchase memory p, bytes memory paid) internal pure returns (SeatBook.Purchase memory q) {
         q = SeatBook.Purchase(p.seats, paid, p.owners, p.refs, p.keyPart, p.paidUntil); // a new struct: `q = p` would alias
     }
 
     function test_j_a_pass_is_not_a_payment_and_a_payment_is_not_a_pass() public {
         SeatBook.Purchase memory p = _purchase(ev, A, _s(5), PAY);
-        p.paid[0] = _passSig(PASS, ev, A, 0, FAR); // a genuine pass for place 0, offered as the payment
+        p.paid = _passSig(PASS, ev, A, 0, FAR); // a genuine pass for place 0, offered as the payment
         _buyFails(ev, A, p, _sel(SeatBook.BadToken.selector));
-        p.paid[0] = _passSig(PAY, ev, A, 0, FAR); // even signed by the pay witness
+        p.paid = _passSig(PAY, ev, A, 0, FAR); // even signed by the pay witness
         _buyFails(ev, A, p, _sel(SeatBook.BadToken.selector));
         (SeatBook.Key memory k, bytes[] memory passes) = _reservation(ev, A, _s(5), PASS);
-        passes[0] = _paidSig(PAY, ev, A, 0, FAR); // a genuine payment (for seat 0), offered as the pass for place 0
+        passes[0] = _paidSig(PAY, ev, A, _s(0), FAR); // a genuine payment (for seat 0), offered as the pass for place 0
         vm.expectRevert(_sel(SeatBook.BadToken.selector));
         book.reserve(ev, _s(5), k, passes, FAR);
-        passes[0] = _paidSig(PASS, ev, A, 0, FAR); // even signed by the pass witness
+        passes[0] = _paidSig(PASS, ev, A, _s(0), FAR); // even signed by the pass witness
         vm.expectRevert(_sel(SeatBook.BadToken.selector));
         book.reserve(ev, _s(5), k, passes, FAR);
-        // place 0 and seat 0 are the same number: the type names are what keep the two messages apart
-        assertTrue(_paidDigest(ev, A, 0, FAR) != _passDigest(ev, A, 0, FAR));
+        // the type names keep the two messages apart
+        assertTrue(_paidDigest(ev, A, _s(0), FAR) != _passDigest(ev, A, 0, FAR));
     }
 
     // ---------- k: heads ----------
@@ -802,7 +811,7 @@ contract SeatBookMoreTest is SeatBookKit {
         if (mpropFrom[ei] == 0) {
             vm.expectRevert(_sel(SeatBook.NoProposal.selector));
             book.replaceWitnesses(evs[ei]);
-        } else if (block.timestamp < mpropFrom[ei]) {
+        } else if (block.timestamp <= mpropFrom[ei]) {
             vm.expectRevert(_sel(SeatBook.TooEarly.selector));
             book.replaceWitnesses(evs[ei]);
         } else {
@@ -814,7 +823,7 @@ contract SeatBookMoreTest is SeatBookKit {
     function _stepClose(uint256 ei) internal {
         vm.prank(ORGANISER);
         book.closeSales(evs[ei]);
-        mclosed[ei] = true;
+        (mclosed[ei], mpropFrom[ei]) = (true, 0); // a close withdraws the proposal made before it
     }
 
     function _stepWithdraw(uint256 ei) internal {
@@ -900,6 +909,7 @@ contract SeatBookMoreTest is SeatBookKit {
         for (uint256 k = 0; k < NK; k++) {
             uint256 w = _keyWord(evs[ei], kids[k]);
             assertEq(w, mkey[ei][k], "key state vs the model");
+            assertEq(book.keyState(evs[ei], kids[k]), w, "keyState vs the stored word");
             assertTrue(w >= lastKey[ei][k], "a key's state never goes back");
             lastKey[ei][k] = uint8(w);
         }

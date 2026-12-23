@@ -27,6 +27,7 @@ contract KeyStore {
         registry = registry_;
     }
 
+    /// @notice Adds a note to an event of the caller's. Also after the event is cancelled: its key may still be needed.
     function keep(bytes32 eventKey, bytes calldata note) external {
         (address account,,,,,) = registry.eventOf(eventKey);
         if (account == address(0) || account != msg.sender) revert NotAccount();

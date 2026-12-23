@@ -36,8 +36,8 @@ contract SeatBookTypedTest is SeatBookKit {
         return keccak256(abi.encode(SEAT_PASS, e, _kid(pk), place, until));
     }
 
-    function _paidStruct(bytes32 e, uint256 pk, uint32 seat, uint48 until) internal pure returns (bytes32) {
-        return keccak256(abi.encode(SEAT_PAID, e, _kid(pk), seat, until));
+    function _paidStruct(bytes32 e, uint256 pk, uint32[] memory seats, uint48 until) internal pure returns (bytes32) {
+        return keccak256(abi.encode(SEAT_PAID, e, _kid(pk), keccak256(abi.encodePacked(seats)), until));
     }
 
     function _one(bytes memory b) internal pure returns (bytes[] memory p) {
@@ -78,13 +78,15 @@ contract SeatBookTypedTest is SeatBookKit {
         );
     }
 
-    function _paidJson(bytes32 e, uint256 pk, uint32 seat, uint48 until) internal view returns (string memory) {
+    function _paidJson(bytes32 e, uint256 pk, uint32[] memory seats, uint48 until) internal view returns (string memory) {
+        string memory list = vm.toString(uint256(seats[0]));
+        for (uint256 i = 1; i < seats.length; i++) list = string.concat(list, ",", vm.toString(uint256(seats[i])));
         return string.concat(
             '{"types":{', DOMAIN_JSON,
-            ',"SeatPaid":[{"name":"eventKey","type":"bytes32"},{"name":"keyId","type":"bytes32"},{"name":"seat","type":"uint32"},{"name":"paidUntil","type":"uint48"}]},',
+            ',"SeatPaid":[{"name":"eventKey","type":"bytes32"},{"name":"keyId","type":"bytes32"},{"name":"seats","type":"uint32[]"},{"name":"paidUntil","type":"uint48"}]},',
             '"primaryType":"SeatPaid",', _domainJson(),
-            ',"message":{"eventKey":"', vm.toString(e), '","keyId":"', vm.toString(_kid(pk)), '","seat":', vm.toString(uint256(seat)),
-            ',"paidUntil":', vm.toString(uint256(until)), "}}"
+            ',"message":{"eventKey":"', vm.toString(e), '","keyId":"', vm.toString(_kid(pk)), '","seats":[', list,
+            '],"paidUntil":', vm.toString(uint256(until)), "}}"
         );
     }
 
@@ -103,12 +105,12 @@ contract SeatBookTypedTest is SeatBookKit {
         p.paidUntil = until;
         for (uint256 i = 0; i < 2; i++) {
             bytes32 passDigest = vm.eip712HashTypedData(_passJson(ev, pk, i, until));
-            bytes32 paidDigest = vm.eip712HashTypedData(_paidJson(ev, pk, seats[i], until));
             assertEq(passDigest, _passDigest(ev, pk, i, until), "this suite's SeatPass digest");
-            assertEq(paidDigest, _paidDigest(ev, pk, seats[i], until), "this suite's SeatPaid digest");
             passes[i] = _sig(PASS, passDigest);
-            p.paid[i] = _sig(PAY, paidDigest);
         }
+        bytes32 paidDigest = vm.eip712HashTypedData(_paidJson(ev, pk, seats, until));
+        assertEq(paidDigest, _paidDigest(ev, pk, seats, until), "this suite's SeatPaid digest");
+        p.paid = _sig(PAY, paidDigest);
         book.reserve(ev, seats, _key(pk, _reserveDigest(ev, seats)), passes, until);
         _buy(ev, pk, p);
         assertEq(_state(ev, seats[0]), 2);
@@ -137,20 +139,21 @@ contract SeatBookTypedTest is SeatBookKit {
     }
 
     function test_a_payment_signed_for_another_chain_book_or_event_is_refused() public {
-        SeatBook.Purchase memory p = _purchase(ev, A, _s(1, 2), PAY);
-        bytes memory good = p.paid[1];
+        uint32[] memory seats = _s(1, 2);
+        SeatBook.Purchase memory p = _purchase(ev, A, seats, PAY);
+        bytes memory good = p.paid;
         bytes[4] memory wrong = [
-            _sig(PAY, _digestFor(FORK, address(book), _paidStruct(ev, A, 2, FAR))), // another chain id
-            _sig(PAY, _digestFor(HOME, ELSEWHERE, _paidStruct(ev, A, 2, FAR))), // another book
-            _sig(PAY, _digestFor(HOME, address(book), _paidStruct(ev2, A, 2, FAR))), // another event of this book
-            _sig(PAY, _digestFor(HOME, address(book), _paidStruct(ev, B, 2, FAR))) // another key
+            _sig(PAY, _digestFor(FORK, address(book), _paidStruct(ev, A, seats, FAR))), // another chain id
+            _sig(PAY, _digestFor(HOME, ELSEWHERE, _paidStruct(ev, A, seats, FAR))), // another book
+            _sig(PAY, _digestFor(HOME, address(book), _paidStruct(ev2, A, seats, FAR))), // another event of this book
+            _sig(PAY, _digestFor(HOME, address(book), _paidStruct(ev, B, seats, FAR))) // another key
         ];
         for (uint256 i = 0; i < wrong.length; i++) {
-            p.paid[1] = wrong[i];
+            p.paid = wrong[i];
             _paymentRefused(ev, A, p);
         }
-        p.paid[1] = _sig(PAY, _digestFor(HOME, address(book), _paidStruct(ev, A, 2, FAR)));
-        assertEq(p.paid[1], good, "the right fields give the suite's own payment");
+        p.paid = _sig(PAY, _digestFor(HOME, address(book), _paidStruct(ev, A, seats, FAR)));
+        assertEq(p.paid, good,"the right fields give the suite's own payment");
         _buy(ev, A, p);
         assertEq(_state(ev, 2), 2);
     }
@@ -163,35 +166,35 @@ contract SeatBookTypedTest is SeatBookKit {
         bytes32 oldPass = keccak256(abi.encode(DOM_PASS, address(book), ev, _kid(A), uint256(0), FAR));
         _passesRefused(ev, A, seats, _one(_sig(PASS, oldPass)), FAR);
         SeatBook.Purchase memory p = _purchase(ev, A, seats, PAY);
-        bytes memory typed = p.paid[0];
-        p.paid[0] = _sig(PAY, keccak256(abi.encode(DOM_PAID, address(book), ev, _kid(A), uint32(9), FAR)));
+        bytes memory typed = p.paid;
+        p.paid = _sig(PAY, keccak256(abi.encode(DOM_PAID, address(book), ev, _kid(A), uint32(9), FAR)));
         _paymentRefused(ev, A, p);
         // The same fields as typed data: both work.
         _reserve(ev, A, seats);
-        p.paid[0] = typed;
+        p.paid = typed;
         _buy(ev, A, p);
         assertEq(_state(ev, 9), 2);
     }
 
     // ---------- the two roles ----------
     /// A pass is no payment and a payment no pass, whoever signs it: also when the replacement has swapped the two
-    /// witnesses, so that each old signature's signer now holds the other role (place 0 and seat 0 give equal words).
+    /// witnesses, so that each old signature's signer now holds the other role.
     function test_a_role_swap_turns_no_signature_into_the_other_kind() public {
         bytes memory passByPass = _passSig(PASS, ev, A, 0, FAR);
-        bytes memory paidByPay = _paidSig(PAY, ev, A, 0, FAR);
+        bytes memory paidByPay = _paidSig(PAY, ev, A, _s(0), FAR);
         // Before the swap: each offered as the other kind.
         _passesRefused(ev, A, _s(0), _one(paidByPay), FAR);
         SeatBook.Purchase memory p = _purchase(ev, A, _s(0), PAY);
-        p.paid[0] = passByPass;
+        p.paid = passByPass;
         _paymentRefused(ev, A, p);
         // The controller swaps the roles: PASS is the pay witness now, PAY the pass witness.
         vm.prank(ORGANISER);
         book.proposeWitnesses(ev, vm.addr(PASS), vm.addr(PAY));
-        vm.warp(block.timestamp + NOTICE);
+        vm.warp(block.timestamp + NOTICE + 1);
         book.replaceWitnesses(ev);
         // Each old signature is now by the witness of the role it is offered for, and is still refused.
         _passesRefused(ev, A, _s(0), _one(paidByPay), FAR); // by PAY, the pass witness now: a payment, not a pass
-        p.paid[0] = passByPass; // by PASS, the pay witness now: a pass, not a payment
+        p.paid = passByPass; // by PASS, the pay witness now: a pass, not a payment
         _paymentRefused(ev, A, p);
         // Messages of the right type by the new holders of the roles work.
         (SeatBook.Key memory k, bytes[] memory passes) = _reservation(ev, A, _s(0), PAY);

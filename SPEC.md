@@ -68,7 +68,7 @@ What stays visible, said plainly: a witness sees the sales it signs, and a seate
 | Holder | a plain key, recommended one per ticket | b, the slot, the signed claim and the promise |
 | Poster | a plain key named in the event's terms | signs or sends batches; holds nothing secret |
 | Relayer | any plain key | sends a poster's signed batch and pays for it; no authority |
-| Seat book witnesses | a pay witness and a pass witness per seat event, never the same key | pay: signs "this key has paid for this seat"; pass: rations reservations |
+| Seat book witnesses | a pay witness and a pass witness per seat event, never the same key | pay: signs "this key has paid for these seats"; pass: rations reservations |
 | Seat book controller | the organiser's account named at seat registration, or nobody | closes sales at once; replaces the witnesses after a notice |
 | Lead door device | the organiser's own device, holding the claim secret | reads the chain, decides admissions |
 
@@ -421,7 +421,9 @@ for readers and relayers that follow from the contract:
 
 ### 5.2 Registry
 
-`constructor(stream)`; no signatures; the account is `msg.sender`.
+`constructor(stream)`; no signatures; the account is `msg.sender`. So on a chain that takes deposits from another chain
+(§5.1), code the account delegated to there acts as the account here: an organiser's account is a contract on this chain
+(a Safe), or a key that never signs an EIP-7702 authorisation on any chain.
 ```
 setKey(address key)                  key != 0 (ZeroKey); appends {key, fromBatch: stream.count()} to keys[account]
 register(bytes32 salt, uint32 N, bytes32 R_E, bytes terms) -> eventKey
@@ -453,7 +455,7 @@ in force, so before a `setKey` the organiser lands every waiting entry the old k
 keep(bytes32 eventKey, bytes note)   the caller is registry.eventOf(eventKey).account (NotAccount); 1 <= note length
                                      <= 2,048 (BadNote); kept as contract code with its time; an event's first note
                                      adds the event to the account's list; emit Kept(eventKey indexed, account
-                                     indexed, index)
+                                     indexed, index). Open also after the event is cancelled
 views: eventCount(account); eventAt(account, k) -> eventKey; noteCount(eventKey); noteAt(eventKey, k) -> (note, time)
 ```
 What a note holds is a profile's choice: for example a sealed copy of k_E and the class table (the opening of the
@@ -462,8 +464,9 @@ class root). It lets an organiser find every event of its account from chain sta
 ### 5.4 Seat book (DRAFT)
 
 Allocated seats for an event. A seat is reserved or bought only by a call that the contract itself checks: the seats
-are free (or under the calling key's own live reservation), each seat carries the event's witness signature for the
-buyer's fresh P-256 key, and that key signs what it asks for. All of a group or none. A refused call leaves no
+are free (or under the calling key's own live reservation), the event's witness has signed for the buyer's fresh P-256
+key (a pass for each seat reserved, one payment for the whole list of seats bought), and that key signs what it asks
+for. All of a group or none. A refused call leaves no
 trace, and anyone can simulate a call to learn its fate first. The witness signs for a key it can see, so it knows
 which seat a buyer took; it cannot move, take or resell one.
 
@@ -480,8 +483,8 @@ that keeps the book's address); digest = `keccak256(0x1901 || domainSeparator ||
 ```
 SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)
          typehash 0x4efe645c688a117a662513bcc97858a21d5298c9269c9e98823c210c4bc7c997
-SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)
-         typehash 0xc30fe8214dc5b0906d677f2e6ed591c0c9cce43436fb1456dd40aa6c278f42bd
+SeatPaid(bytes32 eventKey,bytes32 keyId,uint32[] seats,uint48 paidUntil)
+         typehash 0x1d1c64677a2fbf5d4e9100070c0ebd08c6b416307de9b8de0996600095524315
 ```
 Vectors: `constants.json` (`eip712.seatBook`), `contracts/test/fixtures/seat-sales.json`.
 
@@ -508,8 +511,9 @@ Covered by `contracts/test/fixtures/seat-sales.json`.
 ```
 pass     the typed-data digest of SeatPass(eventKey, keyId, place = i, passesUntil) in the book's domain
          i = the place in the group; a 65-byte (r, s, v) secp256k1 signature by passWitness
-paid     the typed-data digest of SeatPaid(eventKey, keyId, seat, paidUntil) in the book's domain
-         a 65-byte (r, s, v) secp256k1 signature by payWitness
+paid     the typed-data digest of SeatPaid(eventKey, keyId, seats, paidUntil) in the book's domain
+         seats = the purchase's whole list, in its order; EIP-712 encodes it as keccak256(seats) below
+         one 65-byte (r, s, v) secp256k1 signature by payWitness for the purchase
 reserve  preimage abi.encode(DOM_sb-reserve, uint256 chainId, book, eventKey, keccak256(seats))
 buy      preimage abi.encode(DOM_sb-buy, uint256 chainId, book, eventKey, keccak256(seats), keccak256(owners),
                   keccak256(refs), keyPart)
@@ -517,8 +521,9 @@ buy      preimage abi.encode(DOM_sb-buy, uint256 chainId, book, eventKey, keccak
 ```
 A witness signature is checked with plain `ecrecover(digest, v, r, s) == witness` on exactly 65 bytes; no other rule
 applies to it. Every witness signature carries the time it stops working (`passesUntil`, `paidUntil`), so an old one
-cannot wake up later. A pass names the key and a place in the group, not a seat: a reservation that lost a race is
-sent again for other seats with the same passes.
+cannot wake up later. A pass names the key and a place in the group, not a seat: after a lost race the same passes fit
+other seats. A payment names its exact list: it buys neither a part of the list, nor any seat together with another
+payment's. A key buys once, so of all the lists the pay witness signs for one key id at most one is ever bought.
 
 **Functions.** Each check refuses the call with the error named; the order decides only which error is reported.
 ```
@@ -527,7 +532,8 @@ register(bytes32 salt, address payWitness, address passWitness, address controll
          uint32 reserveWindow, uint32 replaceNotice, uint8 maxGroup) -> eventKey
   eventKey = H(DOM_event-key, chainId, registry, msg.sender, salt): the pool event's key for that account and salt,
   so only that account can register it. Refused (BadEvent): the key already registered here; a witness zero or the
-  two equal; seats = 0; maxGroup = 0; replaceNotice < reserveWindow + MIN_NOTICE.
+  two equal; the controller equal to either; seats = 0; maxGroup = 0; reserveWindow = 0; replaceNotice <
+  reserveWindow + MIN_NOTICE.
   emit Registered(eventKey indexed, payWitness, passWitness, controller, seats, reserveWindow, replaceNotice, maxGroup)
 
 reserve(bytes32 eventKey, uint32[] seats, Key k, bytes[] passes, uint48 passesUntil)
@@ -544,10 +550,11 @@ reserve(bytes32 eventKey, uint32[] seats, Key k, bytes[] passes, uint48 passesUn
   emit Reserved(eventKey indexed, keyId, uint32[] seats, uint64 until)
 
 buy(bytes32 eventKey, Purchase p, Key k)
-  Purchase = (uint32[] seats, bytes[] paid, address[] owners, bytes32[] refs, bytes32 keyPart, uint48 paidUntil);
-  seats strictly ascending; one paid, owner and ref a seat; keyPart = the buyer's X25519 public key, one a purchase
+  Purchase = (uint32[] seats, bytes paid, address[] owners, bytes32[] refs, bytes32 keyPart, uint48 paidUntil);
+  seats strictly ascending; one owner and ref a seat; paid = the pay witness's one signature over the list; keyPart =
+  the buyer's X25519 public key, one a purchase
   1. event not registered                                                      BadEvent
-  2. no seats, more than maxGroup, or paid, owners or refs not one a seat      BadGroup
+  2. no seats, more than maxGroup, or owners or refs not one a seat            BadGroup
   3. block.timestamp > paidUntil                                               Expired
   4. keyPart with bit 255 cleared equal to one of the seven 32-byte keys below 2^255 of small order:
      the five of §4.4 as little-endian bytes, and p and p + 1                  BadKeyPart
@@ -557,32 +564,37 @@ buy(bytes32 eventKey, Purchase p, Key k)
                          under a live reservation of another key               SeatTaken(seat)
                          under no live reservation while sales are closed      Closed
   7. each seat in order: owner zero or RETURN, or ref zero                     BadGroup
-                         paid[i] by payWitness over the paid digest of that seat   BadToken
-  8. k's signature over the buy preimage                                       BadSignature
+  8. paid by payWitness over the paid digest of the whole list                 BadToken
+  9. k's signature over the buy preimage                                       BadSignature
   then seat k of the list is sale firstIndex + k of the event (firstIndex = the head's count before), each seat
   stores its index and block.number, the head folds every sale, the key is marked 2;
   emit Sold(eventKey indexed, keyId, uint48 firstIndex, uint32[] seats, address[] owners, bytes32[] refs,
             bytes32 keyPart)          topic 0x83c78198148d15f36569380467683179a6b8818d13f3856da3defbfe9a8c7fbf
+            keyId is not under the head: who acts on it reads the log from a node it trusts
 ```
 **Controller.** The controller, if named, has two powers over its own event and no other; with none, nobody has them.
-Neither touches a sold seat or a live reservation. A call by anyone else fails NotController.
+Neither changes a sold seat or ends a live reservation. A call by anyone else fails NotController.
 ```
-closeSales(eventKey)                 closed = true at once; emit SalesClosed(eventKey indexed). While closed: no
-                                     reservation; a purchase only of seats under the buyer key's own live
-                                     reservation. Sold seats stay sold.
+closeSales(eventKey)                 closed = true at once; emit SalesClosed(eventKey indexed). Any pending proposal
+                                     is deleted (emit ProposalWithdrawn(eventKey indexed)), so sales open again only
+                                     through one made after the close. While closed: no reservation; a purchase only of
+                                     seats under the buyer key's own live reservation. Sold seats stay sold.
 proposeWitnesses(eventKey, payWitness, passWitness)
-                                     both non-zero and different (BadEvent); the proposal = (payWitness,
-                                     block.timestamp + replaceNotice, passWitness), replacing any earlier one (the
+                                     both non-zero, different, and neither the controller (BadEvent); the proposal =
+                                     (payWitness, block.timestamp + replaceNotice, passWitness), replacing any earlier one (the
                                      notice starts again); emit WitnessesProposed(eventKey indexed, payWitness,
                                      passWitness, from). The present witnesses go on signing meanwhile.
 withdrawProposal(eventKey)           none (NoProposal); deletes it; emit ProposalWithdrawn(eventKey indexed)
-replaceWitnesses(eventKey)           ANYONE may send it. none (NoProposal); block.timestamp < from (TooEarly); sets
+replaceWitnesses(eventKey)           ANYONE may send it. none (NoProposal); block.timestamp <= from (TooEarly); sets
                                      both witnesses, closed = false, deletes the proposal; emit
-                                     WitnessesReplaced(eventKey indexed, payWitness, passWitness). Signatures of the
-                                     old witnesses stop working here.
+                                     WitnessesReplaced(eventKey indexed, payWitness, passWitness). Signatures of a
+                                     witness that is replaced stop working here, unless its key is named again
+                                     while they still run.
 ```
 The notice is fixed at registration and is at least a reservation plus 900 seconds, so nobody can shorten it and a
-buyer holding a signature has the whole notice to use it.
+buyer holding a signature has the whole notice to use it, the second `from` included. A seat reserved late in the
+notice may still be reserved after it, and is then bought with the new pay witness's signature. A proposal does not
+lapse: until it is used, withdrawn or replaced, or sales are closed, anyone may put it into force after its `from`.
 
 **Views.**
 ```
@@ -591,10 +603,13 @@ proposals(eventKey)         -> (payWitness, from, passWitness)
 seatMap(eventKey, uint32 from, uint32 count) -> bytes        per seat: 0 free, 1 reserved now, 2 sold
 soldBlocks(eventKey, uint32 from, uint32 count) -> (uint48[] blocks, uint48[] indexes)
                             per seat: the block of its sale and the sale's index; 0, 0 when not sold
+keyState(eventKey, keyId)   -> uint8                          0 nothing, 1 has reserved (live or not), 2 has bought
 headOf(eventKey)            -> (uint48 count, bytes26 fingerprint)
 headsOf(bytes32[] eventKeys) -> bytes32[]                    each fingerprint (26) || count (uint48)
 registry(); MIN_NOTICE()
 ```
+A seat number at or above the event's `seats`, or any seat of an event not registered here, reads as free.
+
 **Reading the sales** (what a reader's input requires, §6.7). A sale's record (owner, ref, key part) is in the Sold
 log only. The sales of an event from a head the reader trusts (the start, or a checkpoint's) to the event's head are
 proven only by their fold: take the head at a finalised block from a trusted source; take Sold logs of the event from
@@ -603,23 +618,40 @@ must run without gap or overlap from the starting count, each in a block not ear
 exactly to the head. Anything else proves nothing. A log the node marks removed is never a sale.
 
 **Rules the book relies on.** The contract does not check these.
-- **Pay witness.** Until `paidUntil` has passed, a payment is tied to its key id: the witness signs for another seat
-  only under the same key id, and refunds only after `paidUntil`, or once the seat is sold to another key.
+- **Pay witness: signing.** One payment, one key id, and a list the payment covers in full. It writes down each list and
+  its `paidUntil`, to survive a crash, before the signature leaves it. After a lost race it may sign another list for
+  the same payment, only under the same key id: the book sells that key at most one of them. Two payments never share a
+  key id, and once a payment is given back nothing more is signed for its key id. It should sign only for seats the key
+  has reserved, with `paidUntil` no later than the reservation's `until`: a payment for a seat nobody holds can still
+  lose it to another buyer's reservation. (A key reserves once, so another list after a lost race is either within that
+  reservation or bought with none, at that risk.)
+- **Pay witness: refunds.** A payment is given back only when nothing signed for its key id, by any pay witness the event
+  has had, can buy any more. This is read in the state of a finalised block of the book's chain, never from a clock or a
+  newer block. In that state the key has bought nothing (`keyState` is not 2), and either the block's timestamp is later
+  than every `paidUntil` signed for the key id, or every list signed for the key id holds a seat that is sold. A payment
+  whose key did buy is never given back under this rule: it is a sale. When readers give that sale a final verdict that
+  is not a ticket (§6.7), the buyer has no ticket, and the organiser pays the money back as the refund of a sale.
 - **Pass witness.** It keeps `passesUntil` to minutes: until then anyone can send a lost reservation again once its
-  seats are free.
-- **Ending a sale.** The controller closes sales AND withdraws any proposal: with one pending, anyone reopens sales at
-  its `from`.
+  seats are free. It limits the passes a person gets: a live reservation costs nothing and keeps others out.
+- **Ending a sale.** The controller closes sales and makes no proposal after it.
+- **Leaked witness key.** Close first, then propose: a proposal made before the close is gone. For a leaked pass key the
+  remedy is the same, and stops honest sales for the notice as well; seats it has reserved stay held until those
+  reservations run out, at most one `reserveWindow` after the close.
 - **Replacement.** Once a proposal is made, the old pay witness signs no `paidUntil` later than its `from`, and the new
-  one re-signs under the same key id for anyone caught.
-- **Controller.** It cannot change, and should be the organiser's Safe, never a hot key. If it is lost while a pay key has
-  leaked, the book cannot stop that key: the fallback is a VALID terms version that puts the class on pay mode 1: its
+  one re-signs under the same key id for anyone caught. The record of the payments and of what was signed for them goes
+  to the new witness with the role: the witness that re-signs is the one that gives money back.
+- **Controller.** It cannot change, and should be the organiser's Safe, never a hot key. A controller that is a plain
+  key never signs an EIP-7702 authorisation on any chain (§5.2). If it is lost while a pay key has
+  leaked, or none was named, the book cannot stop that key: the fallback is a VALID terms version that puts the class on pay mode 1: its
   sales from the block of the stream's next batch on read `not-seated` (§6.7). An INVALID version changes nothing for
   sales, and any other pay mode makes the class unsupported for good.
 - **Deployment.** (a) `block.number` is the chain's own block number (true on OP Stack, not on Arbitrum). (b) 0x100 is
   checked with one valid and one invalid known P-256 answer (other code answering 1 would fail open). (c) `registry()`
   is read back.
 - **Buyer's client.** It reads the book before concluding its call failed: anyone may send a copy first, and its own
-  then reverts KeyUsed. Its key signs one reserve message and one buy message, no more.
+  then reverts KeyUsed. Its key signs one reserve message: with two, anyone may choose which one lands until the passes
+  run out, so other seats are asked for with a new key. It signs another buy message only for another list the pay
+  witness signed for the same payment, and then takes whichever lands.
 
 An event is fixed to the book it names in its class root. A book with another kind of witness or signature is
 another contract, for later events.

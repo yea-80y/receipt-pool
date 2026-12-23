@@ -387,9 +387,9 @@ export interface SeatPurchase {
   keyPart: Bytes;
 }
 
-/** The book's buy call for `p`, with the pay witness's payment for each seat, signed by the buyer's key. */
+/** The book's buy call for `p`, with the pay witness's payment for its list of seats, signed by the buyer's key. */
 export function buyCalldata(ev: SeatEvent, p: SeatPurchase, buyer: P256Key, paidUntil: bigint = NEVER): Hex {
-  const paid = p.seats.map((q) => witnessSig(ev.pay, seatPaidDigest(TEST_CHAIN_ID, ev.book, ev.eventKey, buyer.keyId, q, paidUntil)));
+  const paid = witnessSig(ev.pay, seatPaidDigest(TEST_CHAIN_ID, ev.book, ev.eventKey, buyer.keyId, p.seats, paidUntil));
   const key = signedKey(buyer, seatBuyDigest(TEST_CHAIN_ID, ev.book, ev.eventKey, p.seats, p.owners, p.refs, p.keyPart));
   const purchase = {
     seats: p.seats,

@@ -18,7 +18,7 @@ contract SeatBookFixtureTest is SeatBookBase {
     uint256 constant PASS = 0xB0B;
     bytes32 constant DOMAIN_TYPEHASH = keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 constant SEAT_PASS = keccak256("SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)");
-    bytes32 constant SEAT_PAID = keccak256("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)");
+    bytes32 constant SEAT_PAID = keccak256("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32[] seats,uint48 paidUntil)");
     bytes32 constant DOM_RESERVE = keccak256("receipt-pool/v1/sb-reserve");
     bytes32 constant DOM_BUY = keccak256("receipt-pool/v1/sb-buy");
 
@@ -139,12 +139,9 @@ contract SeatBookFixtureTest is SeatBookBase {
         p.refs = vm.parseJsonBytes32Array(j, _at(i, "refs"));
         p.keyPart = vm.parseJsonBytes32(j, _at(i, "keyPart"));
         p.paidUntil = uint48(vm.parseJsonUint(j, _at(i, "paidUntil")));
-        bytes32[] memory digests = vm.parseJsonBytes32Array(j, _at(i, "paidDigests"));
-        p.paid = new bytes[](p.seats.length);
-        for (uint256 k = 0; k < p.seats.length; k++) {
-            assertEq(digests[k], _typed(keccak256(abi.encode(SEAT_PAID, ev, keyId, p.seats[k], p.paidUntil))));
-            p.paid[k] = _sig(PAY, digests[k]);
-        }
+        bytes32 digest = vm.parseJsonBytes32(j, _at(i, "paidDigest"));
+        assertEq(digest, _typed(keccak256(abi.encode(SEAT_PAID, ev, keyId, keccak256(abi.encodePacked(p.seats)), p.paidUntil))));
+        p.paid = _sig(PAY, digest);
     }
 
     function _replayBuy(uint256 i, uint256 d, bytes32 keyId) internal {
@@ -225,7 +222,6 @@ contract SeatBookFixtureTest is SeatBookBase {
         p.refs = new bytes32[](1);
         p.refs[0] = bytes32("ref");
         p.paidUntil = type(uint48).max;
-        p.paid = new bytes[](1);
-        p.paid[0] = _sig(PAY, _typed(keccak256(abi.encode(SEAT_PAID, ev, keyId, uint32(0), p.paidUntil))));
+        p.paid = _sig(PAY, _typed(keccak256(abi.encode(SEAT_PAID, ev, keyId, keccak256(abi.encodePacked(p.seats)), p.paidUntil))));
     }
 }
