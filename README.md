@@ -14,21 +14,34 @@ Selling tickets today means trusting one company's database: it decides who gets
 bought. Putting tickets on a chain fixes the first part and makes the second worse: now everybody can watch each sale,
 each transfer and each wallet.
 
-Receipt Pool keeps the good half of both. The chain holds the record, and only the people a ticket concerns can read it.
+Receipt Pool keeps the good half of both:
+
+| | A ticket company | Ordinary tickets on a chain | Receipt Pool |
+|---|---|---|---|
+| Who bought a ticket | the company knows | anyone can see the wallet | hidden from the public |
+| Who it was passed on to | the company knows | anyone can see the wallet | hidden from the public |
+| How many have sold | the company knows | anyone can count them | hidden from the public, except for seated events |
+| What the door relies on | the company's server | the chain | the chain |
+
+The organiser still sees their own event, and whoever takes a payment still sees that sale.
+[Who can see what](#who-can-see-what) has the detail.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-  O[Organiser] -- "event and supply, in public" --> R[(Registry)]
+  O[Organiser] -- "PUBLIC: event and total tickets" --> R[(Registry)]
   B[Buyer's phone] -- "order, with a random-looking tag" --> W[Payment witness]
   W -- "signs: paid, slot 42" --> B
-  B -- "sealed entry" --> P[Poster]
-  P -- "25 entries a batch, mostly filler" --> S[(Stream)]
+  B -- "SEALED: the sale" --> P[Poster]
+  P -- "SEALED: 25 entries a batch, real and filler" --> S[(Stream)]
   B -- "QR code" --> D[Door phone]
   S --> D
   R --> D
 ```
+
+Anyone can see that an event exists and how many tickets it has in total. The public can't see who bought them or,
+unless the event is seated, how many have sold.
 
 1. **The organiser registers an event** with a fixed number of tickets. The supply is public and can never grow, so an
    event can't be oversold.
