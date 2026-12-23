@@ -33,7 +33,7 @@ export const DOM_SEAT_BOOK = {
  */
 export const SEAT_BOOK_TYPES = {
   SeatPass: "SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)",
-  SeatPaid: "SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)",
+  SeatPaid: "SeatPaid(bytes32 eventKey,bytes32 keyId,uint32[] seats,uint48 paidUntil)",
 } as const;
 
 export const SEAT_BOOK_TYPEHASH = {
@@ -124,9 +124,16 @@ export function seatPassStructHash(eventKey: Bytes, keyId: Bytes, place: number,
   return H(SEAT_BOOK_TYPEHASH.SeatPass, b32(eventKey), b32(keyId), u256(place), u48(passesUntil));
 }
 
-/** hashStruct(SeatPaid(eventKey, keyId, seat, paidUntil)). */
-export function seatPaidStructHash(eventKey: Bytes, keyId: Bytes, seat: number, paidUntil: bigint): Bytes {
-  return H(SEAT_BOOK_TYPEHASH.SeatPaid, b32(eventKey), b32(keyId), u32(seat), u48(paidUntil));
+/**
+ * hashStruct(SeatPaid(eventKey, keyId, seats, paidUntil)). EIP-712 encodes the list as listHash does. A list that no
+ * purchase could name (empty, or not strictly ascending) throws: a signature over it would pay for nothing.
+ */
+export function seatPaidStructHash(eventKey: Bytes, keyId: Bytes, seats: readonly number[], paidUntil: bigint): Bytes {
+  if (seats.length === 0) throw new Error("a payment for no seats");
+  seats.forEach((q, i) => {
+    if (i > 0 && q <= seats[i - 1]!) throw new Error("the seats of a payment must be strictly ascending");
+  });
+  return H(SEAT_BOOK_TYPEHASH.SeatPaid, b32(eventKey), b32(keyId), listHash(seats.map((q) => u32(q))), u48(paidUntil));
 }
 
 /**
@@ -138,11 +145,19 @@ export function seatPassDigest(chainId: bigint, book: Bytes, eventKey: Bytes, ke
 }
 
 /**
- * What the pay witness signs (secp256k1, 65 bytes r || s || v) for `seat` bought by key `keyId`: the EIP-712 digest
- * of SeatPaid(eventKey, keyId, seat, paidUntil) in the book's domain on chain `chainId`.
+ * What the pay witness signs (secp256k1, 65 bytes r || s || v) for a purchase of `seats` by key `keyId`: the EIP-712
+ * digest of SeatPaid(eventKey, keyId, seats, paidUntil) in the book's domain on chain `chainId`. One signature for the
+ * whole purchase: it buys exactly this list, in this order (strictly ascending), never a part of it.
  */
-export function seatPaidDigest(chainId: bigint, book: Bytes, eventKey: Bytes, keyId: Bytes, seat: number, paidUntil: bigint): Bytes {
-  return typedDigest({ chainId, pool: book }, seatPaidStructHash(eventKey, keyId, seat, paidUntil));
+export function seatPaidDigest(
+  chainId: bigint,
+  book: Bytes,
+  eventKey: Bytes,
+  keyId: Bytes,
+  seats: readonly number[],
+  paidUntil: bigint,
+): Bytes {
+  return typedDigest({ chainId, pool: book }, seatPaidStructHash(eventKey, keyId, seats, paidUntil));
 }
 
 /** keccak256(abi.encodePacked(list)) of a Solidity array: every item is padded to a 32-byte word, as in abi.encode. */

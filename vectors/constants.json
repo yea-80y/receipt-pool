@@ -60,11 +60,11 @@
     "seatBook": {
       "types": {
         "SeatPass": "SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)",
-        "SeatPaid": "SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)"
+        "SeatPaid": "SeatPaid(bytes32 eventKey,bytes32 keyId,uint32[] seats,uint48 paidUntil)"
       },
       "typehashes": {
         "SeatPass": "0x4efe645c688a117a662513bcc97858a21d5298c9269c9e98823c210c4bc7c997",
-        "SeatPaid": "0xc30fe8214dc5b0906d677f2e6ed591c0c9cce43436fb1456dd40aa6c278f42bd"
+        "SeatPaid": "0x1d1c64677a2fbf5d4e9100070c0ebd08c6b416307de9b8de0996600095524315"
       },
       "testDomain": {
         "chainId": "31337",

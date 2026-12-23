@@ -50,8 +50,10 @@ contract Stream {
     /// the lowest bits: four posts in five update a word instead of taking a new one.
     mapping(address => mapping(uint256 => uint256)) private _own;
 
-    /// @notice Posts one batch as the sender. Only a top-level call by a plain key: not a contract, not a delegated
-    /// key. Refused after `deadline` (a block timestamp).
+    /// @notice Posts one batch as the sender. Only a top-level call from an address with no code on this chain: no
+    /// contract here, no key delegated here. On a chain that takes transactions as deposits from another chain the
+    /// sender may still be a contract there (under its aliased address), or code this key delegated to there: a poster
+    /// key signs no EIP-7702 authorisation on any chain. Refused after `deadline` (a block timestamp).
     function post(bytes calldata, uint48 deadline) external {
         _plainKeyOnly();
         _shaped(POST_HEAD_WORDS);
@@ -60,10 +62,11 @@ contract Stream {
     }
 
     /// @notice Posts one batch for `poster`, the key that signed `Post(root, deadline, seq)`: anyone sends it and
-    /// pays. The same rule for the sender as `post`. `seq` is the number of batches the poster has in the stream so
+    /// pays. The same rule for the sender as `post`; `poster` itself is checked by its signature only, not for code. `seq` is the number of batches the poster has in the stream so
     /// far, so a signature works once, and of two signed batches with one number only the first to land counts. A
     /// batch the poster sends itself (`post` names no number) takes the next number whenever it lands: it stops a
-    /// signed batch only when it lands before it. `r`, `vs`: the compact signature (EIP-2098), s in the lower half.
+    /// signed batch only when it lands before it. `seq` fixes a batch's number, not which batch came before it: a poster
+    /// that needs both keeps one signed batch unlanded at a time. `r`, `vs`: the compact signature (EIP-2098), s in the lower half.
     /// A signature that is not `poster`'s is refused, so a call that succeeds always landed under the key asked.
     function postFor(bytes calldata, address poster, uint48 deadline, uint48 seq, bytes32 r, bytes32 vs) external {
         _plainKeyOnly();

@@ -105,13 +105,16 @@ contract SeatBookGasTest is SeatBookKit {
         book.proposeWitnesses(ev, vm.addr(PAY3), vm.addr(PASS3));
         _row("proposeWitnesses (replacing a proposal)", _used(), 0);
         vm.stopPrank();
-        vm.warp(block.timestamp + NOTICE);
+        vm.warp(block.timestamp + NOTICE + 1);
         book.replaceWitnesses(ev);
         _row("replaceWitnesses", _used(), abi.encodeCall(SeatBook.replaceWitnesses, (ev)).length);
         vm.startPrank(ORGANISER);
         book.proposeWitnesses(ev, vm.addr(PAY), vm.addr(PASS));
         book.withdrawProposal(ev);
         _row("withdrawProposal", _used(), 0);
+        book.proposeWitnesses(ev, vm.addr(PAY), vm.addr(PASS));
+        book.closeSales(ev);
+        _row("closeSales (withdrawing a proposal)", _used(), 0);
         vm.stopPrank();
     }
 

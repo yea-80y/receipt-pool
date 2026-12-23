@@ -20,7 +20,7 @@ abstract contract SeatBookKit is SeatBookBase {
     bytes32 internal constant DOM_PAID = keccak256("receipt-pool/v1/sb-paid");
     bytes32 internal constant DOMAIN_TYPEHASH = keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 internal constant SEAT_PASS = keccak256("SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)");
-    bytes32 internal constant SEAT_PAID = keccak256("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)");
+    bytes32 internal constant SEAT_PAID = keccak256("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32[] seats,uint48 paidUntil)");
     bytes32 internal constant DOM_RESERVE = keccak256("receipt-pool/v1/sb-reserve");
     bytes32 internal constant DOM_BUY = keccak256("receipt-pool/v1/sb-buy");
     uint256 internal constant PAY = 0xA11CE; // the witnesses' secp256k1 test keys
@@ -75,12 +75,12 @@ abstract contract SeatBookKit is SeatBookBase {
         return _sig(signer, _passDigest(e, pk, i, until));
     }
 
-    function _paidDigest(bytes32 e, uint256 pk, uint32 seat, uint48 until) internal view returns (bytes32) {
-        return _typedAt(address(book), keccak256(abi.encode(SEAT_PAID, e, _kid(pk), seat, until)));
+    function _paidDigest(bytes32 e, uint256 pk, uint32[] memory seats, uint48 until) internal view returns (bytes32) {
+        return _typedAt(address(book), keccak256(abi.encode(SEAT_PAID, e, _kid(pk), keccak256(abi.encodePacked(seats)), until)));
     }
 
-    function _paidSig(uint256 signer, bytes32 e, uint256 pk, uint32 seat, uint48 until) internal view returns (bytes memory) {
-        return _sig(signer, _paidDigest(e, pk, seat, until));
+    function _paidSig(uint256 signer, bytes32 e, uint256 pk, uint32[] memory seats, uint48 until) internal view returns (bytes memory) {
+        return _sig(signer, _paidDigest(e, pk, seats, until));
     }
 
     function _reserveDigest(bytes32 e, uint32[] memory seats) internal view returns (bytes32) {
@@ -116,17 +116,16 @@ abstract contract SeatBookKit is SeatBookBase {
         book.reserve(e, seats, k, passes, FAR);
     }
 
-    /// A purchase of `seats` with payments signed by `paySigner`; owners and refs derived from the key and seat.
+    /// A purchase of `seats` with its payment signed by `paySigner`;owners and refs derived from the key and seat.
     function _purchase(bytes32 e, uint256 pk, uint32[] memory seats, uint256 paySigner) internal view returns (SeatBook.Purchase memory p) {
         uint256 n = seats.length;
         p.seats = seats;
-        p.paid = new bytes[](n);
+        p.paid = _paidSig(paySigner, e, pk, seats, FAR);
         p.owners = new address[](n);
         p.refs = new bytes32[](n);
         p.keyPart = keccak256(abi.encode("key part", pk));
         p.paidUntil = FAR;
         for (uint256 i = 0; i < n; i++) {
-            p.paid[i] = _paidSig(paySigner, e, pk, seats[i], FAR);
             p.owners[i] = address(uint160(uint256(keccak256(abi.encode("owner", pk, seats[i])))));
             p.refs[i] = keccak256(abi.encode("ref", pk, seats[i]));
         }

@@ -3,15 +3,17 @@ pragma solidity 0.8.33;
 
 /// @title Receipt Pool seat book
 /// @notice Allocated seats for an event. A seat is reserved or bought only by a call that the contract itself checks:
-/// the seats must be free (or under the caller key's own live reservation), each seat must carry a signature from the
-/// event's witness for the buyer's fresh key, and that key must sign what it asks for. So nothing is recorded without
-/// the witness's say, a refused call leaves no trace, and anyone can simulate a call to learn its fate before paying.
+/// the seats must be free (or under the caller key's own live reservation), the event's witness must have signed for the
+/// buyer's fresh key (a pass for each seat reserved, one payment for the whole list of seats bought), and that key must
+/// sign what it asks for. So nothing is recorded without the witness's say, a refused call leaves no trace, and anyone
+/// can simulate a call to learn its fate before paying.
 /// The witness signs for a key it can see, so it knows which seat a buyer took; it cannot move, take or resell one.
 /// Every witness signature carries the time it stops working, so an old one cannot wake up later.
 /// No platform admin and no upgrade. An event's sizes are fixed at registration. Its CONTROLLER (the organiser's own
 /// account, named at registration) has two powers over its own event and no other: to close sales at once, and to
-/// replace the two witnesses after a notice period nobody can shorten. Neither touches a sold seat or a live
-/// reservation. With no controller named, nobody has them.
+/// replace the two witnesses after a notice period nobody can shorten. Neither changes a sold seat or ends a live
+/// reservation; after a replacement a reserved seat is bought with the NEW pay witness's signature. With no controller
+/// named, nobody has these powers, and a leaked witness key has no remedy here.
 ///
 /// An event here has the key the pool's registry gives the same account and salt, so a seat event is the pool event
 /// of that key, and only that event's account can register it. The book never calls the registry: it repeats the
@@ -20,7 +22,8 @@ pragma solidity 0.8.33;
 ///
 /// Each event keeps a head of its sales, packed like a poster's head on the stream: a fingerprint over every sale in
 /// order, and their count. A sale's record (owner, ref, key part) is in the Sold log only; with the head, a reader can
-/// take the records from any source and still check them.
+/// take the records from any source and still check them. The buyer's key id in that log is NOT under the head: who acts
+/// on it (a witness that asks which key bought a seat) reads the log from a node it trusts.
 contract SeatBook {
     uint256 private constant SOLD = 1 << 255;
     /// @dev The low 48 bits of a word: a sold seat's block, a reservation's end, or a head's count.
@@ -34,7 +37,7 @@ contract SeatBook {
     bytes32 private constant NAME_HASH = keccak256("Receipt Pool");
     bytes32 private constant VERSION_HASH = keccak256("1");
     bytes32 private constant SEAT_PASS_TYPEHASH = keccak256("SeatPass(bytes32 eventKey,bytes32 keyId,uint256 place,uint48 passesUntil)");
-    bytes32 private constant SEAT_PAID_TYPEHASH = keccak256("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32 seat,uint48 paidUntil)");
+    bytes32 private constant SEAT_PAID_TYPEHASH = keccak256("SeatPaid(bytes32 eventKey,bytes32 keyId,uint32[] seats,uint48 paidUntil)");
     bytes32 private constant DOM_RESERVE = keccak256("receipt-pool/v1/sb-reserve");
     bytes32 private constant DOM_BUY = keccak256("receipt-pool/v1/sb-buy");
     /// @dev RETURN: the low 20 bytes of keccak256("receipt-pool/v1/return"). Nobody holds its key, so a seat sold to it
@@ -42,8 +45,9 @@ contract SeatBook {
     address private constant RETURN = address(uint160(uint256(keccak256("receipt-pool/v1/return"))));
     address private constant P256 = address(0x100);
 
-    // The key parts refused at purchase: the X25519 public keys of small order (RFC 7748 section 6.1), which give a
-    // shared secret of zero whatever the other side's key, so no ticket secret could come from them. X25519 reads a key
+    // The key parts refused at purchase: the X25519 public keys of small order, which give a shared secret of zero
+    // whatever the other side's key (the result RFC 7748 section 6.1 says to check for), so no ticket secret could come
+    // from them. X25519 reads a key
     // as a little-endian number, clears bit 255 (the top bit of the LAST byte) and reduces it mod p = 2^255 - 19. Five
     // residues are of small order: 0, 1, p - 1 and the two points of order 8. With bit 255 clear a key is a number u
     // below 2^255. If u < p it is its own residue, so it is of small order exactly when it is one of the five (all five
@@ -67,7 +71,7 @@ contract SeatBook {
     address public immutable registry;
 
     struct Ev {
-        address payWitness; // signs "this key has paid for this seat": the key that can sell
+        address payWitness; // signs "this key has paid for these seats": the key that can sell
         uint32 seats;
         uint32 reserveWindow;
         uint8 maxGroup;
@@ -91,11 +95,12 @@ contract SeatBook {
         bytes32 s;
     }
 
-    /// One purchase. For each seat (strictly ascending): the pay witness's signature, the owner and the ref. `keyPart`:
-    /// the buyer's X25519 public key, one for the whole purchase. `paidUntil`: the last second the pay signatures work.
+    /// One purchase. For each seat (strictly ascending): the owner and the ref. For the whole purchase: `paid`, the pay
+    /// witness's signature over exactly this list of seats; `keyPart`, the buyer's X25519 public key; `paidUntil`, the
+    /// last second the pay signature works.
     struct Purchase {
         uint32[] seats;
-        bytes[] paid;
+        bytes paid;
         address[] owners;
         bytes32[] refs;
         bytes32 keyPart;
@@ -143,6 +148,8 @@ contract SeatBook {
 
     /// @notice Registers the seat event of the pool event that the registry names for the sender and `salt`.
     /// @param controller the account that may close this event's sales and replace its witnesses; zero = nobody, ever.
+    /// Never a witness: one leaked key would then both sell and choose who sells.
+    /// @param reserveWindow seconds a reservation lasts: not zero, or no reservation would ever be live.
     /// @param replaceNotice seconds between proposing new witnesses and their taking over: at least reserveWindow + MIN_NOTICE.
     function register(
         bytes32 salt,
@@ -157,15 +164,17 @@ contract SeatBook {
         eventKey = keccak256(abi.encode(DOM_EVENT_KEY, block.chainid, registry, msg.sender, salt));
         Ev storage e = events[eventKey];
         if (e.payWitness != address(0)) revert BadEvent();
-        if (!_witnessesOk(payWitness, passWitness) || seats == 0 || maxGroup == 0) revert BadEvent();
+        if (!_witnessesOk(payWitness, passWitness, controller)) revert BadEvent();
+        if (seats == 0 || maxGroup == 0 || reserveWindow == 0) revert BadEvent();
         if (replaceNotice < uint256(reserveWindow) + MIN_NOTICE) revert BadEvent();
         (e.payWitness, e.seats, e.reserveWindow, e.maxGroup) = (payWitness, seats, reserveWindow, maxGroup);
         (e.passWitness, e.replaceNotice, e.controller) = (passWitness, replaceNotice, controller);
         emit Registered(eventKey, payWitness, passWitness, controller, seats, reserveWindow, replaceNotice, maxGroup);
     }
 
-    function _witnessesOk(address payWitness, address passWitness) private pure returns (bool) {
-        return payWitness != address(0) && passWitness != address(0) && payWitness != passWitness;
+    /// @dev Three different keys, the two witnesses never zero (a zero controller is "nobody").
+    function _witnessesOk(address payWitness, address passWitness, address controller) private pure returns (bool) {
+        return payWitness != address(0) && passWitness != address(0) && payWitness != passWitness && payWitness != controller && passWitness != controller;
     }
 
     function _controlled(bytes32 eventKey) private view returns (Ev storage e) {
@@ -175,21 +184,29 @@ contract SeatBook {
     }
 
     /// @notice Stops new reservations at once: for a leaked witness key, or to end a sale. A buyer who had already
-    /// reserved can still buy those seats until the reservation runs out: nobody is shut out half way. A seat nobody
-    /// has reserved cannot be bought. Sold seats stay sold. Sales open again only when new witnesses take over.
-    /// (A thief holding the pay key gains nothing from this grace: before the close they could buy a free seat
-    /// outright, and after it they can buy only what they had reserved, which they could have bought then.)
+    /// reserved can still buy those seats until the reservation runs out. A seat under no live reservation cannot be
+    /// bought, also by a buyer who has paid for it: that payment goes back. Sold seats stay sold.
+    /// Any pending proposal is withdrawn, or anyone could open the sales again once its notice has passed. So sales
+    /// open again only through a proposal made AFTER the close: to replace a leaked witness, close first, then propose.
+    /// (A thief holding the pay key gains nothing from the reserved buyers' grace: before the close they could buy a
+    /// free seat outright, and after it they can buy only what they had reserved, which they could have bought then.)
     function closeSales(bytes32 eventKey) external {
         _controlled(eventKey).closed = true;
         emit SalesClosed(eventKey);
+        if (proposals[eventKey].from != 0) {
+            delete proposals[eventKey];
+            emit ProposalWithdrawn(eventKey);
+        }
     }
 
     /// @notice Names the witnesses that will replace the event's own after its notice period. Until then the present
-    /// ones go on signing (unless sales are closed), so a buyer holding a signature has the whole notice to use it.
-    /// Proposing again starts the notice again.
+    /// ones go on signing (unless sales are closed), so a buyer holding a signature has the whole notice to use it: up
+    /// to and including the second `from`. A buyer who reserves late in the notice may still hold the seats after it,
+    /// and then needs the new pay witness's signature.
+    /// Proposing again starts the notice again. A proposal does not lapse: one no longer wanted is withdrawn.
     function proposeWitnesses(bytes32 eventKey, address payWitness, address passWitness) external {
         Ev storage e = _controlled(eventKey);
-        if (!_witnessesOk(payWitness, passWitness)) revert BadEvent();
+        if (!_witnessesOk(payWitness, passWitness, e.controller)) revert BadEvent();
         uint48 from = uint48(block.timestamp) + e.replaceNotice;
         proposals[eventKey] = Proposal(payWitness, from, passWitness);
         emit WitnessesProposed(eventKey, payWitness, passWitness, from);
@@ -202,12 +219,13 @@ contract SeatBook {
         emit ProposalWithdrawn(eventKey);
     }
 
-    /// @notice Puts a proposal into force once its notice has passed; anyone may send it. Signatures of the old
-    /// witnesses stop working here, and closed sales open again.
+    /// @notice Puts a proposal into force after its `from`; anyone may send it. Signatures of a witness that
+    /// is replaced stop working here, unless its key is named again while they still run. Closed sales open again. Not
+    /// in the second `from` itself, which an old signature may still name as its last: the two never meet in one block.
     function replaceWitnesses(bytes32 eventKey) external {
         Proposal memory p = proposals[eventKey];
         if (p.from == 0) revert NoProposal();
-        if (block.timestamp < p.from) revert TooEarly();
+        if (block.timestamp <= p.from) revert TooEarly();
         Ev storage e = events[eventKey];
         (e.payWitness, e.passWitness, e.closed) = (p.payWitness, p.passWitness, false);
         delete proposals[eventKey];
@@ -215,8 +233,9 @@ contract SeatBook {
     }
 
     /// @notice Reserves up to maxGroup seats together, or none of them. One pass a seat, so the ration counts seats.
-    /// A pass names the key and a place in the group, not a seat: a reservation that lost a race is sent again for
-    /// other seats with the same passes.
+    /// A pass names the key and a place in the group, not a seat, so after a lost race the same passes fit other seats.
+    /// But a key that signs a second reservation leaves two live: until `passesUntil` anyone may send either, and the
+    /// first to land is the one the key gets. A client that must not get the first seats back asks with a new key.
     /// The passes stop working at `passesUntil` (the witness chose it and signed it): an unused pass cannot be saved
     /// up, and a reservation that failed cannot be sent again by a stranger long after.
     /// @dev The seats are checked first, so a reservation that lost a race reverts before any signature check.
@@ -229,7 +248,7 @@ contract SeatBook {
         bytes32 keyId = _keyId(k);
         bytes32 slot = keccak256(abi.encode(eventKey, keyId));
         if (_key[slot] != 0) revert KeyUsed();
-        uint64 until = uint64(block.timestamp) + e.reserveWindow;
+        uint64 until = uint48(block.timestamp) + e.reserveWindow; // added as uint48, the width it is kept in
         _take(eventKey, seats, e.seats, (_holder(keyId) << 48) | until, keyId, false);
         _checkPasses(e.passWitness, eventKey, keyId, passes, passesUntil);
         if (!_p256(_reserveDigest(eventKey, seats), k)) revert BadSignature();
@@ -237,19 +256,21 @@ contract SeatBook {
         emit Reserved(eventKey, keyId, seats, until);
     }
 
-    /// @notice Buys seats that are free or under this key's own live reservation: all of them, or none. Each seat
-    /// needs the pay witness's signature naming this key, that seat and `paidUntil`, after which it buys nothing.
-    /// Until then the signed call buys its seats whenever they are free, whoever sends it: the book cannot tell one
-    /// payment from another, and the key id is the only payment id it has. So the pay witness keeps a payment tied to
-    /// its key id until `paidUntil` has passed: it signs for another seat only under the same key id (a key buys
-    /// once), and refunds only after `paidUntil`, or once the seat is sold to another key (SPEC 5.4).
+    /// @notice Buys seats that are free or under this key's own live reservation: all of them, or none. The pay
+    /// witness's one signature names this key, the exact list of seats and `paidUntil`, after which it buys nothing. It
+    /// buys that list and no other: not a part of it, and not with seats of another signature. A key buys once, so
+    /// however many lists a witness signs for one key id, at most one of them is ever bought.
+    /// Until `paidUntil` the signed call buys its seats whenever they are free, whoever sends it: the book cannot tell
+    /// one payment from another, and the key id is the only payment id it has. So the pay witness keeps a payment tied
+    /// to its key id: it signs another list for it only under the same key id, and refunds it only when nothing it
+    /// signed for that key id can buy any more (SPEC 5.4).
     /// Refused as well: an owner that is zero or RETURN, a ref that is zero, and a key part of small order (no ticket
     /// could come from any of them, and the seat could never be sold again).
     function buy(bytes32 eventKey, Purchase calldata p, Key calldata k) external {
         Ev storage e = events[eventKey];
         uint256 n = p.seats.length;
         if (e.payWitness == address(0)) revert BadEvent();
-        if (n == 0 || n > e.maxGroup || p.paid.length != n || p.owners.length != n || p.refs.length != n) revert BadGroup();
+        if (n == 0 || n > e.maxGroup || p.owners.length != n || p.refs.length != n) revert BadGroup();
         if (block.timestamp > p.paidUntil) revert Expired();
         if (_smallOrder(p.keyPart)) revert BadKeyPart();
         bytes32 keyId = _keyId(k);
@@ -258,7 +279,8 @@ contract SeatBook {
         uint256 head = _sales[eventKey];
         uint256 first = head & LOW48;
         _take(eventKey, p.seats, e.seats, SOLD | (first << 48) | uint48(block.number), keyId, e.closed);
-        _sales[eventKey] = _sell(e.payWitness, eventKey, keyId, p, head);
+        _sales[eventKey] = _sell(p, head);
+        if (!_signed(e.payWitness, _paidDigest(eventKey, keyId, p), p.paid)) revert BadToken();
         if (!_p256(_buyDigest(eventKey, p), k)) revert BadSignature();
         _key[slot] = 2;
         _emitSold(eventKey, keyId, first, p);
@@ -306,18 +328,11 @@ contract SeatBook {
         return keccak256(abi.encode(DOMAIN_TYPEHASH, NAME_HASH, VERSION_HASH, block.chainid, address(this)));
     }
 
-    /// @dev Seat i of a purchase, checked: its owner and ref (BadGroup), then its payment, SeatPaid(eventKey, keyId,
-    /// seat, paidUntil) by payWitness (BadToken). Its own function only to keep `_sell` within the stack the pinned
-    /// build (no via-IR) allows.
-    function _seatOf(address payWitness, bytes32 domain, bytes32 eventKey, bytes32 keyId, Purchase calldata p, uint256 i)
-        private
-        pure
-        returns (uint32 q, address owner, bytes32 ref)
-    {
-        (q, owner, ref) = (p.seats[i], p.owners[i], p.refs[i]);
-        if (owner == address(0) || owner == RETURN || ref == bytes32(0)) revert BadGroup();
-        bytes32 digest = _typed(domain, keccak256(abi.encode(SEAT_PAID_TYPEHASH, eventKey, keyId, q, p.paidUntil)));
-        if (!_signed(payWitness, digest, p.paid[i])) revert BadToken();
+    /// @dev What the pay witness signs for a purchase: SeatPaid(eventKey, keyId, seats, paidUntil). EIP-712 encodes an
+    /// array as the keccak256 of its items, each a 32-byte word, which is what abi.encodePacked makes of it.
+    function _paidDigest(bytes32 eventKey, bytes32 keyId, Purchase calldata p) private view returns (bytes32) {
+        bytes32 seats = keccak256(abi.encodePacked(p.seats));
+        return _typed(_domain(), keccak256(abi.encode(SEAT_PAID_TYPEHASH, eventKey, keyId, seats, p.paidUntil)));
     }
 
     /// @dev The EIP-712 digest of a struct hash: keccak256(0x1901 || domain separator || struct hash).
@@ -325,19 +340,19 @@ contract SeatBook {
         return keccak256(abi.encodePacked(hex"1901", domain, structHash));
     }
 
-    /// @dev Checks each seat's owner, ref and payment (SeatPaid(eventKey, keyId, seat, paidUntil) by payWitness), and
-    /// folds the purchase's sales onto the head `head` in the order of the seats: fingerprint' = the first 26 bytes of
+    /// @dev Checks each seat's owner and ref (BadGroup), and folds the purchase's sales onto the head `head` in the
+    /// order of the seats: fingerprint' = the first 26 bytes of
     /// keccak256(abi.encode(fingerprint as a word, index, seat, owner, ref, keyPart, block)), index = the count before;
     /// count' = count + 1. Returns the new head.
     /// A count cannot reach 2^48 (each sale writes a storage word), so it never carries into the fingerprint, and an
     /// index always fits its 48 bits in the seat's word.
-    function _sell(address payWitness, bytes32 eventKey, bytes32 keyId, Purchase calldata p, uint256 head) private view returns (uint256) {
+    function _sell(Purchase calldata p, uint256 head) private view returns (uint256) {
         uint256 index = head & LOW48;
         uint256 fingerprint = head & ~LOW48;
-        bytes32 domain = _domain();
         for (uint256 i = 0; i < p.seats.length; i++) {
-            (uint32 q, address owner, bytes32 ref) = _seatOf(payWitness, domain, eventKey, keyId, p, i);
-            fingerprint = uint256(keccak256(abi.encode(fingerprint, index, q, owner, ref, p.keyPart, uint48(block.number)))) & ~LOW48;
+            (address owner, bytes32 ref) = (p.owners[i], p.refs[i]);
+            if (owner == address(0) || owner == RETURN || ref == bytes32(0)) revert BadGroup();
+            fingerprint = uint256(keccak256(abi.encode(fingerprint, index, p.seats[i], owner, ref, p.keyPart, uint48(block.number)))) & ~LOW48;
             index++;
         }
         return fingerprint | index;
@@ -370,7 +385,8 @@ contract SeatBook {
         return uint256(uint160(uint256(keyId)));
     }
 
-    /// @notice The seat map in one call: for each seat, 0 = free, 1 = reserved now, 2 = sold.
+    /// @notice The seat map in one call: for each seat, 0 = free, 1 = reserved now, 2 = sold. A number at or above the
+    /// event's `seats` is no seat and reads 0: the caller asks within them.
     function seatMap(bytes32 eventKey, uint32 from, uint32 count) external view returns (bytes memory map) {
         map = new bytes(count);
         mapping(uint256 => uint256) storage seat = _seat[eventKey];
@@ -378,6 +394,13 @@ contract SeatBook {
             uint256 st = seat[from + i];
             map[i] = st & SOLD != 0 ? bytes1(0x02) : (uint48(st) > block.timestamp ? bytes1(0x01) : bytes1(0x00));
         }
+    }
+
+    /// @notice What a key has done in an event: 0 = nothing, 1 = reserved (whether or not that reservation is still
+    /// live), 2 = bought. A key that reads 2 never buys there again. What a pay witness asks, at a finalised block,
+    /// before it gives a payment back (SPEC 5.4).
+    function keyState(bytes32 eventKey, bytes32 keyId) external view returns (uint8) {
+        return uint8(_key[keccak256(abi.encode(eventKey, keyId))]);
     }
 
     /// @notice For each seat, the block its sale was recorded in (as 48 bits) and the sale's index among the event's
