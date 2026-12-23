@@ -3,7 +3,7 @@
 [![tests](https://github.com/yea-80y/receipt-pool/actions/workflows/tests.yml/badge.svg)](https://github.com/yea-80y/receipt-pool/actions/workflows/tests.yml)
 
 **A privacy pool for tickets.** Tickets live on a public chain, so a door can check one without asking anybody's
-server. Everything about them is sealed, so the public can't see who bought a ticket or which event an entry is for.
+server. The personal part is sealed, so the public can't see who bought a ticket or who they passed it on to.
 
 > **Pre-release, not audited.** Nothing is frozen and the contracts are for test chains only. Please don't use it for
 > real tickets yet. We'd love you to read it, run it and [tell us what's wrong](CONTRIBUTING.md).
