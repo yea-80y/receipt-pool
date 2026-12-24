@@ -520,9 +520,10 @@ buy      preimage abi.encode(DOM_sb-buy, uint256 chainId, book, eventKey, keccak
          keccak256 of a list = of its items each padded to a 32-byte word (abi.encodePacked of the array)
 ```
 A witness signature is checked with plain `ecrecover(digest, v, r, s) == witness` on exactly 65 bytes; no other rule
-applies to it. Every witness signature carries the time it stops working (`passesUntil`, `paidUntil`), so an old one
-cannot wake up later. A pass names the key and a place in the group, not a seat: after a lost race the same passes fit
-other seats. A payment names its exact list: it buys neither a part of the list, nor any seat together with another
+applies to it. Every witness signature carries the time it stops working (`passesUntil`, `paidUntil`); the book sets no
+upper limit to it. Until then it works whenever its signer is the event's witness, also one that was replaced and is
+named again. A pass names the key and a place in the group, not a seat: it fits any seats that key asks for (but see
+Buyer's client below). A payment names its exact list: it buys neither a part of the list, nor any seat together with another
 payment's. A key buys once, so of all the lists the pay witness signs for one key id at most one is ever bought.
 
 **Functions.** Each check refuses the call with the error named; the order decides only which error is reported.
@@ -622,24 +623,32 @@ exactly to the head. Anything else proves nothing. A log the node marks removed 
   its `paidUntil`, to survive a crash, before the signature leaves it. After a lost race it may sign another list for
   the same payment, only under the same key id: the book sells that key at most one of them. Two payments never share a
   key id, and once a payment is given back nothing more is signed for its key id. It should sign only for seats the key
-  has reserved, with `paidUntil` no later than the reservation's `until`: a payment for a seat nobody holds can still
+  has reserved, as read at a finalised block, with `paidUntil` earlier than the reservation's `until`: a payment works in
+  its last second, a reservation has ended in the second `until`, and a payment for a seat nobody holds can still
   lose it to another buyer's reservation. (A key reserves once, so another list after a lost race is either within that
   reservation or bought with none, at that risk.)
 - **Pay witness: refunds.** A payment is given back only when nothing signed for its key id, by any pay witness the event
   has had, can buy any more. This is read in the state of a finalised block of the book's chain, never from a clock or a
   newer block. In that state the key has bought nothing (`keyState` is not 2), and either the block's timestamp is later
-  than every `paidUntil` signed for the key id, or every list signed for the key id holds a seat that is sold. A payment
+  than every `paidUntil` signed for the key id, or every list signed for the key id holds a seat that is sold. Closed
+  sales alone are no reason: if they open again under the same pay witness, the same signature buys again. A payment
   whose key did buy is never given back under this rule: it is a sale. When readers give that sale a final verdict that
   is not a ticket (§6.7), the buyer has no ticket, and the organiser pays the money back as the refund of a sale.
 - **Pass witness.** It keeps `passesUntil` to minutes: until then anyone can send a lost reservation again once its
   seats are free. It limits the passes a person gets: a live reservation costs nothing and keeps others out.
 - **Ending a sale.** The controller closes sales and makes no proposal after it.
-- **Leaked witness key.** Close first, then propose: a proposal made before the close is gone. For a leaked pass key the
-  remedy is the same, and stops honest sales for the notice as well; seats it has reserved stay held until those
-  reservations run out, at most one `reserveWindow` after the close.
+- **Leaked witness key.** Close first, then propose: a proposal made before the close is gone, and so is one made after
+  it if `closeSales` is sent again. For a leaked pass key the remedy is the same, and stops honest sales for the notice
+  as well; seats it has reserved stay held until those reservations run out, at most one `reserveWindow` after the
+  close. A leaked key is never named again, for either role: what it signed may run for ever. If a proposed key is in
+  doubt, close: `withdrawProposal` can be beaten by anyone who puts a ripe proposal into force first, a close cannot.
 - **Replacement.** Once a proposal is made, the old pay witness signs no `paidUntil` later than its `from`, and the new
-  one re-signs under the same key id for anyone caught. The record of the payments and of what was signed for them goes
-  to the new witness with the role: the witness that re-signs is the one that gives money back.
+  one re-signs under the same key id for anyone caught. The record of the payments, of what was signed for them and of
+  what was given back goes to the new witness with the role. The new one signs nothing before the replacement is in a
+  finalised block and it has that record: a signature made earlier buys from the replacement on, and the old one cannot
+  count it. The old one gives nothing back once it has handed the record over. A replacement always opens sales, and
+  anyone may choose its moment: to have them closed after it, the controller sends `closeSales` on its own, never in
+  one transaction behind `replaceWitnesses`, which fails as a whole if anyone sends the replacement first.
 - **Controller.** It cannot change, and should be the organiser's Safe, never a hot key. A controller that is a plain
   key never signs an EIP-7702 authorisation on any chain (§5.2). If it is lost while a pay key has
   leaked, or none was named, the book cannot stop that key: the fallback is a VALID terms version that puts the class on pay mode 1: its
@@ -649,8 +658,8 @@ exactly to the head. Anything else proves nothing. A log the node marks removed 
   checked with one valid and one invalid known P-256 answer (other code answering 1 would fail open). (c) `registry()`
   is read back.
 - **Buyer's client.** It reads the book before concluding its call failed: anyone may send a copy first, and its own
-  then reverts KeyUsed. Its key signs one reserve message: with two, anyone may choose which one lands until the passes
-  run out, so other seats are asked for with a new key. It signs another buy message only for another list the pay
+  then reverts KeyUsed. Its key signs one reserve message: with two, anyone may choose which one lands while any passes
+  for that key run, passes signed later included, so other seats are asked for with a new key and new passes. It signs another buy message only for another list the pay
   witness signed for the same payment, and then takes whichever lands.
 
 An event is fixed to the book it names in its class root. A book with another kind of witness or signature is
