@@ -8,7 +8,7 @@ pragma solidity 0.8.33;
 /// sign what it asks for. So nothing is recorded without the witness's say, a refused call leaves no trace, and anyone
 /// can simulate a call to learn its fate before paying.
 /// The witness signs for a key it can see, so it knows which seat a buyer took; it cannot move, take or resell one.
-/// Every witness signature carries the time it stops working, so an old one cannot wake up later.
+/// Every witness signature carries the time it stops working; until then it works whenever its signer is the witness.
 /// No platform admin and no upgrade. An event's sizes are fixed at registration. Its CONTROLLER (the organiser's own
 /// account, named at registration) has two powers over its own event and no other: to close sales at once, and to
 /// replace the two witnesses after a notice period nobody can shorten. Neither changes a sold seat or ends a live
@@ -184,8 +184,10 @@ contract SeatBook {
     }
 
     /// @notice Stops new reservations at once: for a leaked witness key, or to end a sale. A buyer who had already
-    /// reserved can still buy those seats until the reservation runs out. A seat under no live reservation cannot be
-    /// bought, also by a buyer who has paid for it: that payment goes back. Sold seats stay sold.
+    /// reserved can still buy those seats while the reservation is live (before the second `until`). A seat under no
+    /// live reservation cannot be bought while sales are closed, also by a buyer who has paid for it. The close alone is
+    /// no reason to give that payment back: its signature buys again if sales open again under the same pay witness
+    /// (the refund rule is SPEC 5.4's). Sold seats stay sold.
     /// Any pending proposal is withdrawn, or anyone could open the sales again once its notice has passed. So sales
     /// open again only through a proposal made AFTER the close: to replace a leaked witness, close first, then propose.
     /// (A thief holding the pay key gains nothing from the reserved buyers' grace: before the close they could buy a
@@ -233,11 +235,11 @@ contract SeatBook {
     }
 
     /// @notice Reserves up to maxGroup seats together, or none of them. One pass a seat, so the ration counts seats.
-    /// A pass names the key and a place in the group, not a seat, so after a lost race the same passes fit other seats.
-    /// But a key that signs a second reservation leaves two live: until `passesUntil` anyone may send either, and the
-    /// first to land is the one the key gets. A client that must not get the first seats back asks with a new key.
-    /// The passes stop working at `passesUntil` (the witness chose it and signed it): an unused pass cannot be saved
-    /// up, and a reservation that failed cannot be sent again by a stranger long after.
+    /// A pass names the key and a place in the group, not a seat: it fits any seats that key asks for. But a key that
+    /// signs a second reservation leaves two live: anyone may send either while passes for that key run, and the first
+    /// to land is the one the key gets. A client that must not get the first seats back asks with a new key.
+    /// The passes stop working after `passesUntil` (the witness chose it and signed it): an unused pass cannot be saved
+    /// up, and a reservation that failed cannot be sent again by a stranger long after, unless that key gets new passes.
     /// @dev The seats are checked first, so a reservation that lost a race reverts before any signature check.
     function reserve(bytes32 eventKey, uint32[] calldata seats, Key calldata k, bytes[] calldata passes, uint48 passesUntil) external {
         Ev storage e = events[eventKey];
@@ -260,7 +262,8 @@ contract SeatBook {
     /// witness's one signature names this key, the exact list of seats and `paidUntil`, after which it buys nothing. It
     /// buys that list and no other: not a part of it, and not with seats of another signature. A key buys once, so
     /// however many lists a witness signs for one key id, at most one of them is ever bought.
-    /// Until `paidUntil` the signed call buys its seats whenever they are free, whoever sends it: the book cannot tell
+    /// Until `paidUntil` the signed call buys its seats whenever they are free (while sales are open and its signer is
+    /// the pay witness), whoever sends it: the book cannot tell
     /// one payment from another, and the key id is the only payment id it has. So the pay witness keeps a payment tied
     /// to its key id: it signs another list for it only under the same key id, and refunds it only when nothing it
     /// signed for that key id can buy any more (SPEC 5.4).
