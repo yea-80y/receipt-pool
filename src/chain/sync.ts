@@ -854,6 +854,12 @@ export interface PostersSyncOptions extends Stoppable {
    * were seen.
    */
   heads?: AgreedHeads;
+  /**
+   * A payload the caller has itself checked against this root before (a read gave it, or the caller made it), or null:
+   * taken as it is, not hashed again, ahead of every source. For a caller that reads the same batches many times a
+   * minute; anything not checked belongs in `payloadSources`.
+   */
+  checkedPayload?: (root: Bytes) => Bytes | null;
 }
 
 /**
@@ -1034,8 +1040,9 @@ export async function syncPosters(
   let got = { asked: 0, left: 0 };
   if (!opts.recordsOnly) {
     const all = out.flatMap((s) => s.batches);
+    if (opts.checkedPayload) for (const b of all) b.payload = opts.checkedPayload(b.root);
     const byIndex = new Map(all.map((b) => [b.index, b]));
-    got = await fillPayloads(o, target.stream, all, (i) => byIndex.get(i)!, sources, budget);
+    got =await fillPayloads(o, target.stream, all, (i) => byIndex.get(i)!, sources, budget);
   }
   return {
     block: { number: ab.at.number, hash: ab.at.hash, time: ab.at.time },

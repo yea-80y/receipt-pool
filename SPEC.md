@@ -1319,17 +1319,19 @@ a change here costs one sync. Covered by `test/door-file.test.ts`.
     deadline and, if needed, a new seq). A pending post is replaced at the same gas nonce only by the same batch
     with both fee fields raised (P: 25%), at most twice; its first price leaves room for both raises under the fee
     ceiling, and a post still pending after them waits for its margin. A batch is taken apart into its entries again
-    only once it is dead and one of its entries has landed in another batch of either poster set; what that shows,
-    it shows only to whoever saw the dead batch. A batch is dead when a safe block (Turns) is timed past every
+    only once it is dead and one of its entries stands in another batch of either poster set, final or as of the safe
+    block; what that shows, it shows only to whoever saw the dead batch. An entry of it seen in such a batch at the
+    latest block alone holds the dead batch where it is, neither sent again nor taken apart: a reorg may take that
+    other batch away, and its bytes then go out again (Bound entries, below) until they stand at the safe block. A batch is dead when a safe block (Turns) is timed past every
     deadline it was signed with and its root is in no batch of either poster set as of that block (a batch of any
     other key keeps none alive). A dead batch is taken apart only once its key's nonce at the safe block has passed
     every transaction it was sent in, and only if none of them carried it on chain. A batch is public for good once
     the poster has seen its bytes in a block (a read showing it at any block, or its own post mined and refused or
     landed), in a block kept or since replaced: it is never taken apart, and goes out again, if at all, only as the
-    same 4,000 bytes: once none of its real entries is still waiting it is retired and never sent again (Bound
-    entries, below). Its entries are bound to those bytes in both sets (Bound entries, below), so the other set never
-    places them in a payload of its own once a read of it has shown the batch with its bytes. A post of its own
-    still pending when a read shows another batch of either set sharing a real entry with it is replaced at that read
+    same 4,000 bytes: once none of its real entries is still waiting, and no entry the poster holds is bound to its
+    bytes, it is retired and never sent again (Bound entries, below). Its entries are bound to those bytes in both
+    sets (Bound entries, below), so the other set never places them in a payload of its own once a read of it has
+    shown the batch with its bytes. A post of its own still pending when a read shows another batch of either set sharing a real entry with it is replaced at that read
     (Nothing pending past its margin, below): only its operator holds its bytes yet. The poster sees only what its
     reads show. A post mined in a block that was replaced before any read of the poster showed it, refused or landed,
     leaves nothing to find: the poster takes its batch apart like any other dead one, and whoever kept the replaced
@@ -1352,7 +1354,8 @@ a change here costs one sync. Covered by `test/door-file.test.ts`.
     transfer to its sender once the later of the latest agreed block's time and the poster's own clock, plus the
     margin, is past its deadline, so it cannot land late as a public refusal. The clock can replace a post or hold a
     send; it never gives a turn or a deadline. This step needs no read of the stream and is taken first in every
-    tick, from the poster's own record and its clock alone (a replacement for a post already mined only fails). With
+    tick, from the poster's own record and its clock alone (a replacement for a post already mined only fails; a post the
+    poster itself saw landed by its own transaction, its batch then at the safe block, needs none). With
     no read it cannot tell whether the post it replaces landed, so every later post of the same key is replaced with
     it: a later post mined behind the replacement would be refused BadSeq. The price is a later post replaced that
     would have landed. Every replacement already in the record goes out again in this step on every tick, whatever its
@@ -1401,13 +1404,14 @@ a change here costs one sync. Covered by `test/door-file.test.ts`.
   its places not yet final is bound to those bytes until a batch carrying it is final: a reorg that takes the batch
   out of the chain takes it from no one who kept the block, so a bound entry goes out in no other payload, also one
   handed in later. A place that two such batches carry is bound to the first a read showed with its bytes; a later
-  one never moves it. A place of a batch of the poster's own that it
-  will never send again (retired: no real entry of it still waiting) is dropped when handed in, since nothing else
-  could carry it. While the batch stands in a block at the poster's latest read, its own landing carries the entry and
-  nothing more is sent. Once it stands in none, a poster of either set holding an entry bound to it posts those same
-  bytes again under its own key in its next base slot (a batch of its own set goes out again as itself instead),
-  once no other batch a read shows carries the entry (that one may yet be final) and no payload is missing (below).
-  In the stream twice, the bytes count once (an entry that applied moved its ticket's awaited tags on, §6.5; a slot's
+  one never moves it. A place of a batch of the poster's own that it will never send again (retired: no real entry of it
+  still waiting, and no entry the poster holds bound to its bytes) is dropped when handed in, since nothing else could
+  carry it. While the batch stands in a block at the poster's latest read, its own landing carries the entry and
+  nothing more is sent. Once it stands in none, a poster of either set holding an entry bound to it, queued or in a
+  dead batch of its own that waits to be taken apart and of which no post can be mined any more (as for taking one
+  apart, above), posts those same bytes again under its own key in its next base slot or level's slot (a batch of its
+  own set goes out again as itself instead, on these same terms when none of its own entries is still waiting), once no
+  other batch a read shows carries the entry (that one may yet be final) and no payload is missing (below). In the stream twice, the bytes count once (an entry that applied moved its ticket's awaited tags on, §6.5; a slot's
   first claim wins, §6.6). Its own set may be dead, or may never have seen it. Batches of any other key are not read
   for this and settle nothing: a copy of a waiting entry in a stranger's batch never makes the posters drop it. Before
   any batch carries entries, the poster has read every batch of both sets up to the latest block both operators show,
@@ -1430,14 +1434,46 @@ a change here costs one sync. Covered by `test/door-file.test.ts`.
   random order, no two alike (`padOrder`). It makes the set once and keeps it before the first send: a retry sends the
   same bytes, since fresh decoys would show which entries stayed (the claims).
 - **Filler.** The poster fills every place that has no entry with 160 uniform random bytes.
-- **Booking.** An announced on-sale books `ceil(2S / 18)` extra batches (S = its announced supply, N if none), posted
-  evenly through its first hour; booked at least an hour ahead from public facts only; never extended, cut or
-  reshaped; never by the count left. (The built poster books ceil(S / 18); the factor 2 follows the padding rule,
-  which the poster does not count yet.)
-- **Rate levels** *(not yet built)*. Level k posts `8^k` batches every window (P), full or not. At a window's end the
-  poster moves to the lowest level that would clear its queue within one window; it never moves up for less. A level
-  is held for at least (P) 36 windows and then drops one level at a time while the queue is empty. Levels and their
-  changes are public; the queue is not.
+- **Booking.** An announced on-sale books `ceil(3S / 18)` extra batches ((P) 3 places a ticket, the same in both sets;
+  S = its announced supply, N if none), posted evenly through its first hour; booked at least an hour ahead from public
+  facts only; never extended, cut or reshaped; never by the count left. A ticket sold alone is padded to two entries, so
+  two places a ticket carry a sell-out in single tickets with none over, and every place that goes out while the first
+  buyers still pay is lost: a third over leaves room for that. The till names each booking itself: the same name sent
+  again is the same booking, and another under it is refused. A poster that was down until less than an hour before the
+  on-sale refuses the booking, so a till books well ahead, and tries each set until it answers. Batches beside the
+  windows' own go out at most at the pace the poster's keys were measured to land; a booking too large for its hour runs
+  on at that pace, and the late bookings of several tills take turns at it.
+- **Rate levels.** Level k (0 to (P) 3) posts `8^k` batches every window: the window's own and `8^k - 1` more, at times
+  fixed by the window and the level alone, each built as the window's own batch is, full or not. One not posted by its
+  window's end is not made up. Booked batches keep their own times and go first.
+
+  At each window's end the poster reckons, for each till with a share: `waiting` = its entries that no batch in a block
+  carries and that are in no batch of this poster still standing; `booked` = 18 x the batches still to post of that
+  till's bookings whose start has passed, however late they run (a booking not yet started counts nothing, nor a batch
+  that was the other set's to post); `rest` = waiting - booked, not below 0. Open entries and a till without a share
+  count nothing. `R` = the sum of the rests. `I` = the same sum over the entries handed in during the last (P) 6
+  windows, less 18 x the booked batches due in them.
+
+  Up: to the lowest k with `R <= 6 x 18 x 8^k`, when above the present level; never above the highest level the operator
+  uses, never above the fee ceiling, never while a payload of the read is unknown (it reckons again at the next tick
+  that knows). Down: one level, when (P) 36 windows have passed since the level last changed and
+  `R + I <= 6 x 18 x 8^(k-1)`. Windows count by block time, whoever held the turn and whatever the gas price. The level
+  and the window it changed at are written down before the first batch at that level is made. A window's end the poster
+  did not run at is not reckoned later.
+
+  Each set reckons the level at every window's end, with the turn or without. A set whose turn follows the other's posts
+  takes the higher of its own level and the level the other showed: the highest k with (its batches in a window - the
+  booked ones among them) >= `8^k / 2`, over the last two windows the other can have posted in, since it may have died in
+  the last. The booked ones among them: those due in that window, and those late from the windows before, counted on from
+  the taker's own last batch, as many as the window's batches less one can be. If the level shown is above its own, the
+  taker holds it from the window the other first showed it in, so the 36 windows go on and never begin again. A level
+  last shown more than 36 windows ago counts nothing. A set that was down through the rise, and reads only windows the
+  other held for a short time, can take one level too low, and come down early by it. A set that lacks a booking the
+  other has takes its batches for a level.
+
+  Levels and their changes are public; the queue is not. (Where spare places are not given to tills, each till is
+  measured alone: `rest <= 6 x share x 8^k`.) The operator can lower the highest level at any time; the level then comes
+  down at once.
 - **Fee ceiling.** Above a published gas price the poster skips windows until the price falls back, but never posts
   fewer than one batch an hour. The ceiling bounds the chain's own gas price alone; the fee the base layer charges
   for a batch's bytes is not yet counted.
@@ -1488,9 +1524,22 @@ a class it supports.
 | Sequencer, and the operator a post is sent to | each post's bytes before it lands; for a batch that dies and is taken apart (§9), which of its places were real | which entries are real in a batch that lands, or goes out again as the same bytes |
 
 Limits, for technical readers:
-- First hour of an on-sale: nothing shows. After it, only the rate level: a rush beyond the timetable shows as "the
-  stream moved up a level at about this time", for every event on those posters together. With one event selling,
-  that points at it.
+- First hour of an announced on-sale: its booked batches go out by the timetable whatever is sold, and the level does not
+  rise on its account while the booked places still to come cover its entries still waiting. So the stream shows nothing
+  of an on-sale that sells nothing, or that sells at or ahead of its timetable. It can show one that sells late: the
+  level rises when the booked places that went out before its entries came exceed the booking's spare places (booked
+  places less entries handed in) by more than 108. With 3 places booked a ticket, a sell-out in single tickets shows
+  only after about 20 minutes with nothing sold. Two cases more can show one that sells on time: the turn passes from one
+  set to the other while a booking runs late (what was due by the first set's last batch is not posted again, so the
+  entries it would have carried wait), and a booking only one of the sets was given.
+- An on-sale after its first hour, or never announced, shows whenever more than 108 entries wait. A rise shows that the
+  entries waiting beyond the bookings, over every event on those posters together, passed 108, 864 or 6,912, within one
+  window of when; with one event selling, that points at it. A level that stays after its 36 windows shows, window by
+  window, that what waits and what came in over the last hour, beyond the bookings, is still above 108, 864 or 6,912;
+  the window it drops in shows when that ended. So a level bounds the sales of all the posters' events together from
+  below, by these three steps; it never gives a count, an event or a buyer.
+- A poster's own log says how much waits. It is the operator's, and private.
+- A buyer learns from how long their own entry waited roughly how many were ahead of it.
 - The X25519 claim key is not safe against a future quantum computer. With one, an old event's entries could be told
   from filler and its tickets' moves followed by address.
 - A gas payer who is not a relayer for whole timetables is tied to the batch it paid for.
@@ -1540,7 +1589,9 @@ Limits, for technical readers:
   more than `maxOwnBatches` (100,000 unless set) past that point ("too many own batches").
 - All 25 tags of a batch prove with three hashes (896 bytes with the tags).
 - Terms: at most 8,192 bytes a version. A key store note: at most 2,048 bytes.
-- Booking: `ceil(2S / 18)` batches: 34 for 300 tickets.
+- Booking: `ceil(3S / 18)` batches: 50 for 300 tickets.
+- Rate levels: 1, 8, 64 or 512 batches a window. Level 1 clears up to 864 waiting entries in an hour, level 2 up to 6,912,
+  level 3 up to 55,296, if the poster's keys land that many: one key lands at most one batch in about two ticks.
 - A poster's list keeps five batch numbers to a storage word, so one batch in five of a poster writes a new word.
 - Gas is not specified here. The contracts' tests measure it (`npm run contracts:gas` for the seat book);
   the figures are to be re-measured on a test network before anything freezes.

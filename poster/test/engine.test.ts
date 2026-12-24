@@ -1,6 +1,6 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, appendFileSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -14,7 +14,7 @@ const CFG: EngineConfig = { schedule: DEFAULT_SCHEDULE, priorityFeeWei: 1_000_00
 /** A key of the other poster set, and a main that reads it. */
 const OTHER_SET = posterAddress(9);
 const SIDES: EngineConfig = { ...CFG, otherKeys: [toHex(OTHER_SET) as `0x${string}`] };
-const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, TILL);
+const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, TILL, "a", 1);
 const W = 600;
 const T0 = 1000 * W * 1000 + 1000; // 1 s into window 1000, in ms
 
@@ -237,7 +237,7 @@ for (const spare of [true, false]) {
 test("a booked batch carries the booking till's entries only", async () => {
   const { chain, store, engine, at } = await setup(4, { ...CFG, tills: new Map([[A, 9], [B, 9]]), spareToTills: false });
   const now = Math.floor(T0 / 1000);
-  const bk = makeBooking(now, now + 3600, 18, B) as Booking;
+  const bk = makeBooking(now, now + 3600, 18, B, "a", 1) as Booking;
   store.addBooking(bk, T0);
   await engine.tick();
   chain.mine();
@@ -262,7 +262,7 @@ test("a booked batch carries the booking till's entries only", async () => {
 test("a booked batch: spare places go to its till too, never to another", async () => {
   const { store, engine, at, chain } = await setup(4, { ...CFG, tills: new Map([[A, 9], [B, 9]]) });
   const now = Math.floor(T0 / 1000);
-  const bk = makeBooking(now, now + 3600, 18, B) as Booking;
+  const bk = makeBooking(now, now + 3600, 18, B, "a", 1) as Booking;
   store.addBooking(bk, T0);
   await engine.tick();
   chain.mine();
@@ -521,7 +521,7 @@ test("a key with a post in flight is passed over; with every key busy the slot w
   /** A booking of 12 items, made an hour before it starts, the first due 2 s after T0. */
   const booked = (store: Store) => {
     const start = Math.floor(T0 / 1000) + 2;
-    const b = makeBooking(start - 3600, start, 18 * 12, TILL) as Booking;
+    const b = makeBooking(start - 3600, start, 18 * 12, TILL, "a", 1) as Booking;
     store.addBooking(b, T0);
     return `b:${b.id}:0`;
   };
@@ -562,7 +562,7 @@ test("a main holding a window keeps it once its batches there are final: every f
   assert.ok(p.chain.landed.every((b) => b.time / BigInt(W) === 1000n));
 });
 
-test("booked items due between two ticks go out at bookedPerSecond per second of chain time between them", async () => {
+test("booked items due between two ticks go out at perSecond per second of chain time between them", async () => {
   const p = await setup(10);
   const start = 1000 * W + 10;
   p.store.addBooking(book(start - 3600, start, 18 * 36) as Booking, T0); // items 100 s apart from 10 s in
@@ -696,8 +696,8 @@ test("while a bound batch stands in no block, a booked slot due meanwhile places
   assert.equal(r.posted.length, 1, "the booked item");
   const booked = s.store.batches.get(s.store.openBatches().find((y) => y.slot === r.posted[0])!.root)!;
   assert.notEqual(booked.root, toHex(chunkAddress(x)), "a booked slot never carries bound bytes");
-  assert.equal(carries(fromHex(booked.payload), e), false, "nor the bound entry in a new payload");
-  assert.equal(carries(fromHex(booked.payload), f), true);
+  assert.equal(carries(fromHex(booked.payload!), e), false, "nor the bound entry in a new payload");
+  assert.equal(carries(fromHex(booked.payload!), f), true);
   s.chain.mine();
   s.at(7, 1);
   await s.engine.tick();
@@ -865,6 +865,31 @@ test("a full batch of the other set replaced by one with the same entries in ano
     .filter((l) => l.includes('"t":"bind"'))
     .map((l) => (JSON.parse(l) as { root: string }).root);
   assert.deepEqual(binds, [wRoot, xRoot, toHex(chunkAddress(v))], "W's bytes again bind nothing: no record");
+});
+
+test("a journal longer than the piece it is read in: every record is kept, a torn end cut off, a broken line inside refused with its number", () => {
+  const d = mkdtempSync(join(tmpdir(), "rp-long-"));
+  dirs.push(d);
+  const file = join(d, "journal");
+  // 13 MB of records of uneven length, so lines fall across the pieces' edges at every offset.
+  const line = (k: number) => JSON.stringify({ t: "add", e: `0x${k.toString(16).padStart(320, "0")}`, src: TILL, at: k, pad: "x".repeat((k * 37) % 900) });
+  const lines = Array.from({ length: 15_000 }, (_, k) => line(k));
+  const whole = lines.join("\n") + "\n";
+  assert.ok(whole.length > 3 * (1 << 22));
+  writeFileSync(file, whole);
+  let s = Store.open(d);
+  assert.deepEqual([s.entries.size, s.journalBytes], [15_000, whole.length]);
+  s.add(entry(), TILL, 1);
+  const grown = s.journalBytes;
+  s.close();
+  assert.equal(statSync(file).size, grown);
+  appendFileSync(file, line(20_000).slice(0, 200));
+  s = Store.open(d);
+  assert.deepEqual([s.entries.size, s.journalBytes, statSync(file).size], [15_001, grown, grown], "the torn end is gone");
+  s.close();
+  lines[14_000] = lines[14_000]!.slice(1);
+  writeFileSync(file, lines.join("\n") + "\n");
+  assert.throws(() => Store.open(d), /journal line 14001 does not parse/);
 });
 
 test("a crash after signing: the journal holds the transaction, and a restart sends it", async () => {

@@ -88,6 +88,12 @@ test("the send operator's answers: each txpool method on its own shows a pool un
       await chain.checkSendOperator();
       assert.deepEqual(methods, ALL, "each asked, one request apiece");
     }
+    // A rate limit given as an error in a good answer is no answer to the question, by each of its codes.
+    for (const code of [-32005, -32007, 429]) {
+      answer = { error: { code, message: "too many requests" } };
+      await assert.rejects(chain.checkSendOperator(), (e: { rateLimited?: boolean }) => e.rateLimited === true, String(code));
+      await open.checkSendOperator();
+    }
     // Any one of them alone shows the pool, even an empty one, whatever the other two say.
     for (const m of ALL) {
       for (const rest of [unknown, { result: null }]) {

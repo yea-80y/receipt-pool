@@ -6,7 +6,7 @@ import { Stopped } from "../../src/chain/index.ts";
 import type { ChainPort } from "../src/engine.ts";
 
 /** Calls that reach an operator: a transport ends them with Stopped once the signal has aborted. */
-const REQUESTS = ["baseFee", "nonce", "posters", "simulate", "broadcast", "mined", "landedOwn"] as const;
+const REQUESTS = ["baseFee", "nonce", "posters", "simulate", "broadcast", "mined", "landedOwn", "shows"] as const;
 /** Calls that sign locally: no signal ends them. */
 const LOCAL = ["signPost", "signPostFor", "signCancel"] as const;
 

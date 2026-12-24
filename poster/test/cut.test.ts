@@ -101,6 +101,21 @@ const SCENES: Scene[] = [
     makes: ["posters", "baseFee", "nonce", "signPost", "signPostFor", "simulate", "broadcast"],
   },
   {
+    name: "new posts on two keys at once, a landing of each key remembered",
+    keys: 2,
+    before: async (p) => {
+      p.store.addBooking({ id: `${TILL}-due`, start: T0 / 1000 - 3600, supply: 36, count: 6, till: TILL }, T0);
+      for (let i = 0; i < 2; i++) {
+        await p.tick();
+        p.chain.mine();
+        p.at(0, 3 + 3 * i);
+      }
+      for (let k = 0; k < 30; k++) p.es.push(entry());
+      for (const e of p.es) p.store.add(e, TILL, T0);
+    },
+    makes: ["landedOwn", "shows", "signPost", "signPostFor", "simulate", "broadcast"],
+  },
+  {
     name: "a post at its margin, cancelled by the clock, two keys",
     keys: 2,
     before: async (p) => {
@@ -209,7 +224,7 @@ test("the scenes' ticks, uncut, make every call the chain port has", async () =>
     for (const name of scene.makes) assert.ok(calls.includes(name), `${scene.name}: makes ${name} (made ${calls.join(" ")})`);
     for (const c of calls) made.add(c);
   }
-  assert.deepEqual([...made].sort(), ["baseFee", "broadcast", "landedOwn", "mined", "nonce", "posters", "signCancel", "signPost", "signPostFor", "simulate"]);
+  assert.deepEqual([...made].sort(), ["baseFee", "broadcast", "landedOwn", "mined", "nonce", "posters", "shows", "signCancel", "signPost", "signPostFor", "simulate"]);
 });
 
 for (const scene of SCENES) {
@@ -247,8 +262,10 @@ for (const scene of SCENES) {
         // Nothing written from the cut on, but for the attempt of a post whose signing the cut fell in: its batch was
         // frozen before, and a frozen batch is never left without its attempt.
         const written = journal(p).slice(lines);
-        assert.ok(written.length <= 1 && written.every((l) => (JSON.parse(l) as { t: string }).t === "attempt"), `${where}: wrote ${written.join(" ")}`);
-        if (written.length) assert.ok(["signPost", "signPostFor"].includes(calls[i]!), `${where}: an attempt only when the cut fell in its signing`);
+        assert.ok(written.length <= scene.keys && written.every((l) => (JSON.parse(l) as { t: string }).t === "attempt"), `${where}: wrote ${written.join(" ")}`);
+        // With several keys, one may be at its simulation while another's signature is just back.
+        const signing = scene.keys > 1 ? ["signPost", "signPostFor", "simulate"] : ["signPost", "signPostFor"];
+        if (written.length) assert.ok(signing.includes(calls[i]!), `${where}: an attempt only when the cut fell in its round's signing`);
         for (const x of p.store.openBatches()) assert.ok(x.attempts.length >= 1, `${where}: ${x.root} frozen without an attempt`);
 
         // The journal as the cut left it is whole: a restart replays it, and the ticks after take it up. Everything
@@ -313,7 +330,7 @@ test("engine.ts awaits only what a signal ends, and writes and asks only through
     .filter(({ l }) => !/^\s*(\*|\/\*)/.test(l));
   // Every await is a request through the gate, local signing, one of the engine's own steps, or a wait on several
   // of those. A new kind of await (a sleep, a file) is a place a cut can fall that the tests above do not reach.
-  const awaited = /^await (this\.net\.\w+\(|this\.chain\.sign(Post|PostFor|Cancel)\(|this\.(look|run|read|clockCancels|cancelFrom|cancelCarried|survey|upkeep|simulate|sign|mayTakeApart)\(|all(<[^>]*>)?\(|Promise\.allSettled\(ps\)|ask\(|untilStopped\(|f\(\))/;
+  const awaited = /^await (this\.net\.\w+\(|this\.chain\.sign(Post|PostFor|Cancel)\(|this\.(look|run|read|clockCancels|cancelFrom|cancelCarried|survey|upkeep|simulate|sign|signAll|mayTakeApart)\(|all(<[^>]*>)?\(|Promise\.allSettled\(ps\)|ask\(|untilStopped\(|f\(\))/;
   for (const { l, n } of code) {
     for (const m of l.matchAll(/await /g)) assert.match(l.slice(m.index), awaited, `engine.ts:${n} awaits something else: ${l.trim()}`);
   }
@@ -321,7 +338,7 @@ test("engine.ts awaits only what a signal ends, and writes and asks only through
   // signal first. The one write past the gate is the attempt of a post being signed.
   const writes = code.filter(({ l }) => /this\.store\.(freeze|bump|cancel|dead|elsewhere|public|bind|noteUnread|apart|final|attempt)\(/.test(l));
   assert.deepEqual(writes.map(({ l }) => /this\.store\.\w+/.exec(l)![0]), ["this.store.attempt"], `ungated writes at ${writes.map((w) => w.n).join(", ")}`);
-  const asks = code.filter(({ l }) => /this\.chain\.(baseFee|nonce|posters|simulate|broadcast|mined|landedOwn)\(/.test(l));
+  const asks = code.filter(({ l }) => /this\.chain\.(baseFee|nonce|posters|simulate|broadcast|mined|landedOwn|shows)\(/.test(l));
   assert.deepEqual(asks.map((a) => a.n), [], "requests past the gate");
   // And every write the store has is one the gate knows, or it could be called past it unseen.
   const writers = new Set<string>();

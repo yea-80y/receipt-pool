@@ -26,7 +26,7 @@ const BASE: Omit<EngineConfig, "role" | "otherKeys"> = {
   marginSeconds: 30,
   tills: TILLS,
 };
-const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, TILL);
+const book = (now: number, start: number, supply: number) => makeBooking(now, start, supply, TILL, "a", 1);
 const MAIN_KEYS = [0, 1, 2, 3];
 
 const dirs: string[] = [];
@@ -219,7 +219,7 @@ test("the main's reads fail past its margin and its one cancel is lost while the
   p.chain.mine();
   // Refused, its calldata is public beside the standby's batch: the same entries at other places among other filler,
   // so the places the two share are the real ones.
-  const xIds = new Set(payloadIds(fromHex(x!.payload)));
+  const xIds = new Set(payloadIds(fromHex(x!.payload!)));
   const shared = payloadIds(ys[0]!.payload).filter((id) => xIds.has(id)).length;
   assert.deepEqual(
     p.chain.refused.map((r) => [r.reason, r.key, r.root]),

@@ -36,7 +36,7 @@ type Around = (name: string, args: unknown[], go: () => Promise<unknown>) => Pro
 
 /** The fake chain as the engine's port, every call passing through `around`. */
 function port(chain: FakeChain, around: Around): ChainPort {
-  const names = ["baseFee", "nonce", "posters", "signPost", "signPostFor", "signCancel", "simulate", "broadcast", "mined", "landedOwn"] as const;
+  const names = ["baseFee", "nonce", "posters", "signPost", "signPostFor", "signCancel", "simulate", "broadcast", "mined", "landedOwn", "shows"] as const;
   const out: Record<string, unknown> = { keyCount: chain.keyCount, addresses: chain.addresses };
   for (const name of names) out[name] = (...args: unknown[]) => around(name, args, () => (chain[name] as unknown as Call).apply(chain, args as never[]));
   return out as unknown as ChainPort;
@@ -179,14 +179,15 @@ async function pending(p: P, n = 1): Promise<Bytes[]> {
   return es;
 }
 
-test("a tick looks at the clock's cancels at its start, before the safe read, before the latest read and before the upkeep, and tells its caller each time", async () => {
+test("a tick looks at the clock's cancels at its start, before the safe read, before the latest read, before the upkeep and before the new posts, and tells its caller each time", async () => {
   const p = await setup(1);
   p.store.add(entry(), TILL, T0);
   const order: string[] = [];
   p.hooks.around = (name, args, go) => (order.push(name === "posters" ? String(args[0]) : name), go());
   await p.tick(() => order.push("look"));
   assert.deepEqual(until(order, "nonce"), ["look", "finalized", "look", "safe", "look", "latest", "look", "baseFee"]);
-  assert.equal(order.filter((x) => x === "look").length, 4, "and no more: the sending that follows is the tick's last step");
+  assert.deepEqual(order.slice(order.indexOf("nonce")), ["nonce", "look", "signPost", "signPostFor", "simulate", "broadcast"], "and no more after it: the sending is the tick's last step");
+  assert.equal(order.filter((x) => x === "look").length, 5);
 });
 
 test("a post that comes due while a read is slow is cancelled at the tick's next look, though every later read fails", async () => {
@@ -326,10 +327,10 @@ test("a send operator that hangs, one key with a cancel due and the other taking
   p.hooks.around = hangingSends(hand);
   const { run, calls } = await underDeadline(p, hand);
   assert.deepEqual([run.cut, run.error ?? null], [false, null], String(run.error));
-  // Four looks of 5 s, then the new post's simulation: 2.5 s of the 8 s the last look gave.
-  assert.deepEqual([run.ms, calls.filter((c) => c === "broadcast").length, calls.filter((c) => c === "simulate").length], [22_500, 8, 1]);
+  // Five looks of 5 s, then the new post's simulation: 2.5 s of the 8 s the last look gave.
+  assert.deepEqual([run.ms, calls.filter((c) => c === "broadcast").length, calls.filter((c) => c === "simulate").length], [27_500, 10, 1]);
   assert.deepEqual([run.result!.posted, run.result!.unsimulated], [["w:1001"], 1]);
-  assert.deepEqual(cancelNotSent(run.result!), [unsent(x!.root, x!.attempts[0]!.deadline, 17)]);
+  assert.deepEqual(cancelNotSent(run.result!), [unsent(x!.root, x!.attempts[0]!.deadline, 22)]);
 });
 
 /**
@@ -526,7 +527,7 @@ test("the keys' cancels go at once, one key's slow send never holding another's;
   const p = await setup(2);
   // A post out on each key: the window's batch, then a booked one two seconds on.
   const start = Math.floor(T0 / 1000) + 2;
-  p.store.addBooking(makeBooking(start - 3600, start, 18 * 12, TILL) as Booking, T0);
+  p.store.addBooking(makeBooking(start - 3600, start, 18 * 12, TILL, "a", 1) as Booking, T0);
   await pending(p);
   p.advance(2);
   await p.tick();
@@ -587,7 +588,7 @@ test("with no base fee nothing can be priced: the tick sends nothing more and sa
 async function twoDue(): Promise<P> {
   const p = await setup(2);
   const start = Math.floor(T0 / 1000) + 2;
-  p.store.addBooking(makeBooking(start - 3600, start, 18 * 12, TILL) as Booking, T0);
+  p.store.addBooking(makeBooking(start - 3600, start, 18 * 12, TILL, "a", 1) as Booking, T0);
   await pending(p);
   p.advance(2);
   await p.tick();
@@ -662,33 +663,44 @@ test("the longest a tick went without a look is named by the step its time went 
 });
 
 test("a tick asks for one budget of payloads: half for the finalised read, oldest first, then what is left for the safe and the latest, newest first", async () => {
-  const run = async (cfg: Partial<EngineConfig>, asked: Record<BlockTag, number>) => {
+  /** The budgets of the last of `lefts.length` ticks, each tick's reads leaving so many batches unasked. */
+  const run = async (cfg: Partial<EngineConfig>, asked: Record<BlockTag, number>, lefts: Partial<Record<BlockTag, number>>[] = [{}]) => {
     const p = await setup(1, cfg);
-    const seen: [string, unknown][] = [];
+    let seen: [string, unknown][] = [];
+    let left: Partial<Record<BlockTag, number>> = {};
     p.hooks.around = async (name, args, go) => {
       if (name !== "posters") return go();
       const tag = args[0] as BlockTag;
       seen.push([tag, (args[4] as { payloadBudget?: unknown } | undefined)?.payloadBudget]);
-      return { ...((await go()) as object), payloadsAsked: asked[tag], payloadsLeft: 0 };
+      return { ...((await go()) as object), payloadsAsked: asked[tag], payloadsLeft: left[tag] ?? 0 };
     };
-    await p.tick();
+    for (left of lefts) {
+      seen = [];
+      await p.tick();
+      p.advance(3);
+    }
     return seen;
   };
   assert.deepEqual(await run({}, { finalized: 0, safe: 0, latest: 0 }), [
-    ["finalized", { max: 5, first: "oldest" }],
-    ["safe", { max: 5, first: "newest" }],
-    ["latest", { max: 10, first: "newest" }],
+    ["finalized", { max: 8, first: "oldest" }],
+    ["safe", { max: 8, first: "newest" }],
+    ["latest", { max: 16, first: "newest" }],
   ]);
-  assert.deepEqual(await run({}, { finalized: 5, safe: 3, latest: 2 }), [
-    ["finalized", { max: 5, first: "oldest" }],
-    ["safe", { max: 3, first: "newest" }],
-    ["latest", { max: 2, first: "newest" }],
-  ]);
-  assert.deepEqual(await run({}, { finalized: 2, safe: 4, latest: 0 }), [
-    ["finalized", { max: 5, first: "oldest" }],
+  assert.deepEqual(await run({}, { finalized: 8, safe: 4, latest: 4 }), [
+    ["finalized", { max: 8, first: "oldest" }],
     ["safe", { max: 4, first: "newest" }],
     ["latest", { max: 4, first: "newest" }],
   ]);
+  assert.deepEqual(await run({}, { finalized: 2, safe: 4, latest: 0 }), [
+    ["finalized", { max: 8, first: "oldest" }],
+    ["safe", { max: 7, first: "newest" }],
+    ["latest", { max: 10, first: "newest" }],
+  ]);
+  const none = { finalized: 0, safe: 0, latest: 0 };
+  const first = async (cfg: Partial<EngineConfig>, lefts: Partial<Record<BlockTag, number>>[]) => ((await run(cfg, none, lefts))[2]![1] as { max: number }).max;
+  for (const tag of ["finalized", "safe", "latest"] as const) assert.equal(await first({}, [{ [tag]: 1 }, {}]), 40, `behind after a ${tag} read cut short`);
+  assert.equal(await first({}, [{ latest: 1 }, {}, {}]), 16, "caught up");
+  assert.equal(await first({ payloadsPerTick: 3 }, [{ latest: 1 }, {}]), 3, "the configuration's budget holds behind too");
   assert.deepEqual(
     (await run({ payloadsPerTick: 3 }, { finalized: 2, safe: 1, latest: 0 })).map(([, b]) => (b as { max: number }).max),
     [2, 1, 0],
@@ -893,8 +905,8 @@ test("a place of a batch of ours, retired and in no block, handed in again: said
       assert.deepEqual((await p.tick()).r.retired, [x!.root]);
     }
     // The same bytes in a block again, from the other set: the place lands with them.
-    if (how === "posted by the other set") p.chain.external(fromHex(x!.payload), OTHER);
-    assert.equal(p.store.add(entryAt(fromHex(x!.payload), 5), "open", p.clock.t), "duplicate");
+    if (how === "posted by the other set") p.chain.external(fromHex(x!.payload!), OTHER);
+    assert.equal(p.store.add(entryAt(fromHex(x!.payload!), 5), "open", p.clock.t), "duplicate");
     p.advance(1);
     const line = `duplicate not kept: an entry handed in is bound to ${x!.root}, a batch of ours retired and in no block; it lands only if the other set posts those bytes`;
     assert.deepEqual(alarms((await p.tick()).r).filter((l) => l.startsWith("duplicate")), how === "in no block" ? [line] : [], how);
@@ -915,7 +927,7 @@ test("the duplicate line is in the report a tick cut or failed after it hands ba
     p.at(0, 305);
     p.chain.makeSafe();
     assert.deepEqual((await p.tick()).r.retired, [x!.root]);
-    assert.equal(p.store.add(entryAt(fromHex(x!.payload), 5), "open", p.clock.t), "duplicate");
+    assert.equal(p.store.add(entryAt(fromHex(x!.payload!), 5), "open", p.clock.t), "duplicate");
     p.advance(1);
     // Ended at the keys' questions, after the line was taken from the store.
     const ctl = new AbortController();

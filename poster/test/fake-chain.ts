@@ -288,6 +288,7 @@ export class FakeChain implements ChainPort {
         return any;
       },
       landedOwn: (hashes) => c.landedOwn(hashes),
+      shows: (at) => c.shows(at),
     };
   }
 
@@ -658,6 +659,13 @@ export class FakeChain implements ChainPort {
   async landedOwn(hashes: readonly Hex[]): Promise<boolean> {
     if (this.receiptsFail) throw new Error("eth_getTransactionReceipt: no answer");
     return hashes.some((h) => this.succeededTx.has(h));
+  }
+
+  /** Whether the chain as it stands has this block at its number; no answer above its head. */
+  async shows(at: BlockRef): Promise<boolean> {
+    const b = this.blocks[Number(at.number)];
+    if (!b) throw new Error(`eth_getBlockByNumber: no block ${at.number}`);
+    return equal(b.hash, at.hash);
   }
 
   /** The transaction the pool holds at a gas key's nonce, if any. */

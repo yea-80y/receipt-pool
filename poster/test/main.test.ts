@@ -5,7 +5,7 @@
 import { after, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,12 +22,14 @@ const REFUSED = 2;
 
 let server: Server;
 let url = "";
-/** How the server answers the txpool methods: with a pool, with null (nothing to show), or as an unknown method. */
-let pool: "shows" | "null" | "unknown" = "unknown";
+/** How the server answers the txpool methods: with a pool, null (nothing to show), as an unknown method, or HTTP 429. */
+let pool: "shows" | "null" | "unknown" | "limited" = "unknown";
 /** The one txpool method `pool` holds for (the others unknown), or all of them. */
 let poolOnly: string | null = null;
 /** When set, every gas key's nonce, so the program starts and ticks (every read of the stream still fails). */
 let nonce: string | null = null;
+/** When set, every gas key's balance. */
+let balance: string | null = null;
 const asked: string[] = [];
 const dirs: string[] = [];
 
@@ -38,9 +40,11 @@ before(async () => {
     req.on("end", () => {
       const msgs = JSON.parse(body) as { id: number; method: string }[] | { id: number; method: string };
       const list = Array.isArray(msgs) ? msgs : [msgs];
+      if (pool === "limited" && list.some((m) => m.method.startsWith("txpool_"))) return void res.writeHead(429).end();
       const out = list.map((m) => {
         asked.push(m.method);
         if (m.method === "eth_getTransactionCount" && nonce !== null) return { jsonrpc: "2.0", id: m.id, result: nonce };
+        if (m.method === "eth_getBalance" && balance !== null) return { jsonrpc: "2.0", id: m.id, result: balance };
         if (m.method.startsWith("txpool_") && pool !== "unknown" && (poolOnly === null || m.method === poolOnly)) {
           return { jsonrpc: "2.0", id: m.id, result: pool === "shows" ? { pending: {}, queued: {} } : null };
         }
@@ -63,6 +67,7 @@ beforeEach(() => {
   pool = "unknown";
   poolOnly = null;
   nonce = null;
+  balance = null;
 });
 
 const key = () => `0x${randomBytes(32).toString("hex")}`;
@@ -227,6 +232,72 @@ test("a read that fails is logged on every tick it fails, never once for a run o
   } finally {
     nonce = null;
   }
+});
+
+test("the highest level is read again on SIGHUP, a bad one refused with the old one kept; a gas key running low is an alarm, by its place and never its address", async () => {
+  nonce = "0x0";
+  balance = "0x5";
+  const { path } = configured({ marginSeconds: 30, tickSeconds: 0.2, rpc: { callsPerSecond: 1000 } }, 0o600);
+  const conf = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  const child = spawn(process.execPath, ["--import", "tsx", MAIN, path], { stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  child.stdout.on("data", (d) => (out += String(d)));
+  child.stderr.on("data", (d) => (out += String(d)));
+  const says = async (what: RegExp) => {
+    for (let k = 0; k < 600 && !what.test(out); k++) await new Promise((r) => setTimeout(r, 50));
+    assert.match(out, what);
+  };
+  try {
+    await says(/gas key low: key 0 holds 0\.000000 ETH/);
+    assert.doesNotMatch(out, /0x[0-9a-f]{40}/i);
+    writeFileSync(path, JSON.stringify({ ...conf, highestLevel: 1 }));
+    child.kill("SIGHUP");
+    await says(/highestLevel 2 -> 1\n/);
+    writeFileSync(path, JSON.stringify({ ...conf, highestLevel: 4 }));
+    child.kill("SIGHUP");
+    await says(/highestLevel stays 1: highestLevel: 0 to 3\n/);
+    writeFileSync(path, "{");
+    child.kill("SIGHUP");
+    await says(/highestLevel stays 1: (?!highestLevel)/);
+    assert.equal(child.exitCode, null, "running all the while");
+  } finally {
+    child.kill();
+    await new Promise((r) => child.once("close", r));
+  }
+  const refused = await run({ marginSeconds: 30, highestLevel: 4 });
+  assert.deepEqual([refused.code, /highestLevel: 0 to 3/.test(refused.err)], [REFUSED, true]);
+});
+
+test("a SIGHUP while the start still waits for the send operator does not end the program: it is answered once there is an engine", async () => {
+  pool = "limited";
+  nonce = "0x0";
+  const { path } = configured({ marginSeconds: 30, tickSeconds: 0.2, rpc: { callsPerSecond: 1000 } }, 0o600);
+  const conf = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  const child = spawn(process.execPath, ["--import", "tsx", MAIN, path], { stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  child.stdout.on("data", (d) => (out += String(d)));
+  const says = async (what: RegExp) => {
+    for (let k = 0; k < 600 && !what.test(out) && child.exitCode === null && child.signalCode === null; k++) await new Promise((r) => setTimeout(r, 50));
+    assert.match(out, what);
+  };
+  try {
+    await says(/start: checking the send operator/);
+    writeFileSync(path, JSON.stringify({ ...conf, highestLevel: 1 }));
+    child.kill("SIGHUP");
+    await new Promise((r) => setTimeout(r, 300));
+    pool = "unknown";
+    await says(/highestLevel 2 -> 1\n/);
+  } finally {
+    child.kill();
+    if (child.exitCode === null && child.signalCode === null) await new Promise((r) => child.once("close", r));
+  }
+});
+
+test("settings that would post nothing booked, or refuse every booking, are refused at the start", async () => {
+  const pace = await run({ marginSeconds: 30, schedule: { perSecond: "fast" } });
+  assert.deepEqual([pace.code, /schedule\.perSecond/.test(pace.err)], [REFUSED, true], pace.err);
+  const places = await run({ marginSeconds: 30, inbox: { host: "127.0.0.1", port: 0, openPerMinute: 10, bookedPlacesPerTicket: 0 } });
+  assert.deepEqual([places.code, /bookedPlacesPerTicket/.test(places.err)], [REFUSED, true], places.err);
 });
 
 test("a key file anyone else may read is refused", async () => {
