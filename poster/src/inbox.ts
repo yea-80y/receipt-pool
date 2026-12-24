@@ -5,7 +5,7 @@
 // outcome only from the stream, as anyone does.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { makeBooking } from "./schedule.ts";
+import { BOOKED_PLACES_PER_TICKET, bookingId, makeBooking } from "./schedule.ts";
 import { signedBy } from "./till.ts";
 import type { Store } from "./store.ts";
 
@@ -16,6 +16,8 @@ export interface InboxConfig {
   openPerMinute: number;
   /** Bookings with items still to post, at most; a new one past this is refused (default 200). */
   maxActiveBookings?: number;
+  /** Till places a booking gives each ticket (default BOOKED_PLACES_PER_TICKET); the same for both poster sets. */
+  bookedPlacesPerTicket?: number;
 }
 
 const ENTRY = 160;
@@ -117,13 +119,16 @@ export function inbox(store: Store, cfg: InboxConfig, clock: () => number = () =
       } catch {
         q = null;
       }
-      if (typeof q !== "object" || q === null || typeof (q as { start?: unknown }).start !== "number" || typeof (q as { supply?: unknown }).supply !== "number") {
-        return end(400, JSON.stringify({ error: "a booking is JSON {start, supply}, both numbers" }));
+      if (typeof q !== "object" || q === null || typeof (q as { start?: unknown }).start !== "number" || typeof (q as { supply?: unknown }).supply !== "number" || typeof (q as { ref?: unknown }).ref !== "string") {
+        return end(400, JSON.stringify({ error: "a booking is JSON {start, supply, ref}: two numbers and the till's own name for it" }));
       }
-      const { start, supply } = q as { start: number; supply: number };
-      const b = makeBooking(Math.floor(clock() / 1000), start, supply, from);
+      const { start, supply, ref } = q as { start: number; supply: number; ref: string };
+      // One held is answered whenever it is sent again, its start past or not: a till whose first answer was lost must
+      // not take it for refused. It is never changed: the same name for anything else is refused.
+      const held = store.bookings.find((x) => x.id === bookingId(from, ref));
+      if (held) return held.start === start && held.supply === supply ? end(200, JSON.stringify(held)) : end(409, JSON.stringify({ error: "you have another booking of this ref" }));
+      const b = makeBooking(Math.floor(clock() / 1000), start, supply, from, ref, cfg.bookedPlacesPerTicket ?? BOOKED_PLACES_PER_TICKET);
       if (typeof b === "string") return end(400, JSON.stringify({ error: b }));
-      if (store.bookings.some((x) => x.id === b.id)) return end(200, JSON.stringify(b));
       if (store.activeBookings() >= (cfg.maxActiveBookings ?? 200)) return end(429, JSON.stringify({ error: "too many bookings waiting" }));
       store.addBooking(b, clock());
       return end(200, JSON.stringify(b));

@@ -105,27 +105,38 @@ test("till: signed by a listed till over this path and these bytes, exactly 160 
 
 test("booking: signed by a till, an hour ahead, kept once, for that till", async () => {
   const s = Math.floor(now.t / 1000);
-  const body = JSON.stringify({ start: s + 3600, supply: 100 });
+  const body = JSON.stringify({ start: s + 3600, supply: 100, ref: "gig-1" });
   assert.equal((await post("/v1/booking", body, null)).status, 401);
   assert.equal((await post("/v1/booking", body, { key: STRANGER, as: ME })).status, 401);
   assert.equal((await post("/v1/booking", body, { path: "/v1/till" })).status, 401);
-  assert.equal((await post("/v1/booking", JSON.stringify({ start: s + 60, supply: 100 }))).status, 400);
+  assert.equal((await post("/v1/booking", JSON.stringify({ start: s + 60, supply: 100, ref: "gig-1" }))).status, 400);
+  const held = { id: `${ME}-gig-1`, start: s + 3600, supply: 100, count: 17, till: ME };
   const ok = await post("/v1/booking", body);
   assert.equal(ok.status, 200);
-  assert.deepEqual(await ok.json(), { id: `${s + 3600}-6-${ME}`, start: s + 3600, count: 6, till: ME });
-  await post("/v1/booking", body);
-  assert.equal(store.bookings.length, 1);
-  assert.equal(store.bookings[0]!.till, ME);
+  assert.deepEqual(await ok.json(), held);
+  // Sent again because the first answer was lost: the same answer, though its start is less than an hour off by now.
+  now.t += 3_000_000;
+  const again = await post("/v1/booking", body);
+  now.t -= 3_000_000;
+  assert.deepEqual([again.status, await again.json()], [200, held]);
+  assert.deepEqual(store.bookings, [held]);
+  // Never changed under its name; another of the same start and supply is another booking.
+  for (const other of [{ start: s + 3601, supply: 100 }, { start: s + 3600, supply: 101 }]) assert.equal((await post("/v1/booking", JSON.stringify({ ...other, ref: "gig-1" }))).status, 409);
+  assert.equal((await post("/v1/booking", JSON.stringify({ start: s + 3600, supply: 100, ref: "gig-2" }))).status, 200);
+  assert.equal(store.bookings.length, 2);
+  const reopened = Store.open(dir);
+  assert.deepEqual(reopened.bookings, store.bookings, "on disk as answered");
+  reopened.close();
   assert.equal((await post("/v1/nothing", "x")).status, 404);
 });
 
 test("booking: a bad body is a 400, never a crash; the number waiting is capped", async () => {
   const s = Math.floor(now.t / 1000);
-  for (const body of ["null", "[]", "7", '"x"', '{"start":"1","supply":2}', '{"start":1}', "{", ""]) {
+  for (const body of ["null", "[]", "7", '"x"', '{"start":"1","supply":2,"ref":"a"}', '{"start":1,"ref":"a"}', `{"start":${s + 3600},"supply":2}`, `{"start":${s + 3600},"supply":2,"ref":7}`, `{"start":${s + 3600},"supply":2,"ref":"a b"}`, "{", ""]) {
     assert.equal((await post("/v1/booking", body)).status, 400, body);
   }
   assert.equal((await post("/v1/booking", "x".repeat(1025))).status, 400);
-  assert.equal((await post("/v1/booking", JSON.stringify({ start: s + 3600, supply: 100_001 }))).status, 400);
+  assert.equal((await post("/v1/booking", JSON.stringify({ start: s + 3600, supply: 100_001, ref: "a" }))).status, 400);
   // Still serving after all that.
   assert.equal((await post("/v1/till", randomBytes(160))).status, 204);
 
@@ -134,11 +145,21 @@ test("booking: a bad body is a 400, never a crash; the number waiting is capped"
   const capped = createServer(inbox(st, { tills: TILLS, openPerMinute: 1, maxActiveBookings: 2 }, () => now.t));
   await new Promise<void>((r) => capped.listen(0, "127.0.0.1", r));
   const u = `http://127.0.0.1:${(capped.address() as AddressInfo).port}`;
-  const book = (start: number) => post("/v1/booking", JSON.stringify({ start, supply: 100 }), {}, u);
+  const book = (start: number) => post("/v1/booking", JSON.stringify({ start, supply: 100, ref: `at-${start}` }), {}, u);
   assert.equal((await book(s + 3600)).status, 200);
   assert.equal((await book(s + 3700)).status, 200);
   assert.equal((await book(s + 3800)).status, 429);
   assert.equal((await book(s + 3600)).status, 200, "a repeat of one held is still answered");
+  // Time alone ends none: this set may still have them to post. The other set's batch at or past the first
+  // one's last item (the 17th, due 3,388 s in) does.
+  const was = now.t;
+  now.t += 9 * 3_600_000;
+  assert.equal((await book(s + 11 * 3600)).status, 429);
+  st.bookedFrom = s + 3600 + 3387;
+  assert.equal((await book(s + 11 * 3600)).status, 429);
+  st.bookedFrom = s + 3600 + 3388;
+  assert.equal((await book(s + 11 * 3600)).status, 200);
+  now.t = was;
   capped.close();
   st.close();
   rmSync(d, { recursive: true, force: true });
@@ -152,10 +173,10 @@ test("a failed write is a 500 to the till, and the inbox keeps serving", async (
   await new Promise<void>((r) => broken.listen(0, "127.0.0.1", r));
   const u = `http://127.0.0.1:${(broken.address() as AddressInfo).port}`;
   const s = Math.floor(now.t / 1000);
-  assert.equal((await post("/v1/booking", JSON.stringify({ start: s + 3600, supply: 10 }), {}, u)).status, 500);
+  assert.equal((await post("/v1/booking", JSON.stringify({ start: s + 3600, supply: 10, ref: "a" }), {}, u)).status, 500);
   assert.equal((await post("/v1/till", randomBytes(160), {}, u)).status, 500);
   assert.equal((await post("/v1/open", randomBytes(160), null, u)).status, 204);
-  assert.equal((await post("/v1/booking", JSON.stringify({ start: s + 3601, supply: 10 }), {}, u)).status, 500);
+  assert.equal((await post("/v1/booking", JSON.stringify({ start: s + 3601, supply: 10, ref: "b" }), {}, u)).status, 500);
   broken.close();
   rmSync(d, { recursive: true, force: true });
 });

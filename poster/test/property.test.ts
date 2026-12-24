@@ -83,6 +83,7 @@ test(`privacy, turns and no refusal on chain, over ${RUNS} seeded schedules of $
   assert.ok(stats.mainWindows > RUNS * 5 && stats.standbyWindows > RUNS * 2 && stats.strangerBatches > RUNS * 5, s);
   assert.ok(stats.thirdLandings > RUNS * 5 && stats.readFailures > RUNS * 20 && stats.lostBroadcasts > 0 && stats.inboxed > RUNS * 5, s);
   assert.ok(stats.longSpells > RUNS && stats.requeued > 0 && stats.sharedPairs > 0, s);
+  assert.ok(stats.levelUps > RUNS / 2 && stats.levelDowns > RUNS / 2 && stats.levelBatches > RUNS * 3, s);
   assert.equal(stats.early, 0, "no batch lands in a window before the one it was signed for");
   if ([...byScale.keys()].some((k) => k > 0)) assert.ok(stats.rateLimitSpells > RUNS / 3 && stats.rateLimited > RUNS * 20 && stats.barePayloads > RUNS / 3, s);
   // Hung operators: ticks cut and followed at once, turns that found a set still in a tick, hung sends (some of them
@@ -148,6 +149,8 @@ for (const [control, expect] of [
   ["step0-skipped", /without a look at the clock's cancels/],
   // The alarm a walk that ended on a send with no answer owes, not said.
   ["silent-alarm-dropped", /got no "cancel not sent" alarm/],
+  ["short-hold", /came down from level/],
+  ["level-unwritten", /made batch \d+ of window \d+ at level 0/],
 ] as const) {
   test(`control ${control}: the oracle catches it`, async (t) => {
     const caught = await firstCatch(control, expect);

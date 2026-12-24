@@ -6,12 +6,13 @@
 // two poster sets, each key's point with the finalised block it was read at, so a read below that block is known for
 // a lag and not taken for a contradiction.
 
-import { closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { BATCH_ENTRIES, entryAt, fromHex, keccak256, toHex, type Bytes } from "../../src/index.ts";
 import { OWN_START, type OwnPoint } from "../../src/chain/index.ts";
 import type { Source } from "./assemble.ts";
-import type { Booking } from "./schedule.ts";
+import type { LevelState } from "./level.ts";
+import { anyLeft, type Booking } from "./schedule.ts";
 
 type Hex = `0x${string}`;
 
@@ -32,6 +33,7 @@ export interface LiveEntry {
 
 export interface SignedTx {
   hash: Hex;
+  /** What is sent; "0x" for a post whose batch is final (kept on disk only). */
   raw: Hex;
   maxFeePerGas: bigint;
   maxPriorityFeePerGas: bigint;
@@ -54,9 +56,9 @@ export interface Attempt {
 export interface OurBatch {
   root: Hex;
   slot: string;
-  /** The 4,000 bytes, frozen: the only form its entries leave in until it is taken apart. */
-  payload: Hex;
-  /** Its real entries (the rest is filler). */
+  /** The 4,000 bytes, frozen: the only form its entries leave in until it is taken apart. Null once final. */
+  payload: Hex | null;
+  /** Its real entries (the rest is filler); none once final. */
   entries: Hex[];
   /** The poster key it is bound to: every attempt is signed by it. */
   key: number;
@@ -89,6 +91,7 @@ type Rec =
   | ({ t: "bump"; root: Hex; nonce: number } & TxRec)
   | ({ t: "cancel"; root: Hex; nonce: number } & TxRec)
   | { t: "dead"; root: Hex; attempts: number; block: string; time: string }
+  | { t: "spent"; roots: Hex[] }
   | { t: "elsewhere"; root: Hex; id: Hex }
   | { t: "public"; root: Hex }
   | { t: "apart"; root: Hex }
@@ -96,7 +99,8 @@ type Rec =
   // No payload for a batch of ours: its freeze record holds the bytes.
   | { t: "bind"; root: Hex; payload?: Hex }
   | { t: "unread"; root: Hex }
-  | { t: "booking"; id: string; start: number; count: number; till: Hex; at: number };
+  | { t: "booking"; id: string; start: number; supply: number; count: number; till: Hex; at: number }
+  | { t: "level"; level: number; since: number };
 
 /**
  * duplicate: these bytes are waiting, or are a place of a batch of ours. in-stream: these bytes are final in the
@@ -173,6 +177,13 @@ export class Store {
    */
   readonly retiredDuplicates = new Set<Hex>();
   readonly batches = new Map<Hex, OurBatch>();
+  private readonly open = new Map<Hex, OurBatch>();
+  /**
+   * Open batches our own transaction landed that then stood at the safe block: that nonce is spent for good, so no post
+   * of theirs can still be mined and none needs a cancel. Kept across a restart, which else would sign one for each,
+   * and with them real ones for the posts in flight behind.
+   */
+  readonly spentRoots = new Set<Hex>();
   /** Per poster key, its attempts in gas-nonce order: one nonce, one attempt. */
   private readonly lanes = new Map<number, Attempt[]>();
   /**
@@ -185,6 +196,12 @@ export class Store {
   readonly bookedCount = new Map<string, number>();
   lastBaseWindow: number | null = null;
   readonly bookings: Booking[] = [];
+  /** The time of the other set's last batch (unix seconds), as the engine's last read showed it: in memory only. */
+  bookedFrom: number | undefined;
+  /** The rate level and the window it began with (level.ts), as last written down. */
+  level: LevelState = { level: 0, since: null };
+  /** Per till, when each entry it handed in was taken (ms), until `intake` is asked past it. */
+  private readonly takenIn = new Map<Source, number[]>();
   /** Per poster key of either set (lowercase), its batches taken in as final. */
   readonly finals = new Map<Hex, PosterFinal>();
   /**
@@ -193,6 +210,7 @@ export class Store {
    */
   finalAt: bigint | null = null;
   private fd: number;
+  private bytes = 0;
 
   private constructor(readonly dir: string) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -202,31 +220,33 @@ export class Store {
     // record would join it on one line and be lost with it.
     let keep: number | null = null;
     if (existsSync(file)) {
-      const text = readFileSync(file);
-      const recs: Rec[] = [];
-      for (let start = 0, k = 1; start < text.length; k++) {
-        const end = text.indexOf(0x0a, start);
-        const line = text.subarray(start, end < 0 ? text.length : end);
+      const { size } = statSync(file);
+      let k = 0;
+      for (const { line, start, end } of linesOf(file)) {
+        k++;
         let rec: Rec | null = null;
         try {
-          if (end >= 0) rec = JSON.parse(line.toString("utf8")) as Rec;
+          if (end !== null) rec = JSON.parse(line.toString("utf8")) as Rec;
         } catch {}
-        const last = end < 0 || end === text.length - 1;
         if (rec === null) {
-          if (!last) throw new Error(`journal line ${k} does not parse`);
+          if (end !== null && end < size) throw new Error(`journal line ${k} does not parse`);
           keep = start;
           break;
         }
-        recs.push(rec);
-        start = end + 1;
+        this.apply(rec);
       }
-      for (const rec of recs) this.apply(rec);
+      this.bytes = keep ?? size;
     }
     this.fd = openSync(file, "a", 0o600);
     if (keep !== null) {
       ftruncateSync(this.fd, keep);
       fsyncSync(this.fd);
     }
+  }
+
+  /** The journal's size on disk, in bytes. */
+  get journalBytes(): number {
+    return this.bytes;
   }
 
   static open(dir: string): Store {
@@ -238,7 +258,7 @@ export class Store {
   }
 
   private write(rec: Rec): void {
-    writeSync(this.fd, JSON.stringify(rec) + "\n");
+    this.bytes += writeSync(this.fd, JSON.stringify(rec) + "\n");
     fsyncSync(this.fd);
     this.apply(rec);
   }
@@ -254,11 +274,18 @@ export class Store {
         if (at) at.add(r.e);
         else this.byTag.set(tag, new Set([r.e]));
         this.byId.set(id, r.e);
+        if (r.src !== "open") {
+          const times = this.takenIn.get(r.src);
+          if (times) times.push(r.at);
+          else this.takenIn.set(r.src, [r.at]);
+        }
         return;
       }
       case "freeze": {
         // Bytes already bound were in a block: a batch of them is public from the start.
-        this.batches.set(r.root, { root: r.root, slot: r.slot, payload: r.payload, entries: r.entries, key: r.key, at: r.at, attempts: [], dead: 0, elsewhere: null, public: this.bindings.has(r.root), outcome: "open" });
+        const b: OurBatch = { root: r.root, slot: r.slot, payload: r.payload, entries: r.entries, key: r.key, at: r.at, attempts: [], dead: 0, elsewhere: null, public: this.bindings.has(r.root), outcome: "open" };
+        this.batches.set(r.root, b);
+        this.open.set(r.root, b);
         for (const id of placeIds(r.payload)) this.openIds.set(id, r.root);
         this.placedSlots.add(r.slot);
         const bid = bookingOf(r.slot);
@@ -294,6 +321,9 @@ export class Store {
         b.dead = Math.max(b.dead, r.attempts);
         return;
       }
+      case "spent":
+        for (const root of r.roots) if (this.open.has(root)) this.spentRoots.add(root);
+        return;
       case "elsewhere": {
         const b = this.batches.get(r.root)!;
         b.elsewhere ??= r.id;
@@ -305,6 +335,8 @@ export class Store {
       case "apart": {
         const b = this.batches.get(r.root)!;
         b.outcome = "apart";
+        this.open.delete(r.root);
+        this.spentRoots.delete(r.root);
         this.closeIds(b);
         // A booking is never dropped: its slot is due again. A base window that passed stays passed.
         const bid = bookingOf(b.slot);
@@ -328,7 +360,14 @@ export class Store {
         const ours = this.batches.get(r.root);
         if (ours && ours.outcome === "open") {
           ours.outcome = "final";
+          this.open.delete(r.root);
+          this.spentRoots.delete(r.root);
           this.closeIds(ours);
+          // Final cannot be undone, so none of these bytes is sent or bound again: they stay on disk only. Its cancels
+          // are kept: one whose nonce is not spent yet still goes again (another sender landed the batch).
+          ours.payload = null;
+          ours.entries = [];
+          for (const a of ours.attempts) for (const tx of a.txs) tx.raw = "0x";
         }
         for (const id of r.ids) {
           const e = this.byId.get(id);
@@ -352,12 +391,18 @@ export class Store {
         return;
       }
       case "booking":
-        this.bookings.push({ id: r.id, start: r.start, count: r.count, till: r.till });
+        this.bookings.push({ id: r.id, start: r.start, supply: r.supply, count: r.count, till: r.till });
+        return;
+      case "level":
+        this.level = { level: r.level, since: r.since };
         return;
       case "bind": {
-        const payload = r.payload ?? this.batches.get(r.root)?.payload;
-        if (payload === undefined) throw new Error(`journal: batch ${r.root} bound without its bytes, and not one of ours`);
+        const ours = this.batches.get(r.root);
         this.unread.delete(r.root);
+        // Every place of a final batch is final: nothing is left to bind.
+        if (ours?.outcome === "final") return;
+        const payload = r.payload ?? ours?.payload;
+        if (!payload) throw new Error(`journal: batch ${r.root} bound without its bytes, and not one of ours`);
         const ids = placeIds(payload).filter((id) => !this.finalIds.has(id));
         if (ids.length === 0) return;
         this.bindings.set(r.root, { payload, ids });
@@ -472,6 +517,19 @@ export class Store {
     return this.boundTo.get(id) ?? null;
   }
 
+  /**
+   * The entries held here that are bound to this batch's bytes while waiting elsewhere: queued, or on another open batch
+   * whose own bytes are not public (one whose bytes are goes out as itself). Nothing else could carry them.
+   */
+  awaited(root: Hex): LiveEntry[] {
+    return (this.bindings.get(root)?.ids ?? []).flatMap((id) => {
+      const e = this.byId.get(id);
+      if (e === undefined || this.boundTo.get(id) !== root) return [];
+      const x = this.entries.get(e)!;
+      return x.root === undefined || (x.root !== root && !this.batches.get(x.root)!.public) ? [x] : [];
+    });
+  }
+
   /** Takes a dead batch apart: its entries still waiting go back to the queue. */
   apart(root: Hex): void {
     const b = this.batches.get(root);
@@ -513,7 +571,7 @@ export class Store {
   }
 
   private closeIds(b: OurBatch): void {
-    for (const id of placeIds(b.payload)) if (this.openIds.get(id) === b.root) this.openIds.delete(id);
+    for (const id of placeIds(b.payload!)) if (this.openIds.get(id) === b.root) this.openIds.delete(id);
   }
 
   /** A final batch of a poster key, the next of that key: its count one more, its index past the last. */
@@ -544,16 +602,83 @@ export class Store {
   }
 
   addBooking(b: Booking, at: number): void {
-    this.write({ t: "booking", id: b.id, start: b.start, count: b.count, till: b.till, at });
+    this.write({ t: "booking", id: b.id, start: b.start, supply: b.supply, count: b.count, till: b.till, at });
   }
 
+  /** Written down before the first batch at that level is sent. */
+  setLevel(s: LevelState): void {
+    if (s.since === null) throw new Error("a level is written down with the window it begins with");
+    this.write({ t: "level", level: s.level, since: s.since });
+  }
+
+  /**
+   * How many entries a till handed in during [from, to) (ms, the clock they were taken by), wherever they are now. What
+   * came before `from` is forgotten: ask with times that never go back.
+   */
+  intake(till: string, from: number, to: number): number {
+    const kept = (this.takenIn.get(till as Source) ?? []).filter((t) => t >= from);
+    if (kept.length) this.takenIn.set(till as Source, kept);
+    else this.takenIn.delete(till as Source);
+    return kept.filter((t) => t < to).length;
+  }
+
+  /** Our batches neither final nor taken apart, in the order they were frozen. */
   openBatches(): OurBatch[] {
-    return [...this.batches.values()].filter((b) => b.outcome === "open");
+    return [...this.open.values()];
   }
 
-  /** Bookings with items still to place: what a till can hold the poster to at once is bounded by the inbox. */
+  /** Written down once these batches of ours, landed by our own transactions, stand at the safe block. */
+  spent(roots: Hex[]): void {
+    this.write({ t: "spent", roots });
+  }
+
+  /** The bytes of a batch in the journal: one of ours not yet final, or one of either set a read showed. */
+  payloadOf(root: Hex): Bytes | null {
+    const hex = this.open.get(root)?.payload ?? this.bindings.get(root)?.payload;
+    return hex ? fromHex(hex) : null;
+  }
+
+  /**
+   * Bookings this set still has items of to post, however late: what a till can hold the poster to at once is bounded
+   * by the inbox. Those due by the other set's last batch (`bookedFrom`) were that set's, as the timetable has it.
+   */
   activeBookings(): number {
-    return this.bookings.filter((b) => (this.bookedCount.get(b.id) ?? 0) < b.count).length;
+    const posted = { lastBaseWindow: this.lastBaseWindow, placed: this.placedSlots, bookedCount: this.bookedCount, ...(this.bookedFrom === undefined ? {} : { bookedFrom: this.bookedFrom }) };
+    return this.bookings.filter((b) => anyLeft(b, posted)).length;
+  }
+}
+
+/** How much of the journal is read at a time. */
+const READ_BYTES = 1 << 22;
+
+/**
+ * A file's lines in order, a piece of it in memory at a time (a file past 2 GiB cannot be read whole): each with where
+ * it starts and where the next one does, null for a last line without its newline.
+ */
+function* linesOf(file: string): Generator<{ line: Buffer; start: number; end: number | null }> {
+  const fd = openSync(file, "r");
+  try {
+    let rest: Buffer[] = [];
+    let start = 0;
+    let at = 0;
+    for (;;) {
+      const piece = Buffer.allocUnsafe(READ_BYTES);
+      const n = readSync(fd, piece, 0, READ_BYTES, at);
+      if (n === 0) break;
+      let from = 0;
+      for (let nl = piece.subarray(0, n).indexOf(0x0a); nl >= 0; nl = piece.subarray(0, n).indexOf(0x0a, from)) {
+        const line = rest.length ? Buffer.concat([...rest, piece.subarray(from, nl)]) : piece.subarray(from, nl);
+        yield { line, start, end: at + nl + 1 };
+        rest = [];
+        from = nl + 1;
+        start = at + from;
+      }
+      if (from < n) rest.push(piece.subarray(from, n));
+      at += n;
+    }
+    if (rest.length) yield { line: Buffer.concat(rest), start, end: null };
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -571,7 +696,7 @@ function placeIds(payload: Hex): Hex[] {
   return Array.from({ length: BATCH_ENTRIES }, (_, k) => entryId(entryAt(p, k)));
 }
 
-/** "b:{id}:{item}" -> id; a base slot -> null. The id itself has no colon ("{start}-{count}"). */
+/** "b:{id}:{item}" -> id; a base slot -> null. The id itself has no colon (`bookingId`). */
 function bookingOf(slot: string): string | null {
   if (!slot.startsWith("b:")) return null;
   return slot.slice(2, slot.lastIndexOf(":"));

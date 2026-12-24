@@ -5,9 +5,9 @@
 
 import { keccak256, type Hex } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
-import { chunkAddress, fromHex, keccakString, signPost, toHex, type Bytes, type StreamContext } from "../../src/index.ts";
+import { chunkAddress, equal, fromHex, keccakString, signPost, toHex, type Bytes, type StreamContext } from "../../src/index.ts";
 import { Pace, RpcError, Stopped, agreedHeads, httpTransport, postForCalldata, syncPosters, syncStream, type AgreedHeads, type BlockTag, type Operator, type OwnPoint } from "../../src/chain/index.ts";
-import { batch, checkSignal, quantity, type Transport } from "../../src/chain/rpc.ts";
+import { batch, checkSignal, data, quantity, type Transport } from "../../src/chain/rpc.ts";
 import { noAnswer, type BlockRef, type ChainPort, type Fees, type PostCall, type PostersRead, type ReadOptions } from "./engine.ts";
 import { checkPosterSet, type PosterSetKeys } from "./keys.ts";
 import type { MirrorChain } from "./mirror.ts";
@@ -50,10 +50,11 @@ export const HEADS_HELD_MS = 5_000;
  */
 export interface RpcLimits {
   /**
-   * Most calls to one origin in any one second (default 10 for a poster, 3 for a mirror). Base's public endpoint
-   * answers 25 a second whole. Processes that share one address share that limit, and their pacing windows do not
-   * line up: keep their sum below 25 (a main, a standby and a mirror on one machine: 10 + 10 + 3). In production they
-   * normally run on separate machines.
+   * Most calls to one origin in any one second (default 20 for a poster, 3 for a mirror). Eight keys posting all the
+   * time ask about 65 a tick: at 10 a second that alone fills the tick. Base's public endpoint answers 25 a second
+   * whole. Processes that share one address share that limit, and their pacing windows do not line up: keep their sum
+   * below 25 (a poster and a mirror on one machine: 20 + 3; a main, a standby and a mirror: 10 + 10 + 3). In
+   * production they normally run on separate machines.
    */
   callsPerSecond?: number;
   /** Most calls in one request (default: callsPerSecond, at most 10). */
@@ -67,7 +68,7 @@ export interface RpcLimits {
   sendTimeoutMs?: number;
 }
 
-export const RPC_DEFAULTS = { callsPerSecond: 10, readTimeoutMs: 4_000, sendTimeoutMs: 2_500 } as const;
+export const RPC_DEFAULTS = { callsPerSecond: 20, readTimeoutMs: 4_000, sendTimeoutMs: 2_500 } as const;
 export const MIRROR_RPC_DEFAULTS = { callsPerSecond: 3, readTimeoutMs: 10_000 } as const;
 
 const perSecondOk = (v: number, what: string) => {
@@ -108,6 +109,9 @@ function transports(limits: RpcLimits | undefined, defaults: { callsPerSecond: n
   };
 }
 
+/** Payloads kept in memory at least (4,000 bytes each). */
+const CACHED_PAYLOADS = 4096;
+
 /** What a send operator must not answer (SPEC §9): each one shows its pending transactions to whoever asks. */
 export const POOL_METHODS = ["txpool_status", "txpool_content", "txpool_inspect"] as const;
 
@@ -123,7 +127,9 @@ export class RpcChain implements ChainPort {
   private readonly ctx: StreamContext;
   private readonly ops: [Operator, Operator];
   private readonly send: Transport;
+  /** Payloads by root, each checked against it: by the library's read that gave it, or as made here (`signPostFor`). */
   private readonly cache = new Map<string, Bytes>();
+  private cacheMax = CACHED_PAYLOADS;
   private readonly heldMs: number;
   /** The tick `oneTick` named last: the blocks its reads share, and the ones its latest read was made at. */
   private tick: { signal: AbortSignal; heads: AgreedHeads | null; latest: AgreedHeads | null } | null = null;
@@ -148,6 +154,13 @@ export class RpcChain implements ChainPort {
       { name: cfg.operators[1].name, transport: t.read(cfg.operators[1]), noLogs: cfg.operators[1].noLogs ?? false },
     ];
     this.send = t.send(cfg.sendUrl);
+  }
+
+  /** Bytes the journal holds, checked against the root: a read that shows the batch then keeps them in the cache. */
+  held?: (root: Hex) => Bytes | null;
+  private fromJournal(root: Bytes): Bytes | null {
+    const payload = this.held?.(toHex(root) as Hex) ?? null;
+    return payload && equal(chunkAddress(payload), root) ? payload : null;
   }
 
   /** Gas key k's address. */
@@ -213,8 +226,24 @@ export class RpcChain implements ChainPort {
     return Math.min(...(await Promise.all(asked)));
   }
 
+  /**
+   * What every gas key holds at the safe block (address, lowercase -> wei), from the first reading operator, or the
+   * second when it gives no answer. The safe block: at the latest a lagging backend would show a spend twice.
+   */
+  async balances(signal?: AbortSignal): Promise<Map<string, bigint>> {
+    const who = this.gas.map((a) => a.address);
+    const ask = (op: Operator) => batch(op.transport, who.map((a) => ({ method: "eth_getBalance", params: [a, "safe"] })), signal);
+    let got: unknown[];
+    try {
+      got = await ask(this.ops[0]);
+    } catch (e) {
+      if (e instanceof Stopped) throw e;
+      got = await ask(this.ops[1]);
+    }
+    return new Map(who.map((a, i) => [a.toLowerCase(), quantity(got[i], "balance")]));
+  }
+
   async posters(tag: BlockTag, keys: readonly Hex[], from: readonly OwnPoint[], fromBlock: bigint | null, opts: ReadOptions = {}): Promise<PostersRead> {
-    const cached = async (_i: number, root: Bytes) => this.cache.get(toHex(root)) ?? null;
     const tick = opts.signal !== undefined && this.tick?.signal === opts.signal ? this.tick : null;
     const heads = tick ? await this.headsFor(tick, tag) : null;
     const s = await syncPosters(
@@ -224,7 +253,7 @@ export class RpcChain implements ChainPort {
       [...from],
       {
         blockTag: tag,
-        payloadSources: [cached],
+        checkedPayload: (root) => this.cache.get(toHex(root)) ?? this.fromJournal(root),
         ...(fromBlock === null ? {} : { fromBlock }),
         ...(opts.signal ? { signal: opts.signal } : {}),
         ...(opts.payloadBudget ? { payloadBudget: opts.payloadBudget } : {}),
@@ -232,9 +261,34 @@ export class RpcChain implements ChainPort {
       },
     );
     if (tick && tag === "latest") tick.latest = heads;
-    for (const p of s.posters) for (const b of p.batches) if (b.payload) this.cache.set(toHex(b.root), b.payload);
-    while (this.cache.size > 4096) this.cache.delete(this.cache.keys().next().value!);
+    // Kept in the order last read, so what goes first is what no read shows any more; and never fewer than twice the
+    // batches the last latest read showed, so none it still needs is dropped and asked for again on every tick.
+    let shown = 0;
+    for (const p of s.posters) {
+      for (const b of p.batches) {
+        shown++;
+        if (!b.payload) continue;
+        const root = toHex(b.root);
+        this.cache.delete(root);
+        this.cache.set(root, b.payload);
+      }
+    }
+    if (tag === "latest") this.cacheMax = Math.max(CACHED_PAYLOADS, 2 * shown);
+    while (this.cache.size > this.cacheMax) this.cache.delete(this.cache.keys().next().value!);
     return s;
+  }
+
+  /**
+   * Whether both reading operators show this very block at its number: then every block below it stands too. Throws
+   * when either has no block there (one that lags) or gives no answer: nothing is known.
+   */
+  async shows(at: BlockRef, signal?: AbortSignal): Promise<boolean> {
+    const asked = this.ops.map(async (op) => {
+      const [b] = await batch(op.transport, [{ method: "eth_getBlockByNumber", params: [`0x${at.number.toString(16)}`, false] }], signal);
+      if (typeof b !== "object" || b === null) throw new Error(`eth_getBlockByNumber: no block ${at.number}`);
+      return equal(data((b as { hash?: unknown }).hash, "block hash"), at.hash);
+    });
+    return (await Promise.all(asked)).every((same) => same);
   }
 
   async signPost(key: number, root: Bytes, deadline: bigint, seq: number): Promise<Bytes> {
@@ -262,7 +316,7 @@ export class RpcChain implements ChainPort {
   }
 
   signPostFor(key: number, nonce: number, call: PostCall, fees: Fees): Promise<SignedTx> {
-    // Our own payloads need no fetching back; the reader checks them against the roots all the same.
+    // Our own payloads need no fetching back: kept under the root worked out from them here.
     this.cache.set(toHex(chunkAddress(call.payload)), call.payload);
     return this.sign(key, nonce, this.cfg.stream, this.calldata(key, call), fees);
   }
@@ -279,7 +333,12 @@ export class RpcChain implements ChainPort {
   async checkSendOperator(signal?: AbortSignal): Promise<void> {
     for (const method of POOL_METHODS) {
       const answer = await this.send.send([{ jsonrpc: "2.0", id: 0, method, params: [] }], signal);
-      const r = (Array.isArray(answer) ? answer[0] : answer) as { result?: unknown } | undefined;
+      const r = (Array.isArray(answer) ? answer[0] : answer) as { result?: unknown; error?: { code?: unknown; message?: unknown } } | undefined;
+      // Refused for the rate, the question is not answered: it is asked again, never taken for a pool not shown.
+      if (typeof r?.error?.code === "number") {
+        const e = new RpcError(`${method}: ${String(r.error.message ?? "error")}`, { code: r.error.code });
+        if (e.rateLimited && !this.cfg.sendPrivate) throw e;
+      }
       if (r && typeof r === "object" && r.result !== undefined && r.result !== null && !this.cfg.sendPrivate) {
         throw new Error(`the send operator answers ${method}, so it shows its pool: send through one that does not, or set sendPrivate for a node that is yours alone`);
       }

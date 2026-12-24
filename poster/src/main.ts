@@ -9,7 +9,9 @@ import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, TickCut, TickFailed, alarms, type
 import { inbox } from "./inbox.ts";
 import { readPosterSet } from "./keys.ts";
 import { Range, SETTLE_MS, TICK_DEADLINE_SECONDS, checkTiming, pause, runTick } from "./loop.ts";
+import { DEFAULT_HIGHEST_LEVEL, DEFAULT_LEVELS, type LevelConfig } from "./level.ts";
 import { HttpSwarm, Mirror, noReadAlarm } from "./mirror.ts";
+import { Money } from "./money.ts";
 import { DEFAULT_SCHEDULE, type ScheduleConfig } from "./schedule.ts";
 import { Store } from "./store.ts";
 
@@ -48,8 +50,17 @@ interface FileConfig {
   /** Places left after the shares go to tills with more waiting (default true); false keeps them filler. */
   spareToTills?: boolean;
   dataDir: string;
-  inbox: { host: string; port: number; openPerMinute: number; maxActiveBookings?: number };
+  inbox: { host: string; port: number; openPerMinute: number; maxActiveBookings?: number; bookedPlacesPerTicket?: number };
   schedule?: Partial<Omit<ScheduleConfig, "feeCeilingWei">> & { feeCeilingWei?: string };
+  /**
+   * The highest rate level in use (default 2): 0 to 3, each eight times the batches of the one below. Read again on
+   * SIGHUP, the one setting that is: lowered, the level comes down with the next tick.
+   */
+  highestLevel?: number;
+  /** The rate levels' target and hold in windows (level.ts); the same for both poster sets. */
+  levels?: Partial<LevelConfig>;
+  /** When the gas keys' money is an alarm, in wei (defaults KEY_LOW_POSTS posts at the fee ceiling, DAY_SPEND_WEI). */
+  alarms?: { gasKeyLowWei?: string; daySpendWei?: string };
   priorityFeeWei?: string;
   gasLimit?: string;
   /**
@@ -77,6 +88,14 @@ interface FileConfig {
 }
 
 const LOOP_DELAY_ALARM_MS = 1_000;
+/** A gas key that holds less than this many posts at the fee ceiling is low: twenty minutes of one posting without a rest. */
+const KEY_LOW_POSTS = 200n;
+/** About a day at level 2 at Base's usual price. */
+const DAY_SPEND_WEI = 5_000_000_000_000_000n;
+/** The gas keys' balances are asked for this often; no answer for ten times as long is an alarm. */
+const MONEY_MS = 60_000;
+/** A restart reads the whole journal before its first tick: at this size, about half a minute. */
+const JOURNAL_ALARM_BYTES = 500_000_000;
 
 /**
  * The exit code of a refused start: anything that ends the start before the first tick. Its configuration, its key
@@ -92,7 +111,12 @@ let running = false;
 async function main() {
   const path = process.argv[2];
   if (!path) throw new Error("usage: main.ts <config.json>");
-  const c = JSON.parse(readFileSync(path, "utf8")) as FileConfig;
+  // Before anything that takes time: left to its default a SIGHUP ends the process, and a supervisor takes that for a
+  // clean stop. One that comes before there is an engine is answered once there is.
+  let hungUp = false;
+  let reread: (() => void) | null = null;
+  process.on("SIGHUP", () => (reread ? reread() : (hungUp = true)));
+  const c= JSON.parse(readFileSync(path, "utf8")) as FileConfig;
   if (c.mode === "mirror") return runMirror(c);
   if (c.mode !== "poster" && c.mode !== "standby") throw new Error(`mode ${String(c.mode)}: "poster", "standby" or "mirror"`);
   if (c.mode === "standby" && !c.otherKeys?.length) throw new Error("a standby needs the main poster's published keys (otherKeys)");
@@ -102,6 +126,9 @@ async function main() {
   const keys = readPosterSet(c.posterKeysFile, c.gasKeysFile);
   const tills = new Map((c.tills ?? []).map((s) => [s.address.toLowerCase(), s.share] as const));
   if (tills.size !== (c.tills ?? []).length) throw new Error("a till is listed twice");
+  if (c.inbox.bookedPlacesPerTicket !== undefined && !(Number.isSafeInteger(c.inbox.bookedPlacesPerTicket) && c.inbox.bookedPlacesPerTicket > 0)) {
+    throw new Error("inbox.bookedPlacesPerTicket: a whole number above 0");
+  }
   const schedule: ScheduleConfig = {
     ...DEFAULT_SCHEDULE,
     ...c.schedule,
@@ -120,6 +147,8 @@ async function main() {
     otherKeys: c.otherKeys ?? ROLE_DEFAULTS.otherKeys,
     tills,
     spareToTills: c.spareToTills ?? true,
+    levels: { ...DEFAULT_LEVELS, ...c.levels },
+    highestLevel: c.highestLevel ?? DEFAULT_HIGHEST_LEVEL,
   };
   const chain = new RpcChain(
     // A tick's reads share their blocks for half the freshness window: older, and the tick's sends would be vetoed.
@@ -162,9 +191,25 @@ async function main() {
   await started("checking the send operator", () => chain.checkSendOperator(stop.signal));
   const store = Store.open(c.dataDir);
   const engine = new Engine(store, chain, cfg);
+  const money = new Money(c.dataDir, {
+    keyLowWei: c.alarms?.gasKeyLowWei ? BigInt(c.alarms.gasKeyLowWei) : KEY_LOW_POSTS * cfg.gasLimit * schedule.feeCeilingWei,
+    daySpendWei: c.alarms?.daySpendWei ? BigInt(c.alarms.daySpendWei) : DAY_SPEND_WEI,
+  });
+  // A configuration that no longer reads leaves the level where it was: the poster never stops for it.
+  reread = () => {
+    try {
+      const level = (JSON.parse(readFileSync(path, "utf8")) as FileConfig).highestLevel ?? DEFAULT_HIGHEST_LEVEL;
+      const was = engine.highestLevel;
+      engine.highestLevel = level;
+      console.log(`${now()} highestLevel ${was} -> ${level}`);
+    } catch (e) {
+      console.log(`${now()} highestLevel stays ${engine.highestLevel}: ${(e as Error).message.slice(0, 200)}`);
+    }
+  };
+  if (hungUp) reread();
   await started("reading the gas keys' nonces", () => engine.init(stop.signal));
   const server = createServer(
-    inbox(store, { tills: new Set(tills.keys()), openPerMinute: c.inbox.openPerMinute, ...(c.inbox.maxActiveBookings ? { maxActiveBookings: c.inbox.maxActiveBookings } : {}) }),
+    inbox(store, { tills: new Set(tills.keys()), openPerMinute: c.inbox.openPerMinute, ...(c.inbox.maxActiveBookings ? { maxActiveBookings: c.inbox.maxActiveBookings } : {}), ...(c.inbox.bookedPlacesPerTicket ? { bookedPlacesPerTicket: c.inbox.bookedPlacesPerTicket } : {}) }),
   );
   // A port another program holds ends the start as a refusal, not as an error no one handles.
   await new Promise<void>((resolve, reject) => {
@@ -189,7 +234,27 @@ async function main() {
   held.enable();
   const [ticks, stretches, offsets, delays] = [new Range(), new Range(), new Range(), new Range()];
   let minute = Date.now();
+  // Beside the ticks, never in one: a balance that does not come holds up no post.
+  let asking = false;
+  let askedAt = 0;
+  let heldAt = Date.now();
+  const watchMoney = async () => {
+    asking = true;
+    askedAt = Date.now();
+    try {
+      const balances = await chain.balances(stop.signal);
+      money.take(balances, (heldAt = Date.now()));
+    } catch (e) {
+      if (stop.signal.aborted) return;
+      if (Date.now() - heldAt > 10 * MONEY_MS) console.log(`${now()} gas keys' balances unknown for ${Math.round((Date.now() - heldAt) / 60_000)} min: ${(e as Error).message.slice(0, 200)}`);
+    } finally {
+      asking = false;
+    }
+    for (const line of money.alarms(Date.now())) console.log(`${now()} ${line}`);
+    if (store.journalBytes > JOURNAL_ALARM_BYTES) console.log(`${now()} journal: ${Math.round(store.journalBytes / 1e6)} MB (alarm past ${JOURNAL_ALARM_BYTES / 1e6}): a restart reads all of it before its first tick, half a minute or more`);
+  };
   while (!stop.signal.aborted) {
+    if (!asking && Date.now() - askedAt >= MONEY_MS) void watchMoney();
     const run = await runTick((h) => (chain.oneTick(h.signal), engine.tick(h)), stop.signal, limits);
     if (stop.signal.aborted) break;
     const r = run.result;

@@ -10,11 +10,12 @@
 // a poster key, nothing pending past its margin, one operator. When a batch goes out, from which key and at what fee
 // depends only on the clock, the chain and the timetable: never on the queue.
 
-import { BATCH_ENTRIES, chunkAddress, encodeRecord, entryAt, fromHex, toHex, type Bytes } from "../../src/index.ts";
+import { BATCH_ENTRIES, chunkAddress, encodeRecord, entryAt, equal, fromHex, toHex, type Bytes } from "../../src/index.ts";
 import { Stopped, SyncError, foldOwn, type BlockTag, type OwnPoint, type PayloadBudget, type PostersSync, type StreamBatchRecord, type SyncFailure } from "../../src/chain/index.ts";
 import { checkSignal, untilStopped } from "../../src/chain/rpc.ts";
 import { assemble, checkShares, systemRandom, type Random, type Shares } from "./assemble.ts";
-import { due, slotId, TILL_PLACES, type ScheduleConfig, type Slot } from "./schedule.ts";
+import { DEFAULT_HIGHEST_LEVEL, DEFAULT_LEVELS, batchesAt, checkHighest, checkLevels, limited, reckon, shownOver, takenOver, type LevelConfig } from "./level.ts";
+import { bookedDueIn, bookedLeft, due, slotId, TILL_PLACES, type Booking, type PostedSoFar, type ScheduleConfig, type Slot } from "./schedule.ts";
 import { entryId, type Attempt, type FinalBatch, type OurBatch, type SignedTx, type Store } from "./store.ts";
 import { TurnRule, mainHeldTurn, mainTurn, standbyTurn, windowOf, type Snapshot, type Turn } from "./turn.ts";
 
@@ -103,6 +104,16 @@ export interface ChainPort {
    * landed the batch. Throws when either gives no answer.
    */
   landedOwn(hashes: readonly Hex[], signal?: AbortSignal): Promise<boolean>;
+  /**
+   * Whether both reading operators still show this block at its number, so it and every block below it stand. Throws
+   * when either gives no answer or has no block there.
+   */
+  shows(at: BlockRef, signal?: AbortSignal): Promise<boolean>;
+  /**
+   * Set by the engine: a batch's bytes from the journal, so a read asks no operator for bytes held here. Without it
+   * every batch not yet final is fetched again after a restart, and until the last has come only filler goes out.
+   */
+  held?: (root: Hex) => Bytes | null;
 }
 
 /** How `broadcast` says a send got no answer; an operator's own words never start so (they follow the method's name). */
@@ -159,8 +170,13 @@ export const NO_READ_ALARM_SECONDS = { finalized: 1800, safe: 60, latest: 60 } a
 /** The clock this far behind the latest block's time is an alarm (s): a correct clock is never behind it by more than a block. */
 export const CLOCK_BEHIND_ALARM_SECONDS = 3;
 
-/** Payloads a tick asks the operators for at most, over its three reads; half is kept for batches not yet final. */
-export const PAYLOADS_PER_TICK = 10;
+/**
+ * Payloads a tick asks the operators for at most, over its three reads; half is kept for batches not yet final. More
+ * than the other set lands in a tick at the highest rate the timetable allows, so a set that keeps up stays up.
+ */
+export const PAYLOADS_PER_TICK = 16;
+/** The same while the tick before left batches unasked: a set that was away reads its way back, a tick at a time. */
+export const PAYLOADS_PER_TICK_BEHIND = 40;
 
 /** Reads that end without a verdict and without an alarm of their own: the next tick asks again. */
 const QUIET_READS: ReadonlyMap<SyncFailure, "behind" | "unavailable"> = new Map([
@@ -211,7 +227,14 @@ export interface EngineConfig {
    * filler, so the poster cannot see one till's backlog in another's places (for tills sending at a fixed rate).
    */
   spareToTills?: boolean;
-  /** Payloads a tick asks the operators for at most (default PAYLOADS_PER_TICK); records are never cut. */
+  /** The rate levels' target and hold (level.ts); the same for both poster sets. */
+  levels?: LevelConfig;
+  /** The highest rate level at the start (default DEFAULT_HIGHEST_LEVEL); `Engine.highestLevel` changes it while running. */
+  highestLevel?: number;
+  /**
+   * Payloads a tick asks the operators for at most, behind or not (default PAYLOADS_PER_TICK, and
+   * PAYLOADS_PER_TICK_BEHIND while behind); records are never cut.
+   */
   payloadsPerTick?: number;
 }
 
@@ -281,6 +304,11 @@ export interface TickReport {
   filler: boolean;
   /** The turn this tick could sign under (its window and deadline), or null: no new Post this tick. */
   turn: Turn | null;
+  /** The rate level at the tick's end; `levelWas` if this tick changed it. */
+  level: number;
+  levelWas: number | null;
+  /** A window just ended in which this set posted, but fewer than nine tenths of the level's batches; said once. */
+  short: { window: number; posted: number; of: number } | null;
   /**
    * The machine's clock, as the answers naming the latest block arrived, less that block's time, in whole seconds;
    * null when the latest read failed.
@@ -333,6 +361,9 @@ export function alarms(r: TickReport): string[] {
     ...(r.unread.count > 0
       ? [`unread: ${r.unread.count} batch(es) a read showed in a block without their bytes${r.unread.gone === null ? "" : `, ${r.unread.gone} of them in no block now`} (first ${r.unread.first}): an entry one carries could go out in another payload`]
       : []),
+    // The level is public, what waits is not: neither line says anything of it.
+    ...(r.levelWas !== null ? [`level: from ${r.levelWas} to ${r.level}, ${batchesAt(r.level)} batches a window`] : []),
+    ...(r.short ? [`level short: ${r.short.posted} of the ${r.short.of} batches of window ${r.short.window} went out: the keys, the operators or the turn left too little time`] : []),
     ...r.stranded.map((root) => `duplicate not kept: an entry handed in is bound to ${root}, a batch of ours retired and in no block; it lands only if the other set posts those bytes`),
   ];
 }
@@ -361,9 +392,9 @@ export interface LaneState {
 }
 
 /** The store's writes a tick makes through its gate. */
-const WRITES = ["freeze", "bump", "cancel", "dead", "elsewhere", "public", "bind", "noteUnread", "apart", "final"] as const;
+const WRITES = ["freeze", "bump", "cancel", "dead", "elsewhere", "public", "bind", "noteUnread", "apart", "final", "setLevel", "spent"] as const;
 type Journal = Pick<Store, (typeof WRITES)[number]>;
-type Net = Pick<ChainPort, "baseFee" | "nonce" | "posters" | "simulate" | "broadcast" | "mined" | "landedOwn">;
+type Net = Pick<ChainPort, "baseFee" | "nonce" | "posters" | "simulate" | "broadcast" | "mined" | "landedOwn" | "shows">;
 
 /**
  * Every one of `ps`, once all have ended, so nothing is left running behind an error; then the first error, a stop
@@ -380,13 +411,21 @@ async function all<T>(ps: Promise<T>[]): Promise<T[]> {
 interface Told {
   spent: number;
   settled: Set<Hex>;
+  /** Landed for good by an earlier tick's receipts, if the block that tick read still stands. */
+  remembered: Hex[];
 }
 
 const READ_NAMES = { finalized: "the finalised read", safe: "the safe read", latest: "the latest read" } as const;
 
 export class Engine {
   private lastTick: number | null = null;
-  /** Per attempt, the block time its post was last sent at, and the price it was then. */
+  private readonly levels: LevelConfig;
+  private highest: number;
+  /** The window whose start this process last settled the level at; null until its first latest read. */
+  private reckonedAt: number | null = null;
+  /** The last window a tick settled the level in, that level, and whether gas was above the ceiling at any tick of it. */
+  private levelIn: { window: number; level: number; dear: boolean } | null = null;
+  /** Per attempt, when its post was last sent (the later of the clock and the block read by then), and at what price. */
   private readonly sentAt = new Map<Attempt, { at: bigint; version: number; since: bigint }>();
   /** Our set's keys, then the other set's: the only batches read (SPEC §9, Bound entries). */
   private readonly keys: readonly Hex[];
@@ -416,6 +455,20 @@ export class Engine {
   private readonly silent = new Map<number, { root: Hex; deadline: bigint; nonce: number; raw: Hex }>();
   /** Since when the send operator has answered no send, by the clock (ms); null once one is answered. */
   private silentSince: number | null = null;
+  /** The last tick's reads left batches unasked for want of budget. */
+  private behind = false;
+  /** Places' ids by batch root, for the batches the reads still show (`idsOf`). */
+  private readonly idsByRoot = new Map<Hex, Hex[]>();
+  /**
+   * Batches our own transaction landed, by both reading operators' receipts, not yet at the safe block; and the latest
+   * block of the last read that showed them all. While that block stands, so does every batch it showed: none is asked
+   * for again. The receipts themselves name no block here: one can come from a block replaced since the read. Then the
+   * key is freed on the read's landing of the same batch, and its nonce, read at that same block, still has to agree.
+   * In memory only: a restart asks again.
+   */
+  private readonly landings: { seenAt: BlockRef | null; readonly roots: Set<Hex> } = { seenAt: null, roots: new Set() };
+  /** This tick's open batches of ours with no entry of their own waiting that are not to be signed again now. */
+  private readonly notYet = new Set<Hex>();
   /** Per tag, the clock (ms) at its last read that returned, or at its first try. */
   private readonly lastRead = new Map<BlockTag, number>();
   /**
@@ -457,6 +510,7 @@ export class Engine {
       posters: (tag, keys, from, fromBlock, opts) => ask((signal) => chain.posters(tag, keys, from, fromBlock, { ...opts, ...(signal ? { signal } : {}) })),
       mined: (hashes) => ask((s) => chain.mined(hashes, s)),
       landedOwn: (hashes) => ask((s) => chain.landedOwn(hashes, s)),
+      shows: (at) => ask((s) => chain.shows(at, s)),
       simulate: async (k, call, at, gas) => {
         try {
           const verdict = await ask((s) => chain.simulate(k, call, at, gas, s));
@@ -473,7 +527,12 @@ export class Engine {
         return answer;
       },
     };
+    chain.held = (root) => store.payloadOf(root);
     checkShares(cfg.tills);
+    if (!(Number.isFinite(cfg.schedule.perSecond) && cfg.schedule.perSecond > 0)) throw new Error("schedule.perSecond: a number above 0");
+    this.levels = cfg.levels ?? DEFAULT_LEVELS;
+    this.highest = cfg.highestLevel ?? DEFAULT_HIGHEST_LEVEL;
+    checkLevels(this.levels, this.highest);
     for (const k of cfg.otherKeys) if (!/^0x[0-9a-fA-F]{40}$/.test(k)) throw new Error(`otherKeys: ${k} is not an address`);
     this.own = new Set(chain.addresses.map(lower));
     this.other = new Set(cfg.otherKeys.map(lower));
@@ -541,6 +600,9 @@ export class Engine {
       failed: [],
       filler: false,
       turn: null,
+      level: this.store.level.level,
+      levelWas: null,
+      short: null,
       clockOffset: null,
       clockAlarmAt: this.clockAlarmAt,
       silentCancels: [],
@@ -611,8 +673,9 @@ export class Engine {
     // several ticks and never one without end. Half is kept for batches not yet final, newest first, and what the
     // finalised read leaves is theirs too: while one of those stands unread, an entry it carries could be placed again.
     // Records are never cut, so no judgement changes: a batch left without its payload is one no source gave.
-    const budget = this.cfg.payloadsPerTick ?? PAYLOADS_PER_TICK;
+    const budget = this.cfg.payloadsPerTick ?? (this.behind ? PAYLOADS_PER_TICK_BEHIND : PAYLOADS_PER_TICK);
     let payloads = budget;
+    this.behind = false;
 
     // (1) Newly final batches of both sets, each key's in its own order, a key stopping at its first batch whose
     // payload no source gave (its places are unknown); taken in by stream index. Every batch a read shows in a block,
@@ -628,15 +691,19 @@ export class Engine {
 
     // (2) At the agreed safe block: a batch whose every post is past its deadline there, its root not among its
     // key's batches as of it, is dead (SPEC §9). A dead batch is taken apart only once one of its entries has landed
-    // in another batch of either poster set; before that its entries could still show beside it, so it goes out
-    // again whole. A read below the points' block judges nothing this tick.
+    // in another batch of either poster set, at the safe block or final: seen at the latest alone, a reorg could take
+    // that batch away and leave the entries beside this one for nothing. Before that it goes out again whole, or, an
+    // entry of it once seen elsewhere, waits (`boundAgain`). A read below the points' block judges nothing this tick.
     await this.look(report, true);
     const safe = await this.read("safe", report, { max: Math.ceil(payloads / 2), first: "newest" });
     payloads -= safe?.payloadsAsked ?? 0;
     const safeRoots = new Set(safe ? batchesOf(safe).map((b) => toHex(b.root) as Hex) : []);
+    // Dead batches that wait for another to stand at the safe block, and of which nothing can be mined any more.
+    const quiet = new Set<Hex>();
     if (safe) {
       this.bindSeen(batchesOf(safe), carried, finalNow);
       this.step = "judging the dead";
+      const atSafe = new Set([...unread, ...batchesOf(safe)].flatMap((b) => (b.payload ? this.idsOf(toHex(b.root) as Hex, () => b.payload!) : [])));
       for (const x of this.store.openBatches()) {
         if (safeRoots.has(x.root)) continue;
         const n = x.attempts.length;
@@ -646,11 +713,16 @@ export class Engine {
         }
         if (x.dead < n) continue;
         if (this.waiting(x).length === 0) {
+          // Kept while an entry waiting elsewhere is bound to its bytes: signed again as itself (`notYet` says when), it
+          // carries that one.
+          if (this.store.awaited(x.root).length > 0) continue;
           this.journal.apart(x.root);
           report.retired.push(x.root);
         } else if (x.elsewhere !== null && (await this.mayTakeApart(x, safe, report))) {
-          this.journal.apart(x.root);
-          report.requeued.push(x.root);
+          if (this.landedElsewhere(x, atSafe)) {
+            this.journal.apart(x.root);
+            report.requeued.push(x.root);
+          } else quiet.add(x.root);
         }
       }
     }
@@ -670,7 +742,7 @@ export class Engine {
     for (const b of lat ? batchesOf(lat) : []) latestRoots.set(toHex(b.root) as Hex, b.index);
     this.noteUnread(report, lat ? new Set([...latestRoots.keys(), ...safeRoots, ...finalNow]) : null);
     if (!lat) return;
-    const fresh = Math.abs(this.clock() - Number(lat.block.time) * 1000) <= this.cfg.freshnessSeconds * 1000;
+    const fresh = this.isFresh(lat);
     report.vetoed = !fresh;
     report.clockOffset = Math.floor(namedAt / 1000) - Number(lat.block.time);
     for (const root of this.store.retiredDuplicates) {
@@ -688,32 +760,53 @@ export class Engine {
     // missing, filler only.
     const held = new Set<Hex>();
     let unknown = safe === null;
+    const shown = new Set<Hex>();
     for (const b of [...unread, ...(safe ? batchesOf(safe) : []), ...batchesOf(lat)]) {
-      if (b.payload) for (const id of payloadIds(b.payload)) held.add(id);
-      else unknown = true;
+      if (!b.payload) unknown = true;
+      const root = toHex(b.root) as Hex;
+      if (!b.payload || shown.has(root)) continue;
+      shown.add(root);
+      for (const id of this.idsOf(root, () => b.payload!)) held.add(id);
     }
+    for (const root of this.idsByRoot.keys()) if (!shown.has(root)) this.idsByRoot.delete(root);
     const free = () => this.store.queued().filter((x) => !held.has(x.id) && this.store.boundRoot(x.id) === null);
     report.held = this.store.queued().length - free().length;
+    // A batch of ours kept only for entries waiting elsewhere is signed again when `boundAgain` would send its bytes:
+    // for one no batch a read shows carries, queued or on a dead batch of which nothing can be mined any more.
+    this.notYet.clear();
+    for (const x of this.store.openBatches()) {
+      if (this.waiting(x).length > 0) continue;
+      if (!this.store.awaited(x.root).some((e) => !held.has(e.id) && (e.root === undefined || quiet.has(e.root)))) this.notYet.add(x.root);
+    }
 
     // (4) Each key's posts in flight, whatever the turn: what is pending is sent again, raised or cancelled. What
     // every key's upkeep must first be told (the base fee, its nonce at the latest block, its receipts) is asked for
-    // all keys at once, one answer never waiting for another key's; the sending then goes key by key. A question
-    // with no answer costs only what needed it: without the base fee nothing can be priced, so nothing more is sent
-    // this tick; without a key's nonce that key is left as it is, and takes no new post.
+    // all keys at once, one answer never waiting for another key's; the sending then goes for all keys at once too,
+    // each key's own sends in their order. A question with no answer costs only what needed it: without the base fee
+    // nothing can be priced, so nothing more is sent this tick; without a key's nonce that key is left as it is, and
+    // takes no new post.
     await this.look(report, true);
     this.step = "the keys' nonces and receipts";
-    const [fee, ...told] = await all<bigint | Told | null>([
+    const keys = Array.from({ length: this.chain.keyCount }, (_, k) => k);
+    const landings: Hex[] = [];
+    const [fee, standing, ...told] = await all<bigint | boolean | Told | null>([
       this.net.baseFee().catch((e: unknown) => this.unasked("the base fee", e, report)),
-      ...Array.from({ length: this.chain.keyCount }, (_, k) => this.survey(k, lat, latestRoots, safeRoots, report)),
+      this.landingsStand(lat, report),
+      ...keys.map((k) => this.survey(k, lat, latestRoots, safeRoots, landings, report)),
     ]);
+    this.keepLandings(standing as boolean | null, landings, lat, safeRoots);
     if (fee === null) return;
     const baseFee = fee as bigint;
     this.step = "the upkeep";
-    const lanes: LaneState[] = [];
-    for (let k = 0; k < this.chain.keyCount; k++) {
-      const known = told[k] as Told | null;
-      lanes.push(known === null ? { free: false, resign: null } : await this.upkeep(k, known, lat, latestRoots, fresh, baseFee, report));
-    }
+    const lanes = await all(
+      keys.map(async (k): Promise<LaneState> => {
+        const known = told[k] as Told | null;
+        if (known === null) return { free: false, resign: null };
+        // A landing remembered counts only while the block it was seen by still stands; else its key waits a tick.
+        if (standing === true) for (const root of known.remembered) known.settled.add(root);
+        return this.upkeep(k, known, lat, latestRoots, fresh, baseFee, report);
+      }),
+    );
 
     // (5) The turn (SPEC §9, Turns): the right to post for a window from the safe read (its block time and the main
     // set's batches as of that same block), the time left from the latest. No turn: no new Post this tick, so a
@@ -726,42 +819,53 @@ export class Engine {
     report.filler = filler;
     const turn = safe ? this.turnFor(safe, lat) : null;
     report.turn = turn;
+    // Booked items due before the other set's last batch were its to post.
+    const lastOther = this.lastTimeOf(this.other, lat);
+    if (lastOther !== null) this.store.bookedFrom = Number(lastOther);
+    const posted: PostedSoFar = {
+      lastBaseWindow: this.store.lastBaseWindow,
+      placed: this.store.placedSlots,
+      bookedCount: this.store.bookedCount,
+      ...(lastOther !== null ? { bookedFrom: Number(lastOther) } : {}),
+    };
+    const gas = baseFee + this.cfg.priorityFeeWei;
+    // Written down here, before any batch at a new level is built.
+    this.settleLevel(lat, posted, { underCeiling: gas <= this.cfg.schedule.feeCeilingWei, known: !unknown }, held, turn !== null, lastOther, report);
     if (turn === null) return;
     // The clock never gives a turn, but it holds a send its next tick would cancel at once: before anything is signed
-    // or frozen, so a held batch stays queued for the next turn.
-    const sendable = fresh && this.now(T) + BigInt(this.cfg.marginSeconds) <= turn.deadline;
+    // or frozen, so a held batch stays queued for the next turn. Judged again before each round of sends: the reads
+    // and the rounds before it took time.
+    const sendable = () => this.isFresh(lat) && this.now(T) + BigInt(this.cfg.marginSeconds) <= turn.deadline;
 
     // (6) A dead batch goes out again as the same bytes at its key's next turn, before any new batch takes the key.
-    // One still open holds real entries (one without was retired in (2)), so while filler only it waits: a batch of
-    // either set whose payload is unknown may carry them.
-    if (sendable && !filler) {
+    // One still open holds real entries, or bytes an entry held elsewhere is bound to (any other was retired in (2)), so
+    // while filler only it waits: a batch of either set whose payload is unknown may carry them.
+    if (!filler && lanes.some((l) => l.free && l.resign)) {
+      await this.look(report, true);
       this.step = "signing a dead batch again";
-      for (const [k, lane] of lanes.entries()) {
-        if (!lane.free || !lane.resign) continue;
-        await this.sign(lane.resign, lat, turn, baseFee, report);
-        report.resigned.push(lane.resign.root);
-        lanes[k] = { free: false, resign: null };
+      const again = lanes.flatMap((l) => (l.free && l.resign ? [l.resign] : []));
+      if (sendable()) {
+        checkSignal(this.signal);
+        for (const x of again) lanes[x.key] = { free: false, resign: null };
+        await this.signAll(again, lat, turn, baseFee, report, (x) => report.resigned.push(x.root));
       }
     }
 
     // (7) What the timetable says is due, by the latest block's time: inside the turn's window, since a turn is only
-    // given while that time plus the margin is at or before a deadline in it. Booked items due before the other set's
-    // last batch were its to post.
-    const gas = baseFee + this.cfg.priorityFeeWei;
-    const lastOther = this.lastTimeOf(this.other, lat);
-    const posted = {
-      lastBaseWindow: this.store.lastBaseWindow,
-      booked: this.store.placedSlots,
-      bookedCount: this.store.bookedCount,
-      ...(lastOther !== null ? { bookedFrom: Number(lastOther) } : {}),
-    };
-    const slots = due(Number(T), gas, this.cfg.schedule, posted, this.store.bookings, elapsed);
+    // given while that time plus the margin is at or before a deadline in it.
+    const slots = due(Number(T), gas, this.cfg.schedule, posted, this.store.bookings, elapsed, batchesAt(this.store.level.level));
+    if (slots.length === 0) return;
+    await this.look(report, true);
     this.step = "the new posts";
+    const open = sendable();
+    // One new batch a key: each chosen, filled and frozen in turn with no wait between them, so no entry is placed
+    // twice; then all of them signed and sent at once.
+    const batches: OurBatch[] = [];
     for (const s of slots) {
       const id = slotId(s);
       // While filler only, booked slots wait (never dropped): their capacity is for real entries. Nothing is sent
       // under the freshness veto or the clock's hold; the slot is due again on the next tick.
-      if (!sendable || (filler && s.kind === "booked")) {
+      if (!open || (filler && s.kind === "booked")) {
         report.skipped.push(id);
         continue;
       }
@@ -770,11 +874,11 @@ export class Engine {
         report.skipped.push(id);
         continue;
       }
-      // A base slot first carries the bytes of a batch of either set that a read showed in a block and that no longer
+      // A window's batch, its own or the level's, first carries the bytes of a batch of either set that a read showed in a block and that no longer
       // stands in one, while entries we hold are bound to it and no other batch carries them: the same bytes again
       // show nothing new, and its own set may never send them (dead, or it never saw them). While filler only they
       // wait like everything else: a batch whose payload is unknown may carry those entries.
-      const again = s.kind === "base" && !filler ? this.boundAgain(latestRoots, held) : null;
+      const again = s.kind !== "booked" && !filler ? this.boundAgain(latestRoots, held, quiet) : null;
       let frozen: { root: Hex; payload: Hex; entries: Hex[] };
       if (again) frozen = again;
       else {
@@ -785,10 +889,77 @@ export class Engine {
       const root = frozen.root;
       // Frozen before any operator sees it: a simulation shows it as much as a broadcast does.
       this.journal.freeze({ root, slot: id, payload: frozen.payload, entries: frozen.entries, key, at: this.clock() });
-      await this.sign(this.store.batches.get(root)!, lat, turn, baseFee, report);
       lanes[key] = { free: false, resign: null };
-      report.posted.push(id);
+      batches.push(this.store.batches.get(root)!);
     }
+    await this.signAll(batches, lat, turn, baseFee, report, (x) => report.posted.push(x.slot));
+  }
+
+  /** The machine's clock is within the freshness limit of the latest read's block. */
+  private isFresh(lat: PostersSync): boolean {
+    return Math.abs(this.clock() - Number(lat.block.time) * 1000) <= this.cfg.freshnessSeconds * 1000;
+  }
+
+  /**
+   * Signs and sends a batch on each of several keys at once: each key's own steps stay in their order (`sign`), and no
+   * key waits for another's operator. Started together with nothing awaited before the last has begun, so a batch
+   * frozen for this round is always given its attempt. `done` for each that went through, in the order given, though
+   * another failed.
+   */
+  private async signAll(batches: readonly OurBatch[], lat: PostersSync, turn: Turn, baseFee: bigint, report: TickReport, done: (x: OurBatch) => void): Promise<void> {
+    const signed = new Set<OurBatch>();
+    try {
+      await all(batches.map((x) => this.sign(x, lat, turn, baseFee, report).then(() => void signed.add(x))));
+    } finally {
+      for (const x of batches) if (signed.has(x)) done(x);
+    }
+  }
+
+  /**
+   * Whether the landings remembered still stand: the block of the read they were last seen by is still the one both
+   * reading operators show at its number. Null: nothing is remembered, or it is not known this tick.
+   */
+  private async landingsStand(lat: PostersSync, report: TickReport): Promise<boolean | null> {
+    const at = this.landings.seenAt;
+    if (at === null || this.landings.roots.size === 0) return null;
+    if (at.number === lat.block.number) return equal(at.hash, lat.block.hash);
+    try {
+      return await this.net.shows(at);
+    } catch (e) {
+      return this.unasked("whether the landings seen still stand", e, report);
+    }
+  }
+
+  /**
+   * Takes this tick's landings in. Not standing: a block was replaced, so all are forgotten and asked for afresh. Not
+   * known: what is remembered stays, unused this tick, and nothing is added, since the block it hangs on says nothing
+   * of a later landing. One at the safe block needs no remembering.
+   */
+  private keepLandings(standing: boolean | null, seen: readonly Hex[], lat: PostersSync, safeRoots: ReadonlySet<Hex>): void {
+    const l = this.landings;
+    if (standing === false) l.roots.clear();
+    const open = (root: Hex) => this.store.batches.get(root)?.outcome === "open";
+    const safe: Hex[] = [];
+    for (const root of l.roots) {
+      if (!safeRoots.has(root) && open(root)) continue;
+      if (standing === true && open(root)) safe.push(root);
+      l.roots.delete(root);
+    }
+    if (safe.length) this.journal.spent(safe);
+    if (standing === null && l.roots.size > 0) return;
+    for (const root of seen) l.roots.add(root);
+    if (l.roots.size === 0) l.seenAt = null;
+    else if (standing !== true || l.seenAt === null || lat.block.number > l.seenAt.number) l.seenAt = { number: lat.block.number, hash: lat.block.hash };
+  }
+
+  /**
+   * The ids of a batch's 25 places, worked out once for each root: every tick's three reads show every batch not yet
+   * final. The root is the payload's own hash, so the same root is the same places.
+   */
+  private idsOf(root: Hex, payload: () => Bytes): Hex[] {
+    let ids = this.idsByRoot.get(root);
+    if (ids === undefined) this.idsByRoot.set(root, (ids = payloadIds(payload())));
+    return ids;
   }
 
   /**
@@ -806,6 +977,8 @@ export class Engine {
     try {
       const got = await this.net.posters(tag, this.keys, this.keys.map((k) => this.store.pointOf(k)), this.store.finalAt, { payloadBudget });
       this.lastRead.set(tag, this.clock());
+      // Left unasked for want of budget; one that was asked for and no source gave is not a reason to ask for more.
+      if (got.payloadsLeft > 0) this.behind = true;
       return got;
     } catch (e) {
       if (e instanceof Stopped) throw e;
@@ -846,6 +1019,9 @@ export class Engine {
    * sent while a cancel above it is not in the pool. The first it answers as spent stops the sending: nonces are spent
    * in order, so every one below is spent too, and the walk never runs down the whole journal; a post below it that is
    * due a cancel still has one journaled, or it would stay due and doom every later post of its key on later ticks.
+   * Not due: a post of a batch in the journal's `spentRoots`, whose nonce is spent for good. Else every post of a busy
+   * hour would have a cancel signed and journaled once its deadline passed, being final only 20 minutes later. One
+   * landed but not yet at the safe block still gets one: no read here says it landed.
    * The property test overrides it to show its oracle catches a step that does less.
    */
   protected async clockCancels(report: TickReport, again = false): Promise<void> {
@@ -857,7 +1033,7 @@ export class Engine {
       // its cancel loses nothing.
       const due = this.store.lane(k).filter((a) => {
         const x = this.store.batches.get(a.root)!;
-        return a.cancel === null && x.outcome === "open" && (t > a.deadline || (x.elsewhere !== null && !x.public));
+        return a.cancel === null && x.outcome === "open" && !this.store.spentRoots.has(a.root) && (t > a.deadline || (x.elsewhere !== null && !x.public));
       });
       // A later look of the same tick sends only where something is owed: a post come due since, or a walk that ended
       // on a cancel the operator did not take. Every journaled cancel has gone once this tick already.
@@ -943,7 +1119,7 @@ export class Engine {
         fingerprint = foldOwn(fingerprint, b.index, encodeRecord(b));
         count++;
         const poster = lower(toHex(b.poster));
-        next.push({ poster, index: b.index, root: toHex(b.root) as Hex, ids: payloadIds(b.payload!), count, fingerprint: toHex(fingerprint) as Hex, block: b.blockNumber, time: b.time, at: fin.block.number });
+        next.push({ poster, index: b.index, root: toHex(b.root) as Hex, ids: this.idsOf(toHex(b.root) as Hex, () => b.payload!), count, fingerprint: toHex(fingerprint) as Hex, block: b.blockNumber, time: b.time, at: fin.block.number });
       }
     }
     for (const f of next.sort((a, b) => a.index - b.index)) {
@@ -966,6 +1142,12 @@ export class Engine {
       carried.add(x.root);
       if (x.elsewhere === null) this.journal.elsewhere(x.root, id);
     }
+  }
+
+  /** Whether a real entry of a batch stands in another batch of either set, final or as of the safe block (`atSafe`). */
+  private landedElsewhere(x: OurBatch, atSafe: ReadonlySet<Hex>): boolean {
+    if (x.elsewhere === null) return false;
+    return x.entries.map((e) => entryId(fromHex(e))).some((id) => atSafe.has(id) || this.store.finalIds.has(id));
   }
 
   /**
@@ -1010,25 +1192,30 @@ export class Engine {
       const root = toHex(b.root) as Hex;
       const ours = this.store.batches.get(root);
       if (ours && ours.outcome === "open" && !ours.public) this.journal.public(root);
-      const payload = b.payload ? (toHex(b.payload) as Hex) : (ours?.payload ?? null);
-      if (!payload) {
+      if (!b.payload && !ours?.payload) {
         if (finalNow !== null && !finalNow.has(root)) this.journal.noteUnread(root);
         continue;
       }
-      this.journal.bind(root, payload);
-      this.noteElsewhere(root, payloadIds(fromHex(payload)), carried);
+      // Bound already, and its bytes known: only what it shares with a batch of ours is left to look for.
+      if (!this.store.bindings.has(root) || this.store.unread.has(root)) this.journal.bind(root, b.payload ? (toHex(b.payload) as Hex) : ours!.payload!);
+      this.noteElsewhere(root, this.idsOf(root, () => b.payload ?? fromHex(ours!.payload!)), carried);
     }
   }
 
   /**
    * A bound batch that stands in no block at the latest read, never one of our own (those go out again as their own
    * batch), with entries we hold bound to it and carried by no batch a read shows: its bytes, to carry them. An entry
-   * another batch still carries waits for that batch, which may yet be final.
+   * another batch still carries waits for that batch, which may yet be final. The entries we hold are the queued ones
+   * and those of a dead batch of ours that waits to be taken apart: only these bytes, landed, let it be. Such a batch
+   * is in `quiet` (`mayTakeApart`): while a post of it could still be mined, its bytes could turn public, and it would
+   * then go out whole beside these.
    */
-  private boundAgain(latestRoots: ReadonlyMap<Hex, number>, held: ReadonlySet<Hex>): { root: Hex; payload: Hex; entries: Hex[] } | null {
+  private boundAgain(latestRoots: ReadonlyMap<Hex, number>, held: ReadonlySet<Hex>, quiet: ReadonlySet<Hex>): { root: Hex; payload: Hex; entries: Hex[] } | null {
+    const placed = this.store.openBatches().filter((x) => quiet.has(x.root)).flatMap((x) => this.waiting(x).map((e) => this.store.entries.get(e)!));
+    const ours = [...this.store.queued(), ...placed];
     for (const [root, b] of this.store.bindings) {
       if (latestRoots.has(root) || this.store.batches.has(root)) continue;
-      const entries = this.store.queued().filter((x) => this.store.boundRoot(x.id) === root && !held.has(x.id));
+      const entries = ours.filter((x) => this.store.boundRoot(x.id) === root && !held.has(x.id));
       if (entries.length) return { root, payload: b.payload, entries: entries.map((x) => x.hex) };
     }
     return null;
@@ -1121,8 +1308,11 @@ export class Engine {
       // Sent only if the operator took it: one refused, or with no answer, goes again on the next tick, never after a
       // resend period out of the margin.
       if ((await this.net.broadcast(send.txs[version]!.raw)) === null) {
+        // Counted from when it went out, not from the block the tick had read by then: a slow tick would else find a
+        // post stuck, and raise it, that no block has had the time to take.
+        const at = this.now(T);
         const s = this.sentAt.get(send);
-        this.sentAt.set(send, { at: T, version, since: s && s.version === version ? s.since : T });
+        this.sentAt.set(send, { at, version, since: s && s.version === version ? s.since : at });
       }
     }
     return this.lane(k, spent === next, settled);
@@ -1139,12 +1329,13 @@ export class Engine {
    * What key k's upkeep is told before it sends: the key's nonce at the latest block, and from its receipts which of
    * its batches are public and which landings are its own. Asked for every key at once; nothing here sends.
    */
-  private async survey(k: number, lat: PostersSync, landedNow: ReadonlyMap<Hex, number>, safeRoots: ReadonlySet<Hex>, report: TickReport): Promise<Told | null> {
+  private async survey(k: number, lat: PostersSync, landedNow: ReadonlyMap<Hex, number>, safeRoots: ReadonlySet<Hex>, landings: Hex[], report: TickReport): Promise<Told | null> {
     const spent = await this.net.nonce(k, lat.block).catch((e: unknown) => this.unasked(`the nonce of gas key ${k}`, e, report));
     if (spent === null) return null;
     const next = this.store.nextNonce(k);
     if (spent > next) throw new Error(`gas key ${k} has sent ${spent} transactions, the journal holds ${next}`);
     const settled = new Set<Hex>();
+    const remembered: Hex[] = [];
     const hashes = (x: OurBatch) => x.attempts.flatMap((a) => a.txs.map((t) => t.hash));
     const receipts = async (x: OurBatch, f: () => Promise<void>) => {
       try {
@@ -1177,16 +1368,19 @@ export class Engine {
       // disagree or give no answer.
       if (spent !== next || x.dead >= x.attempts.length || !landedNow.has(x.root)) continue;
       if (safeRoots.has(x.root)) settled.add(x.root);
+      else if (this.landings.roots.has(x.root)) remembered.push(x.root);
       else {
         asks.push(
           receipts(x, async () => {
-            if (await this.net.landedOwn(hashes(x))) settled.add(x.root);
+            if (!(await this.net.landedOwn(hashes(x)))) return;
+            settled.add(x.root);
+            landings.push(x.root);
           }),
         );
       }
     }
     await all(asks);
-    return { spent, settled };
+    return { spent, settled, remembered };
   }
 
   /**
@@ -1202,14 +1396,15 @@ export class Engine {
       if (x.key !== k) continue;
       if (x.dead < x.attempts.length) free &&= settled.has(x.root);
       // One due to be taken apart (an entry of it landed elsewhere, its bytes not public) waits for that instead.
-      else if (x.elsewhere === null || x.public) resign ??= x;
+      else if ((x.elsewhere === null || x.public) && !this.notYet.has(x.root)) resign ??= x;
     }
     return { free, resign };
   }
 
   /** The call an attempt carries, rebuilt from the journal: the same bytes every time. */
   private callOf(a: Attempt): PostCall {
-    return { payload: fromHex(this.store.batches.get(a.root)!.payload), seq: a.seq, deadline: a.deadline, sig: fromHex(a.sig) };
+    // Only a post whose batch is still open is sent or simulated, and an open batch has its bytes.
+    return { payload: fromHex(this.store.batches.get(a.root)!.payload!), seq: a.seq, deadline: a.deadline, sig: fromHex(a.sig) };
   }
 
   /** Simulates an attempt's call at the agreed latest block; a refusal cancels nothing by itself. */
@@ -1229,17 +1424,17 @@ export class Engine {
    * one with no answer stays journaled and the next tick's upkeep sends it.
    */
   private async sign(x: OurBatch, lat: PostersSync, turn: Turn, baseFee: bigint, report: TickReport): Promise<void> {
-    checkSignal(this.signal);
     const k = x.key;
-    const payload = fromHex(x.payload);
+    const payload = fromHex(x.payload!);
     // The key's own count at the latest block, from both operators.
     const seq = lat.posters[k]!.count;
     const deadline = turn.deadline;
     const sig = await this.chain.signPost(k, chunkAddress(payload), deadline, seq);
     const nonce = this.store.nextNonce(k);
     const tx = await this.chain.signPostFor(k, nonce, { payload, seq, deadline, sig }, this.fees(baseFee));
-    // The one write past the gate. The signal was checked before this batch was frozen or picked and only local
-    // signing has run since, so writing the attempt keeps a frozen batch from being left without one; nothing of it
+    // The one write past the gate. The signal was checked as this batch was frozen, or before its round began, and not
+    // here: a round's other batches are frozen by now too, and none may be left out. Only local signing has run since,
+    // so writing the attempt keeps a frozen batch from being left without one; nothing of it
     // is shown to an operator past a cut, and the next tick's upkeep sends it.
     this.store.attempt(x.root, { seq, deadline, sig: toHex(sig) as Hex, nonce }, tx);
     const a = x.attempts[x.attempts.length - 1]!;
@@ -1249,7 +1444,8 @@ export class Engine {
       report.cancelled.push(x.root);
       await this.net.broadcast(a.cancel!.raw);
     } else if (verdict === "ok" && (await this.net.broadcast(tx.raw)) === null) {
-      this.sentAt.set(a, { at: lat.block.time, version: 0, since: lat.block.time });
+      const at = this.now(lat.block.time);
+      this.sentAt.set(a, { at, version: 0, since: at });
     }
   }
 
@@ -1277,6 +1473,104 @@ export class Engine {
     }
     for (const b of batchesOf(safe)) if (main.has(lower(toHex(b.poster)))) times.push(b.time);
     return { blockTime: safe.block.time, mainBatchTimes: times };
+  }
+
+  /** The highest rate level in use. Set lower, the level comes down with the next tick; set higher, the rule may raise it. */
+  get highestLevel(): number {
+    return this.highest;
+  }
+  set highestLevel(level: number) {
+    checkHighest(level);
+    this.highest = level;
+  }
+
+  /**
+   * SPEC §9, Rate levels. At the first tick of a window the level is reckoned from what waits at the last one's end,
+   * with the turn or without: both sets are handed the same entries, so as a rule both come to the same level. A
+   * window's end this process did not run at is not reckoned later. With a payload unknown the level can only come down,
+   * and the next tick reckons again. A set whose turn follows the other's posts takes the level the other showed if it
+   * is higher than its own.
+   */
+  private settleLevel(
+    lat: PostersSync,
+    posted: PostedSoFar,
+    now: { underCeiling: boolean; known: boolean },
+    held: ReadonlySet<Hex>,
+    turn: boolean,
+    lastOther: bigint | null,
+    report: TickReport,
+  ): void {
+    const L = this.cfg.schedule.windowSeconds;
+    const window = Math.floor(Number(lat.block.time) / L);
+    const was = this.store.level;
+    let level = limited(was, window, this.highest);
+    if (this.levelIn !== null && window > this.levelIn.window) {
+      const { window: over, level: k, dear } = this.levelIn;
+      const of = batchesAt(k);
+      const posted = Array.from({ length: of }, (_, item) => slotId(item === 0 ? { kind: "base", window: over } : { kind: "level", window: over, item })).filter((id) => this.store.placedSlots.has(id)).length;
+      // None at all: the other set's window. Above the fee ceiling the level's batches wait by rule, not for want of keys.
+      if (!dear && posted > 0 && posted < 0.9 * of) report.short = { window: over, posted, of };
+    }
+    if (this.reckonedAt === null) this.reckonedAt = window;
+    else if (window > this.reckonedAt) {
+      const start = window * L;
+      const from = start - this.levels.targetWindows * L;
+      const waiting = new Map<string, number>();
+      for (const x of this.store.queued()) if (!held.has(x.id)) waiting.set(x.source, (waiting.get(x.source) ?? 0) + 1);
+      const sum = (till: string, of: (b: Booking) => number) => this.store.bookings.reduce((n, b) => (b.till === till ? n + of(b) : n), 0);
+      const tills = [...this.cfg.tills].flatMap(([till, share]) =>
+        share === 0
+          ? []
+          : [
+              {
+                share,
+                waiting: waiting.get(till) ?? 0,
+                bookedLeft: sum(till, (b) => (b.start <= start ? bookedLeft(b, posted) : 0)),
+                intake: this.store.intake(till, from * 1000, start * 1000),
+                bookedDue: sum(till, (b) => bookedDueIn(b, from, start)),
+              },
+            ],
+      );
+      level = reckon(level, window, tills, { highest: this.highest, spareToTills: this.cfg.spareToTills ?? true, ...now }, this.levels);
+      if (now.known) this.reckonedAt = window;
+    }
+    const lastOwn = this.lastTimeOf(this.own, lat);
+    if (turn && lastOther !== null && (lastOwn === null || lastOther > lastOwn)) {
+      const shown = this.shownBy(lastOther, lastOwn, window, lat);
+      if (shown) level = takenOver(level, shown.since, shown.level, this.highest);
+    }
+    if (level !== was) {
+      this.journal.setLevel(level);
+      if (level.level !== was.level) report.levelWas = was.level;
+    }
+    report.level = level.level;
+    this.levelIn = { window, level: level.level, dear: !now.underCeiling || (this.levelIn?.window === window && this.levelIn.dear) };
+  }
+
+  /**
+   * The level the other set showed when it last posted, and the window it began to (`shownOver`). Read from its windows
+   * since our own last batch, whose late booked items were never its to post, and no more than a hold of them. Null
+   * once it last posted so long ago that a hold has passed.
+   */
+  private shownBy(last: bigint, lastOwn: bigint | null, window: number, lat: PostersSync): { level: number; since: number } | null {
+    const L = this.cfg.schedule.windowSeconds;
+    const w = Math.floor(Number(last) / L);
+    if (window - w > this.levels.holdWindows) return null;
+    const after = Math.max(lastOwn === null ? 0 : Number(lastOwn) + 1, (w - this.levels.holdWindows) * L);
+    const first = Math.floor(after / L);
+    const run = Array.from({ length: w - first + 1 }, (_, i) => {
+      const [from, to] = [Math.max(after, (first + i) * L), (first + i + 1) * L];
+      return { batches: 0, bookedDue: this.store.bookings.reduce((n, b) => n + bookedDueIn(b, from, to), 0) };
+    });
+    const count = (t: number) => {
+      if (t >= after && t <= Number(last)) run[Math.floor(t / L) - first]!.batches++;
+    };
+    for (const b of batchesOf(lat)) if (this.other.has(lower(toHex(b.poster)))) count(Number(b.time));
+    for (const [p, f] of this.store.finals) {
+      if (this.other.has(p)) for (let i = f.times.length - 1; i >= 0 && Number(f.times[i]!) >= after; i--) count(Number(f.times[i]!));
+    }
+    const { level, from } = shownOver(run);
+    return { level, since: first + from };
   }
 
   /** The time of the last batch, final or latest, from any of `keys` (block times never go down along the stream). */
@@ -1321,9 +1615,9 @@ export class Engine {
     return { maxFeePerGas: maxB(raise(over.maxFeePerGas), market, prio), maxPriorityFeePerGas: prio, gas: 21_000n };
   }
 
-  /** A base batch: every till its share. A booked batch: every till place to the till that booked it. */
+  /** A window's batches: every till its share. A booked batch: every till place to the till that booked it. */
   private sharesFor(s: Slot): Shares {
-    if (s.kind === "base") return this.cfg.tills;
+    if (s.kind !== "booked") return this.cfg.tills;
     const b = this.store.bookings.find((x) => x.id === s.booking);
     return b ? new Map([[b.till, TILL_PLACES]]) : new Map();
   }

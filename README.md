@@ -108,7 +108,8 @@ A real door uses `scanAndKeep`, which saves the admission before it shows green.
 | Second reader, in Python | Built separately from the spec; both readers must agree on every test vector and on random streams |
 | Contracts | Built: stream, registry, key store. The seat book is a draft. All immutable, with no admin and no funds held |
 | Poster | Built: main, standby and mirror modes |
-| Hiding rushes (rate levels and passes) | Designed, **not built**. Today the poster runs at one steady speed |
+| Rushes (bookings and rate levels) | Built: the poster speeds up in public steps of eight. **Not yet run on a real chain** |
+| Hiding who sends (passes) | Designed, **not built** |
 | Several door phones for one event | Sketched, **not built**. Today one phone scans |
 | Buyer and door apps | Not in this repository |
 | Audit | **None yet** |

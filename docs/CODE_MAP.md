@@ -67,7 +67,12 @@ Its own package; dependency `viem`. What an operator must run beside it is in [i
 - **Taking entries.** From tills and, through an open endpoint, from holders. A till signs each request with its own key
   (the poster holds no till secret) and is sure of its share of each batch, so one till's flood holds no other back.
 - **Posting.** A batch each timetable window and each booked slot, from keys in rotation, at times, fees and keys that
-  never depend on what is queued.
+  never depend on what is queued but through the rate level (`schedule.ts`).
+- **Rate levels** (`level.ts`, the rule as a pure function; `settleLevel` in `engine.ts`, what is counted). At a
+  window's end, when more waits than the bookings and the present level clear in an hour, both sets go to 8, 64 or 512
+  batches a window, full or not, and come down one level at a time after six hours.
+- **Money** (`money.ts`). The gas keys' balances, read once a minute: a key running low and the last day's spend are
+  alarms. Nothing stops by itself.
 - **Losing nothing.** Every entry and every signed transaction is on disk (an fsynced journal) before it is
   acknowledged or sent. An entry leaves only when its batch is final, and goes back only when nothing can bring its
   batch back.

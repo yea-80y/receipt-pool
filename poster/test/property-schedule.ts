@@ -42,7 +42,7 @@
 // A control swaps one rule for a rejected alternative; each must fail the oracle (property.test.ts).
 // The runner lives here, out of the test glob, so one seed can be run again with a trace (`trace` below).
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildBatch, chunkAddress, entryAt, toHex, type Bytes } from "../../src/index.ts";
@@ -150,7 +150,12 @@ const configFor = (W: number): Omit<EngineConfig, "role" | "otherKeys"> => ({
   stuckSeconds: 6,
   resendSeconds: 8,
   tills: TILLS,
+  // Rate levels short enough for a schedule of some twenty windows to go up and come down again.
+  levels: LEVELS,
 });
+const LEVELS = { targetWindows: 1, holdWindows: 3 };
+/** A till that books and hands nothing in. */
+const OTHER_TILL = "0x00000000000000000000000000000000000000bb" as const;
 
 /**
  * Base mainnet, read once a minute at two public operators from 2026-12-16 (341 reads): how far the agreed safe and
@@ -301,7 +306,10 @@ export type Control =
   | "swallowed-cut"
   | "tick-overlap"
   | "step0-skipped"
-  | "silent-alarm-dropped";
+  | "silent-alarm-dropped"
+  // Rate levels: one that comes down before its hold is over; one never written down before its batches.
+  | "short-hold"
+  | "level-unwritten";
 
 /**
  * An operator hung for a spell, one set's own (`who`) or one both sets use: one of the two read operators, or the send
@@ -374,6 +382,12 @@ export function hanging(
       if (!h) return port.landedOwn(hashes, signal);
       await wait(h, signal);
       throw timedOut("eth_getTransactionReceipt");
+    },
+    shows: async (at, signal) => {
+      const h = hung("read");
+      if (!h) return port.shows(at, signal);
+      await wait(h, signal);
+      throw timedOut("eth_getBlockByNumber");
     },
     simulate: async (k, call, at, gas, signal) => {
       const h = hung("send");
@@ -577,6 +591,10 @@ export function rateLimited(
       if (refused()) throw no("eth_getTransactionReceipt");
       return port.landedOwn(...a);
     },
+    shows: async (...a) => {
+      if (refused()) throw no("eth_getBlockByNumber");
+      return port.shows(...a);
+    },
   };
 }
 
@@ -779,6 +797,10 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     const rl = prng((seed * 2654435761 + 1) >>> 0);
     // Hung operators: spells drawn from a generator of their own too.
     const hg = prng((seed * 2246822519 + 3) >>> 0);
+    // Rushes on every other seed, from a generator of their own; there the booking is another till's, whose places
+    // carry nothing of the rush, so the level has to.
+    const bu = prng((seed * 3266489917 + 5) >>> 0);
+    const rushes = seed % 2 === 0;
     const hangScale = !readsFail ? 0 : (opts.hangs ?? 1);
     let hang: Hang | null = null;
     /**
@@ -873,6 +895,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         broadcast: ask("broadcast", port.broadcast),
         mined: ask("mined", port.mined),
         landedOwn: ask("landedOwn", port.landedOwn),
+        shows: ask("shows", port.shows),
       };
     }
     /** The store's every journal write passes the same check. */
@@ -883,6 +906,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         afterCut(s.name, "wrote its journal");
         write(rec);
       };
+      if (control === "level-unwritten") s.store.setLevel = (l) => void (s.store.level = l);
     };
     /**
      * Counts the cancels the clock's step signs for a post not itself past its margin (every later post of a key with
@@ -1026,7 +1050,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       const dir = mkdtempSync(join(tmpdir(), "rp-prop-"));
       dirs.push(dir);
       const extra = control === "stranger-settles" && name === "main" ? [toHex(STRANGER) as Hex] : [];
-      const cfg: EngineConfig = { ...BASE, role: name, otherKeys: [...otherKeys, ...extra] };
+      const cfg: EngineConfig = { ...BASE, role: name, otherKeys: [...otherKeys, ...extra], ...(control === "short-hold" ? { levels: { ...LEVELS, holdWindows: 1 } } : {}) };
       const store = Store.open(dir);
       const s: Side = { name, port, dir, cfg, store, engine: engineFor(name, store, port, cfg), alive: true, skipped: false, running: null, signal: null, stop: new AbortController(), cutOpen: null, owed: null, inLook: false, sendsHung: false, lookSendsHung: false };
       writesWatched(s);
@@ -1040,7 +1064,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     // A till's booking, with both sets, on sale a minute in: its items through the hour give a window more than one
     // batch, so a key can be due a new batch while a cancelled Post of it can still land.
     const start = Math.floor(clock.t / 1000) + 60;
-    const booking = makeBooking(start - 3600, start, TILL_PLACES * (BOOKED + r.int(BOOKED)), TILL) as Booking;
+    const booking = makeBooking(start - 3600, start, TILL_PLACES * (BOOKED + r.int(BOOKED)), rushes ? OTHER_TILL : TILL, "a", 1) as Booking;
     for (const s of sides) s.store.addBooking(booking, clock.t);
     /** Stops the set's program wherever it is: a tick in flight is cut, and whatever of it does not end is gone. */
     const halt = async (s: Side, why: string) => {
@@ -1286,6 +1310,17 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         log(`step ${s} t=${clock.t / 1000} head=${chain.latestBlock}@${chain.asOf("latest").block.time} safe=${chain.safeBlock}@${chain.asOf("safe").block.time} pool=${chain.pending()}`);
         for (const x of chain.refused.slice(refusedBefore.n)) log(`  REFUSED ${x.reason} key ${x.key} nonce ${x.nonce} ${short(x.root)} at ${x.time} deadline ${x.deadline}`);
         refusedBefore.n = chain.refused.length;
+      }
+      // A rush, now and then: more at once than a window's own batch carries.
+      if (bu.chance(rushes ? 0.006 : 0)) {
+        const n = 60 + bu.int(200);
+        log(`  a rush: ${n} entries`);
+        for (let k = 0; k < n; k++) {
+          const e = bu.bytes(160);
+          handed.add(entryId(e));
+          if (main.store.add(e, TILL, clock.t) === "stored") added.push(e);
+          if (!standbyLinkDown) standby.store.add(e, TILL, clock.t);
+        }
       }
       if (r.chance(standbyLinkDown ? 0.1 : 0.02)) log(`  till link to the standby down ${(standbyLinkDown = !standbyLinkDown)}`);
       if (r.chance(base ? 0.06 : 0.3)) for (let k = r.int(4); k > 0; k--) {
@@ -1546,7 +1581,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       main.alive = true;
       await restart(main);
     }
-    // Until both queues are empty, then two windows more; at most 4,000 steps (a base batch a window drains about 25
+    // Until both queues are empty and both sets' levels down, then two windows more; at most 4,000 steps (a base batch a window drains about 25
     // entries of a backlog).
     let quietFor = 0;
     for (let s = 0; s < 4000 && quietFor < W && problems.length === 0; s++) {
@@ -1554,7 +1589,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       for (const side of sides) await tick(side);
       chain.mine();
       if (s % 3 === 2) chain.finalise();
-      quietFor = sides.every((x) => x.store.entries.size === 0) ? quietFor + 1 : 0;
+      quietFor = sides.every((x) => x.store.entries.size === 0 && x.store.level.level === 0) ? quietFor + 1 : 0;
     }
     for (const side of sides) await halt(side, "the schedule's end");
 
@@ -1728,6 +1763,29 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       [...side.store.entries.values()].filter((w) => side.name === "main" || !inboxed.has(w.id) || w.state !== "queued" || finalIds.has(w.id)).length;
     for (const side of sides) if (left(side) !== 0) problems.push(`seed ${seed}: ${left(side)} entries still waiting at the ${side.name} after the calm spell`);
 
+    // Rate levels, from each set's journal as it was written, restarts and deaths and all: no batch past the level
+    // written down before it, each up within the levels in use, each down by one and never inside a hold.
+    for (const side of sides) {
+      let at = { level: 0, since: -Infinity };
+      for (const line of readFileSync(join(side.dir, "journal"), "utf8").split("\n").filter(Boolean)) {
+        const x = JSON.parse(line) as { t: string; slot?: string; level?: number; since?: number };
+        if (x.t === "level") {
+          const next = { level: x.level!, since: x.since! };
+          if (next.level > 2) problems.push(`seed ${seed}: ${side.name} went to level ${next.level}, past the highest in use`);
+          if (next.level < at.level && (next.level !== at.level - 1 || next.since - at.since < LEVELS.holdWindows)) {
+            problems.push(`seed ${seed}: ${side.name} came down from level ${at.level} (since ${at.since}) to ${next.level} at ${next.since}: one at a time, after ${LEVELS.holdWindows} windows`);
+          }
+          stats[next.level > at.level ? "levelUps" : "levelDowns"]++;
+          at = next;
+        } else if (x.t === "freeze" && x.slot!.startsWith("l:")) {
+          const [, window, item] = x.slot!.split(":").map(Number);
+          stats.levelBatches++;
+          if (item! >= 8 ** at.level || window! < at.since) problems.push(`seed ${seed}: ${side.name} made batch ${item} of window ${window} at level ${at.level}, since ${at.since}`);
+        }
+      }
+      if (at.level !== 0) problems.push(`seed ${seed}: ${side.name} is still at level ${at.level} after the calm spell`);
+    }
+
     for (const side of sides) stats.batches += side.store.batches.size;
     for (const side of sides) side.store.close();
     stats.shown += shown.length;
@@ -1756,6 +1814,10 @@ export const stats = {
   putBackLate: 0,
   /** Batches frozen by either set; dead batches taken apart (entries back in the queue) and retired (none waiting). */
   batches: 0,
+  /** Rate levels written down, up and down, and batches made for them. */
+  levelUps: 0,
+  levelDowns: 0,
+  levelBatches: 0,
   requeued: 0,
   retired: 0,
   /** Pairs of one set's shown payloads sharing a place, allowed (the first dead, an entry of it landed elsewhere). */
