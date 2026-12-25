@@ -1,5 +1,5 @@
-// The poster's durable state: one append-only journal, each record written and fsynced before it takes effect, the
-// whole state rebuilt by replaying it. An entry is on disk before its sender hears back. A batch's 4,000 bytes are on
+// The poster's durable state: one append-only journal, each record written and fsynced before it takes effect (a group's
+// before anything outside the store can act on them: `together`), the whole state rebuilt by replaying it. An entry is on disk before its sender hears back. A batch's 4,000 bytes are on
 // disk (frozen) before any operator is shown them, and every Post signature (seq, deadline) and every transaction
 // (hash and raw bytes, at its gas nonce) before it is simulated or sent: after a crash anywhere the same bytes go out
 // again or are cancelled, never different ones (SPEC §9, Sending). Final batches are taken in per poster key of the
@@ -100,7 +100,9 @@ type Rec =
   | { t: "bind"; root: Hex; payload?: Hex }
   | { t: "unread"; root: Hex }
   | { t: "booking"; id: string; start: number; supply: number; count: number; till: Hex; at: number }
-  | { t: "level"; level: number; since: number };
+  | { t: "level"; level: number; since: number }
+  // Records written together: all of them count, or (the line torn) none.
+  | { t: "group"; of: Rec[] };
 
 /**
  * duplicate: these bytes are waiting, or are a place of a batch of ours. in-stream: these bytes are final in the
@@ -211,6 +213,9 @@ export class Store {
   finalAt: bigint | null = null;
   private fd: number;
   private bytes = 0;
+  /** The records of the group being made (`together`), or null. */
+  private group: Rec[] | null = null;
+  private failed: Error | null = null;
 
   private constructor(readonly dir: string) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -257,14 +262,52 @@ export class Store {
     closeSync(this.fd);
   }
 
+  /**
+   * Runs `f` and writes every record it makes as one line under one fsync: a crash keeps all of them or none. They take
+   * effect in memory as they are made, before they are on disk, so `f` must do nothing outside this store: it is
+   * synchronous, and nothing else runs until its records are down.
+   */
+  together<T>(f: () => T): T {
+    if (this.group) return f();
+    this.group = [];
+    try {
+      return f();
+    } finally {
+      const recs = this.group;
+      this.group = null;
+      if (recs.length === 1) this.append(recs[0]!);
+      else if (recs.length > 1) this.append({ t: "group", of: recs });
+    }
+  }
+
   private write(rec: Rec): void {
-    this.bytes += writeSync(this.fd, JSON.stringify(rec) + "\n");
-    fsyncSync(this.fd);
+    if (this.failed) throw this.failed;
+    if (this.group) this.group.push(rec);
+    else this.append(rec);
     this.apply(rec);
+  }
+
+  /**
+   * After one failed write the store takes no more: what is on disk may end mid-line, which a restart cuts off, and a
+   * record written behind it would make the journal unreadable; a group's records are in memory without being on disk.
+   */
+  private append(rec: Rec): void {
+    try {
+      const line = Buffer.from(JSON.stringify(rec) + "\n");
+      for (let n = 0; n < line.length; ) n += writeSync(this.fd, line, n);
+      fsyncSync(this.fd);
+      this.bytes += line.length;
+    } catch (e) {
+      this.failed = new Error(`the journal could not be written, nothing more is until a restart: ${(e as Error).message}`, { cause: e });
+      throw this.failed;
+    }
   }
 
   private apply(r: Rec): void {
     switch (r.t) {
+      case "group":
+        for (const x of r.of) this.apply(x);
+        return;
       case "add": {
         const entry = fromHex(r.e);
         const tag = tagOf(entry);
