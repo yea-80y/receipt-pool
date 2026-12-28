@@ -410,7 +410,8 @@ export class FakeChain implements ChainPort {
     return b;
   }
 
-  async nonce(key: number, at: "pending" | BlockRef): Promise<number> {
+  async nonce(key: number, at: "pending" | "latest" | BlockRef): Promise<number> {
+    if (at === "latest") return this.nonces[key]!;
     if (at !== "pending" && at.number === this.nonceFailsAt) throw new Error(`eth_getTransactionCount at ${at.number}: no answer`);
     if (at !== "pending") return this.history[Number(this.canonical(at).number)]![key]!;
     let n = this.nonces[key]!;

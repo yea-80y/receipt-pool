@@ -359,7 +359,7 @@ export function hanging(
   return {
     ...port,
     nonce: async (k, at, signal) => {
-      const h = hung(at === "pending" ? "send" : "read");
+      const h = hung(typeof at === "string" ? "send" : "read");
       if (!h) return port.nonce(k, at, signal);
       await wait(h, signal);
       throw timedOut("eth_getTransactionCount", h.op === "read" ? READ_TIMEOUT_MS : SEND_TIMEOUT_MS);

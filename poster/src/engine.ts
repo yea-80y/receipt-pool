@@ -65,8 +65,11 @@ export interface ChainPort {
   readonly addresses: readonly Hex[];
   /** The latest block's base fee. */
   baseFee(signal?: AbortSignal): Promise<bigint>;
-  /** Gas key k's next nonce, counting the transactions the send operator holds ("pending"), or as of a block. */
-  nonce(key: number, at: "pending" | BlockRef, signal?: AbortSignal): Promise<number>;
+  /**
+   * Gas key k's next nonce: by the send operator, counting the transactions it holds ("pending") or only those in a
+   * block ("latest"), or as of a block.
+   */
+  nonce(key: number, at: "pending" | "latest" | BlockRef, signal?: AbortSignal): Promise<number>;
   /**
    * The batches of the given poster keys and of no one else, each key's past its point, at the agreed block of `tag`
    * (the library's syncPosters). `fromBlock` is the block the points were read at: a read at a block below it throws
@@ -1045,12 +1048,51 @@ export class Engine {
     await all(walks);
   }
 
-  /** Key k's cancels: one for each post from nonce `lowest` up, and every one the journal holds, by the walk above. */
+  /**
+   * The first post of key k below nonce `lowest` that has no cancel and may still be mined, one before it having a
+   * cancel: signed once that one was seen landed, its cancel already refused as spent. A reorg that takes the landing
+   * back frees that nonce, and the journaled cancel sent again would then doom this post.
+   */
+  private liveBehindCancel(k: number, lowest: number): number | null {
+    let cancelled = false;
+    for (const a of this.store.lane(k)) {
+      if (a.nonce >= lowest) return null;
+      if (this.store.batches.get(a.root)!.outcome !== "open" || this.store.spentRoots.has(a.root)) continue;
+      if (a.cancel !== null) cancelled = true;
+      else if (cancelled) return a.nonce;
+    }
+    return null;
+  }
+
+  /**
+   * Key k's cancels: one for each post from nonce `lowest` up, and every one the journal holds, by the walk above.
+   * With a live post behind a cancelled one, the send operator is asked first which nonces are spent: the cancelled
+   * one's among them, the landing stands and nothing below goes; not, and the live post is cancelled with it, before
+   * it. No answer sends nothing for the key until a look gets one: a post held back by a free nonce is not mined, and
+   * the bytes of the one that landed are public already. Nothing at its margin waits for that question: a post due
+   * takes every later one with it, and the live post is the key's last.
+   */
   private async cancelFrom(k: number, lowest: number, report: TickReport): Promise<void> {
     this.unsettled.delete(k);
     this.silent.delete(k);
     try {
-      const go = this.store.lane(k).filter((a) => a.cancel !== null || a.nonce >= lowest);
+      let from = 0;
+      const live = this.liveBehindCancel(k, lowest);
+      if (live !== null) {
+        const next = await this.net.nonce(k, "latest").catch((e: unknown) => {
+          if (e instanceof Stopped) throw e;
+          return null;
+        });
+        if (next === null) {
+          this.unsettled.add(k);
+          if (lowest === Infinity) return;
+          from = lowest;
+        } else {
+          from = next;
+          if (this.store.lane(k).some((a) => a.cancel !== null && a.nonce >= next && a.nonce < live)) lowest = live;
+        }
+      }
+      const go = this.store.lane(k).filter((a) => a.nonce >= from && (a.cancel !== null || a.nonce >= lowest));
       let spent = false;
       for (const a of go.sort((x, y) => y.nonce - x.nonce)) {
         if (a.cancel === null) {

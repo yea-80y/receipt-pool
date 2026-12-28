@@ -1145,6 +1145,78 @@ test("a post behind a cancel that a reorg unlanded is cancelled too: it would fo
   assert.equal(p.chain.landed.length, 1, "only the base batch");
 });
 
+/**
+ * A key's first post landed at an unsafe block, its cancel journaled at the margin ("nonce too low"), and a second post
+ * signed behind it since: the second has no cancel, though the first has.
+ */
+async function behindACancel() {
+  const p = await setup(1);
+  p.store.add(entry(), TILL, T0);
+  const [first, second] = book(p.store, T0S + 2n, 13);
+  await p.engine.tick();
+  p.chain.mine(); // the base batch lands in the first half: the main holds the window
+  p.store.add(entry(), TILL, T0);
+  p.at(0, 3);
+  assert.deepEqual((await p.engine.tick()).posted, [first]);
+  p.chain.makeSafe();
+  p.chain.mine();
+  p.at(0, 270);
+  await p.engine.tick();
+  p.at(0, 280);
+  p.chain.censorPosts = true;
+  assert.deepEqual((await p.engine.tick()).posted, [second]);
+  const [, x1, x2] = [...p.store.batches.values()];
+  assert.deepEqual([x1!.attempts[0]!.cancel !== null, x2!.attempts[0]!.cancel], [true, null]);
+  return { p, x1: x1!, x2: x2! };
+}
+
+test("a post signed behind a cancelled one that had landed, a reorg then taking that landing while every read fails: cancelled too, before the cancel it would follow into BadSeq", async () => {
+  for (const reinject of [false, true]) {
+    const { p, x2 } = await behindACancel();
+    p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.safeBlock), reinject);
+    for (const tag of ["finalized", "safe", "latest"] as const) p.chain.failReads.add(tag);
+    const sent = p.chain.sent.length;
+    const r = await p.engine.tick();
+    p.chain.censorPosts = false;
+    p.chain.mine();
+    assert.deepEqual(p.chain.refused, []);
+    assert.deepEqual(r.cancelled, [x2.root]);
+    assert.deepEqual(p.chain.sent.slice(sent).map((s) => [s.kind, s.key, s.nonce]), [["cancel", 0, 2], ["cancel", 0, 1]], "the later first");
+  }
+});
+
+test("a post signed behind a cancelled one whose landing stands is left to land, whether or not the reads answer", async () => {
+  for (const fail of [false, true]) {
+    const { p, x2 } = await behindACancel();
+    if (fail) for (const tag of ["finalized", "safe", "latest"] as const) p.chain.failReads.add(tag);
+    for (let i = 0; i < 2; i++) assert.deepEqual((await p.engine.tick()).cancelled, []);
+    p.chain.censorPosts = false;
+    p.chain.mine();
+    assert.deepEqual([p.chain.landed.map((b) => toHex(b.root)).at(-1), p.chain.refused], [x2.root, []]);
+  }
+});
+
+test("a post signed behind a cancelled one, its landing taken by a reorg and the spent nonces not known: neither cancel goes until they are, so nothing dooms it", async () => {
+  const { p, x2 } = await behindACancel();
+  p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.safeBlock), false);
+  for (const tag of ["finalized", "safe", "latest"] as const) p.chain.failReads.add(tag);
+  const nonce = p.chain.nonce.bind(p.chain);
+  p.chain.nonce = async (k, at) => {
+    if (at === "latest") throw new Error("no answer");
+    return nonce(k, at);
+  };
+  const sent = p.chain.sent.length;
+  assert.deepEqual((await p.engine.tick()).cancelled, []);
+  p.chain.censorPosts = false;
+  p.chain.mine();
+  assert.deepEqual([p.chain.sent.length, p.chain.refused], [sent, []], "nothing sent, and the later post waits behind the free nonce");
+  p.chain.nonce = nonce;
+  assert.deepEqual((await p.engine.tick()).cancelled, [x2.root]);
+  p.chain.mine();
+  assert.deepEqual(p.chain.sent.slice(sent).map((s) => [s.kind, s.nonce]), [["cancel", 2], ["cancel", 1]]);
+  assert.deepEqual(p.chain.refused, []);
+});
+
 test("rule 3: after its post is cancelled, a key takes no new batch until that batch is dead (its Post is good till then)", async () => {
   const p = await setup(1);
   p.store.add(entry(), TILL, T0);
