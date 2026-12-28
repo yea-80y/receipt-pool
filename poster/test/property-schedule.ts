@@ -1783,11 +1783,11 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     if (problems.length === 0 && new Set(setIds).size !== setIds.length) problems.push(`seed ${seed}: a place landed in a batch of each set`);
     // A Post lands a place that was already in another batch of either set, safe, when the operator first saw that
     // Post: the same bytes went out again after one of them had landed elsewhere (the race of a post already out is
-    // allowed; signing again after the poster could know is not, but for a public batch).
+    // allowed; signing again after the poster could know is not, but for a public batch, or for an inboxed filler place).
     chain.landed.forEach((b, i) => {
       if (!setOf.has(toHex(b.poster)) || publicAgain(b)) return;
       const safeAt = chain.safeCountAtPost.get(`${toHex(b.root)}:${b.deadline}`)!;
-      const ids = new Set(payloadIds(b.payload));
+      const ids = new Set(payloadIds(b.payload).filter((id) => !inboxed.has(id)));
       const before = chain.landed.slice(0, Math.min(i, safeAt)).find((o) => setOf.has(toHex(o.poster)) && payloadIds(o.payload).some((id) => ids.has(id)));
       if (before) problems.push(`seed ${seed}: ${short(toHex(b.root))} signed after ${short(toHex(before.root))}, which carries one of its places, was safe`);
     });
