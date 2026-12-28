@@ -287,6 +287,7 @@ export interface Scene {
  * and a request never given up, only cut, are no controls here: the first only cuts sooner, the second only waits for
  * the cut, and neither does harm these oracles see (the loop and transport tests pin both). "silent-alarm-dropped":
  * each tick's report handed back without the cancels its walks got no answer for, so no "cancel not sent" alarm.
+ * "never-asks", the clock's step without its question which nonces are spent (run in its own scene).
  */
 export type Control =
   | "none"
@@ -307,6 +308,8 @@ export type Control =
   | "tick-overlap"
   | "step0-skipped"
   | "silent-alarm-dropped"
+  // The clock's step sends a journaled cancel again without asking whether a reorg freed its nonce under a later post.
+  | "never-asks"
   // Rate levels: one that comes down before its hold is over; one never written down before its batches.
   | "short-hold"
   | "level-unwritten";
@@ -444,6 +447,13 @@ class SilentAlarmDropped extends Engine {
     const report = await super.tick(opts);
     report.silentCancels = [];
     return report;
+  }
+}
+
+/** The clock's step before it asked: its journaled cancels go again whatever stands behind them. */
+class NeverAsks extends Engine {
+  protected override liveBehindCancel(): null {
+    return null;
   }
 }
 
@@ -677,6 +687,8 @@ export interface Side {
   inLook: boolean;
   sendsHung: boolean;
   lookSendsHung: boolean;
+  /** Its batches found dead since it last posted anything: they have had no turn to go out again in. */
+  idleSince: Set<Hex>;
 }
 
 /**
@@ -719,6 +731,10 @@ interface WalkSend {
   nonce: number;
   silent: boolean | null;
   out: boolean;
+  /** The key's question which nonces are spent got no answer since this send. */
+  unknown: boolean;
+  /** An earlier walk's send with no answer, below this one, that such a question holds back: still unsent. */
+  held: WalkSend | null;
 }
 
 /**
@@ -941,19 +957,40 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
           const s = bySide.get(name);
           const silent = (a: string | null) => a !== null && a.startsWith(noAnswer(""));
           if (walks && s && tx?.kind === "cancel" && (s.inLook || s.engine["stepName"] === "cancelling at the read")) {
-            const send: WalkSend = { raw, nonce: tx.nonce, silent: null, out: false };
+            const was = walks.get(tx.key - viewOf(name));
+            const held = was?.held ?? (was?.unknown && was.silent ? was : null);
+            const send: WalkSend = { raw, nonce: tx.nonce, silent: null, out: false, unknown: false, held: held && held.nonce < tx.nonce ? held : null };
             walks.set(tx.key - viewOf(name), send);
             answer.then(
               (a) => void (send.silent = silent(a)),
               () => {},
             );
           } else if (walks && s && tx?.kind === "cancel" && s.engine["stepName"] === "the upkeep") {
-            const walked = walks.get(tx.key - viewOf(name));
+            const last = walks.get(tx.key - viewOf(name));
+            const walked = [last, last?.held].find((w) => w?.nonce === tx.nonce);
             answer.then(
-              (a) => void (walked && walked.nonce === tx.nonce && (a === null || (!silent(a) && /nonce too low/i.test(a))) && (walked.out = true)),
+              (a) => void (walked && (a === null || (!silent(a) && /nonce too low/i.test(a))) && (walked.out = true)),
               () => {},
             );
           }
+          return answer;
+        },
+        nonce: (k, at, signal) => {
+          const answer = port.nonce(k, at, signal);
+          const walks = now.get(name)!.walks;
+          if (at !== "latest" || !walks) return answer;
+          // Answered, a send with no answer at a nonce it says is spent owes nothing; not, that send stays unsent.
+          answer.then(
+            (next) => {
+              const w = walks.get(k);
+              if (w && w.nonce < next) walks.delete(k);
+              else if (w) Object.assign(w, { unknown: false, held: null });
+            },
+            () => {
+              const w = walks.get(k);
+              if (w) w.unknown = true;
+            },
+          );
           return answer;
         },
         signCancel: async (k, nonce, fees) => {
@@ -1003,7 +1040,9 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
                   ? NoClockCancel
                   : control === "silent-alarm-dropped"
                     ? SilentAlarmDropped
-                    : Engine;
+                    : control === "never-asks"
+                      ? NeverAsks
+                      : Engine;
       // Every engine tells the schedule when its clock's step runs; the control's looks below that send nothing.
       const Told = class extends (K as EngineClass) {
         protected override async clockCancels(report: TickReport, again = false): Promise<void> {
@@ -1015,6 +1054,13 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
           } finally {
             s.inLook = false;
           }
+        }
+        protected override liveBehindCancel(k: number, from: number, lowest: number): { first: number; last: number } | null {
+          const live = super.liveBehindCancel(k, from, lowest);
+          // From nonce 0 before the question, from its answer after it (an answer of 0 is counted as another question).
+          if (live && from === 0) stats.spentAsked++;
+          else if (live) stats.doomedFound++;
+          return live;
         }
       };
       const L =
@@ -1055,7 +1101,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       const extra = control === "stranger-settles" && name === "main" ? [toHex(STRANGER) as Hex] : [];
       const cfg: EngineConfig = { ...BASE, role: name, otherKeys: [...otherKeys, ...extra], ...(control === "short-hold" ? { levels: { ...LEVELS, holdWindows: 1 } } : {}) };
       const store = Store.open(dir);
-      const s: Side = { name, port, dir, cfg, store, engine: engineFor(name, store, port, cfg), alive: true, skipped: false, running: null, signal: null, stop: new AbortController(), cutOpen: null, owed: null, inLook: false, sendsHung: false, lookSendsHung: false };
+      const s: Side = { name, port, dir, cfg, store, engine: engineFor(name, store, port, cfg), alive: true, skipped: false, running: null, signal: null, stop: new AbortController(), cutOpen: null, owed: null, inLook: false, sendsHung: false, lookSendsHung: false, idleSince: new Set() };
       writesWatched(s);
       return s;
     };
@@ -1169,14 +1215,15 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     /**
      * A completed tick's "cancel not sent" alarms, from the schedule's own record of its sends: one for each key whose
      * last send in a walk got no answer, naming that cancel's post (a later walk of the key always sends again, so the
-     * last send says how the last walk ended), unless the upkeep's send of a cancel at that nonce was taken after it;
-     * none for any other key. The post is found by the nonce, as an upkeep's re-price replaces the cancel journaled.
+     * last send says how the last walk ended, but for one it held back: `held`), unless the upkeep's send of a cancel at
+     * that nonce was taken after it, or the operator said since that the nonce is spent; none for any other key. The post is found by the nonce, as an upkeep's re-price replaces the cancel journaled.
      * A bug found in review lived where the model hung sends and judged no alarm.
      */
     const unalarmed = new Set<SetName>();
     const silentAlarms = (s: Side, index: number, walks: ReadonlyMap<number, WalkSend>, said: readonly string[]) => {
-      stats.silentOutInUpkeep += [...walks.values()].filter((w) => w.silent === true && w.out).length;
-      const owed = [...walks].filter(([, w]) => w.silent === true && !w.out).map(([k, w]) => s.store.lane(k).find((a) => a.nonce === w.nonce));
+      const unsent = [...walks].map(([k, w]) => [k, w.silent === true ? w : w.held] as const).filter((x): x is readonly [number, WalkSend] => x[1] !== null);
+      stats.silentOutInUpkeep += unsent.filter(([, w]) => w.out).length;
+      const owed = unsent.filter(([, w]) => !w.out).map(([k, w]) => s.store.lane(k).find((a) => a.nonce === w.nonce));
       stats.silentWalks += owed.length;
       const lines = said.filter((l) => l.startsWith("cancel not sent:"));
       const missing = owed.filter((a) => !a || !lines.some((l) => l.includes(`of ${a.root} (deadline ${a.deadline})`))).length;
@@ -1237,6 +1284,8 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
         // The control "step0-once" stands in its own clock's step, which keeps no such record: not judged by it.
         if (control !== "step0-once") silentAlarms(s, index, walks, said);
         if (rep.turn) stats.turns[s.name]++;
+        for (const root of rep.dead) s.idleSince.add(root);
+        if (rep.posted.length || rep.resigned.length) s.idleSince.clear();
         if (rep.failed.length) stats.readFailures++;
         stats.requeued += rep.requeued.length;
         stats.retired += rep.retired.length;
@@ -1762,13 +1811,13 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     }
     // A place handed to the standby's inbox alone waits for a window the main leaves empty, which a calm spell never
     // has; unless a batch of either set carries it final, when it should be gone. So does one placed in a batch of the
-    // standby's that died, which goes out again only in the standby's turn (a till's entry beside it is held to the
-    // rule above: final in a batch of one of the sets).
+    // standby's that died and that it has posted nothing since: it goes out again only in the standby's turn (a till's
+    // entry beside it is held to the rule above: final in a batch of one of the sets).
     const waitsForTurn = (side: Side, w: { id: Hex; state: string; root?: Hex | null }): boolean => {
       if (side.name === "main" || !inboxed.has(w.id) || finalIds.has(w.id)) return false;
       if (w.state === "queued") return true;
       const x = w.root ? side.store.batches.get(w.root) : undefined;
-      return x !== undefined && x.outcome === "open" && x.dead === x.attempts.length;
+      return x !== undefined && x.outcome === "open" && side.idleSince.has(x.root);
     };
     const left = (side: Side) => [...side.store.entries.values()].filter((w) => !waitsForTurn(side, w)).length;
     for (const side of sides) if (left(side) !== 0) problems.push(`seed ${seed}: ${left(side)} entries still waiting at the ${side.name} after the calm spell`);
@@ -1870,6 +1919,9 @@ export const stats = {
    */
   silentWalks: 0,
   silentOutInUpkeep: 0,
+  /** Walks that asked which nonces are spent, a live post standing behind a cancelled one; those a reorg had doomed. */
+  spentAsked: 0,
+  doomedFound: 0,
   /**
    * The widest time between two looks of a set at the clock's cancels, as judged (ms): any; any with a hung send in
    * it; any with a hung send of the clock's step itself in it (it starts at that step's look, so its sends are in it).

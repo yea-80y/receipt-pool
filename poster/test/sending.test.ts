@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { buildBatch, chunkAddress, entryAt, equal, fromHex, toHex, type Bytes } from "../../src/index.ts";
-import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, alarms, payloadIds, raise, type EngineConfig } from "../src/engine.ts";
+import { Engine, ROLE_DEFAULTS, SEND_DEFAULTS, alarms, noAnswer, payloadIds, raise, type EngineConfig } from "../src/engine.ts";
 import { DEFAULT_SCHEDULE, makeBooking, slotId, type Booking } from "../src/schedule.ts";
 import { Store } from "../src/store.ts";
 import { FakeChain, STRANGER, TILL, TILLS, posterAddress } from "./fake-chain.ts";
@@ -1149,8 +1149,8 @@ test("a post behind a cancel that a reorg unlanded is cancelled too: it would fo
  * A key's first post landed at an unsafe block, its cancel journaled at the margin ("nonce too low"), and a second post
  * signed behind it since: the second has no cancel, though the first has.
  */
-async function behindACancel() {
-  const p = await setup(1);
+async function behindACancel(cfg: Partial<EngineConfig> = {}) {
+  const p = await setup(1, cfg);
   p.store.add(entry(), TILL, T0);
   const [first, second] = book(p.store, T0S + 2n, 13);
   await p.engine.tick();
@@ -1169,6 +1169,237 @@ async function behindACancel() {
   assert.deepEqual([x1!.attempts[0]!.cancel !== null, x2!.attempts[0]!.cancel], [true, null]);
   return { p, x1: x1!, x2: x2! };
 }
+
+const failReads = (chain: FakeChain) => {
+  for (const tag of ["finalized", "safe", "latest"] as const) chain.failReads.add(tag);
+};
+/** Every cancel's nonce the operator is asked to take from here on, taken or not; `lost` says which it gives no answer for. */
+const cancelsAsked = (chain: FakeChain, lost: (nonce: number) => string | null = () => null): number[] => {
+  const asked: number[] = [];
+  chain.lose = (tx) => (tx.kind === "cancel" ? (asked.push(tx.nonce), lost(tx.nonce)) : null);
+  return asked;
+};
+/** The question which nonces are spent, answered as `how` says for its nth time asked (true: answered). Counts it. */
+const spentNonces = (chain: FakeChain, how: (n: number) => boolean) => {
+  const nonce = chain.nonce.bind(chain);
+  const count = { asked: 0 };
+  chain.nonce = async (k, at) => {
+    if (at === "latest" && !how(count.asked++)) throw new Error("no answer");
+    return nonce(k, at);
+  };
+  return count;
+};
+
+/** Behind the two of `behindACancel`, the second landed too (unsafe, no cancel), a third post pending at nonce 3. */
+async function thirdPosted() {
+  const { p, x1, x2 } = await behindACancel({ otherKeys: [OTHER_HEX] });
+  book(p.store, T0S + 282n, 720); // one due every 5 s from here
+  p.chain.censorPosts = false;
+  p.chain.mine();
+  const e = entry();
+  p.store.add(e, TILL, T0);
+  p.chain.censorPosts = true;
+  const next = async () => {
+    for (let s = Math.floor(p.clock.t / 1000) % W; s < 300; s++) {
+      p.at(0, s);
+      if ((await p.engine.tick()).posted.length) return [...p.store.batches.values()].at(-1)!;
+    }
+    return assert.fail("no post");
+  };
+  const x3 = await next();
+  assert.ok(x3.entries.includes(hexOf(e)));
+  return { p, x1, x2, x3, e, next };
+}
+
+/** The same, another batch then showing an entry of the third's: its cancel is journaled at that read, lost on the way. */
+async function thirdCancelled() {
+  const { p, x1, x2, x3, e, next } = await thirdPosted();
+  p.chain.external(carrying(e), OTHER);
+  p.chain.lose = (tx) => (tx.kind === "cancel" ? "connection reset" : null);
+  assert.deepEqual((await p.engine.tick()).cancelled, [x3.root]);
+  p.chain.lose = null;
+  assert.deepEqual([x1, x2, x3].map((x) => [x.attempts[0]!.nonce, x.attempts[0]!.cancel !== null]), [[1, true], [2, false], [3, true]]);
+  return { p, x2, x3, next };
+}
+
+test("two posts behind cancelled ones on one key, a reorg taking only the later landing: the later post is cancelled, the earlier left as it landed", async () => {
+  const { p, x2, x3, next } = await thirdCancelled();
+  p.chain.censorPosts = false;
+  p.chain.mine(); // the third's own post lands all the same
+  const { root, blockNumber } = p.chain.landed.at(-1)!;
+  assert.equal(toHex(root), x3.root);
+  p.chain.censorPosts = true;
+  const x4 = await next();
+  p.chain.reorgUnsafe(Number(p.chain.latestBlock - blockNumber) + 1, false);
+  failReads(p.chain);
+  const sent = p.chain.sent.length;
+  const r = await p.engine.tick();
+  p.chain.censorPosts = false;
+  p.chain.mine();
+  assert.deepEqual(p.chain.refused, []);
+  assert.deepEqual(r.cancelled, [x4.root]);
+  assert.deepEqual(p.chain.sent.slice(sent).map((s) => [s.kind, s.nonce]), [["cancel", 4], ["cancel", 3]]);
+  assert.equal(x2.attempts[0]!.cancel, null);
+});
+
+test("the spent nonces not known: a cancel above the last live post behind a cancelled one goes all the same, those below are held and it is said", async () => {
+  const { p } = await thirdCancelled();
+  failReads(p.chain);
+  const asked = cancelsAsked(p.chain);
+  const q = spentNonces(p.chain, () => false);
+  const r = await p.engine.tick();
+  assert.deepEqual([...new Set(asked)], [3], "never the first's");
+  assert.equal(p.chain.pooled(0, 3)!.kind, "cancel");
+  assert.ok(q.asked > 1, "asked again at the later looks");
+  assert.equal(alarms(r).filter((l) => l.includes("which nonces of gas key 0 are spent, its cancels held till known: no answer")).length, 1, "said once a tick");
+});
+
+test("the spent nonces not known, a post due its first cancel above: that one is signed and sent at once, the held one below is not", async () => {
+  const { p, x3 } = await thirdCancelled();
+  // As a tick cut between the read and its cancel leaves it: due by the journal, no cancel yet.
+  x3.attempts[0]!.cancel = null;
+  failReads(p.chain);
+  const asked = cancelsAsked(p.chain);
+  spentNonces(p.chain, () => false);
+  assert.deepEqual((await p.engine.tick()).cancelled, [x3.root]);
+  assert.deepEqual([...new Set(asked)], [3]);
+});
+
+test("a post due its first cancel at a nonce the operator says is spent: journaled, so it is not due again, and nothing is sent", async () => {
+  const { p, x3 } = await thirdCancelled();
+  x3.attempts[0]!.cancel = null;
+  p.chain.censorPosts = false;
+  p.chain.mine();
+  failReads(p.chain);
+  const asked = cancelsAsked(p.chain);
+  assert.deepEqual((await p.engine.tick()).cancelled, [x3.root]);
+  assert.deepEqual((await p.engine.tick()).cancelled, []);
+  assert.deepEqual(asked, []);
+});
+
+test("the spent nonces not known, two posts behind cancelled ones: the cancel between them is held too, or it would doom the later", async () => {
+  const { p, x3, next } = await thirdCancelled();
+  p.chain.censorPosts = false;
+  p.chain.mine();
+  const { root, blockNumber } = p.chain.landed.at(-1)!;
+  assert.equal(toHex(root), x3.root);
+  p.chain.censorPosts = true;
+  const x4 = await next();
+  p.chain.reorgUnsafe(Number(p.chain.latestBlock - blockNumber) + 1, false);
+  failReads(p.chain);
+  const asked = cancelsAsked(p.chain);
+  spentNonces(p.chain, () => false);
+  assert.deepEqual((await p.engine.tick()).cancelled, []);
+  assert.deepEqual([asked, x4.attempts[0]!.cancel], [[], null]);
+});
+
+test("two posts in a row behind a cancelled one, a reorg taking every landing: both are cancelled, the latest first, before the first's cancel goes", async () => {
+  const { p, x2, x3 } = await thirdPosted();
+  p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.safeBlock), false);
+  failReads(p.chain);
+  const sent = p.chain.sent.length;
+  assert.deepEqual((await p.engine.tick()).cancelled, [x3.root, x2.root]);
+  assert.deepEqual(p.chain.sent.slice(sent).map((s) => [s.kind, s.nonce]), [["cancel", 3], ["cancel", 2], ["cancel", 1]]);
+  p.chain.censorPosts = false;
+  p.chain.mine();
+  assert.deepEqual(p.chain.refused, []);
+});
+
+test("a post past its margin behind a cancelled one, the spent nonces not known: it is cancelled at once and nothing is asked", async () => {
+  const { p, x2 } = await behindACancel();
+  p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.safeBlock), false);
+  failReads(p.chain);
+  p.clock.t = (Number(x2.attempts[0]!.deadline) - 10) * 1000;
+  const asked = cancelsAsked(p.chain);
+  const q = spentNonces(p.chain, () => false);
+  assert.deepEqual((await p.engine.tick()).cancelled, [x2.root]);
+  assert.deepEqual([asked, q.asked], [[2, 1, 0], 0], "the base batch's too, its landing gone as well");
+});
+
+test("a cancel sent with no answer is said unsent until it goes, though the spent nonces stay unknown", async () => {
+  const { p, x3 } = await thirdCancelled();
+  failReads(p.chain);
+  cancelsAsked(p.chain, () => noAnswer("no answer within 2500 ms"));
+  spentNonces(p.chain, () => false);
+  const r = await p.engine.tick();
+  assert.deepEqual(r.silentCancels.map((c) => c.root), [x3.root]);
+  assert.notEqual(r.sendSilentSeconds, null);
+  // Taken at a later look of the next tick: said no more, the question still without its answer.
+  let sends = 0;
+  const asked = cancelsAsked(p.chain, () => (++sends <= 2 ? noAnswer("no answer within 2500 ms") : null));
+  assert.deepEqual((await p.engine.tick()).silentCancels, []);
+  assert.deepEqual(asked.slice(0, 3), [3, 3, 3]);
+});
+
+/**
+ * The first's cancel sent with no answer and still unsent, then a look that holds it back: the later post, cancelled in
+ * the look before, is put back in the journal as if signed since. No answer to which nonces are spent after the first,
+ * until `held` (run at the look that holds it) or a later look's answer `spent` ends that. All in one tick.
+ */
+async function heldUnsent(spent: number | null = null, held: (h: Pick<Awaited<ReturnType<typeof behindACancel>>, "p" | "x2">) => void = () => {}) {
+  const { p, x1, x2 } = await behindACancel();
+  p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.safeBlock), false);
+  failReads(p.chain);
+  let lost = 0;
+  const asked = cancelsAsked(p.chain, (n) => {
+    if (n !== 1 || lost === 2) return null;
+    if (++lost === 2) x2.attempts[0]!.cancel = null;
+    return noAnswer("no answer within 2500 ms");
+  });
+  const nonce = p.chain.nonce.bind(p.chain);
+  let questions = 0;
+  p.chain.nonce = async (k, at) => {
+    if (at !== "latest" || ++questions === 1) return nonce(k, at);
+    if (questions > 2 && spent !== null) return spent;
+    if (questions === 2) held({ p, x2 });
+    throw new Error("no answer");
+  };
+  const r = await p.engine.tick();
+  assert.deepEqual(asked.slice(0, 3), [2, 1, 1], "the first look sent; the next held the first's cancel");
+  return { p, x1, x2, r, questions, after: asked.slice(3) };
+}
+
+test("a held cancel a look before got no answer for is said unsent, though the look that holds it sends nothing", async () => {
+  const { p, x1, r, after } = await heldUnsent();
+  assert.deepEqual([r.silentCancels.map((c) => c.root), after], [[x1.root], []]);
+  // The next tick sends it at no look: said as held, the key named, for as long as the question has no answer.
+  assert.ok(alarms(await p.engine.tick()).some((l) => l.includes("which nonces of gas key 0 are spent, its cancels held till known")));
+});
+
+test("a held cancel said unsent is said no more once the operator says its nonce is spent", async () => {
+  const { r, questions, after } = await heldUnsent(2);
+  assert.ok(questions > 2);
+  assert.deepEqual([r.silentCancels, after], [[], []]);
+});
+
+test("a held cancel said unsent is said no more once it goes, nothing left to ask about", async () => {
+  // The later post comes past its margin as the question is out: the next look cancels it and the first's goes with it.
+  const { r, after } = await heldUnsent(null, ({ p, x2 }) => (p.clock.t = (Number(x2.attempts[0]!.deadline) - 10) * 1000));
+  assert.deepEqual([r.silentCancels, after.slice(0, 2)], [[], [2, 1]]);
+});
+
+test("the question which nonces are spent, unanswered at a tick's first look and answered at the next: both cancels go in that tick", async () => {
+  const { p, x2 } = await behindACancel();
+  p.chain.reorgUnsafe(Number(p.chain.latestBlock - p.chain.safeBlock), false);
+  failReads(p.chain);
+  const asked = cancelsAsked(p.chain);
+  spentNonces(p.chain, (n) => n > 0);
+  assert.deepEqual((await p.engine.tick()).cancelled, [x2.root]);
+  assert.deepEqual(asked, [2, 1]);
+});
+
+test("a cancelled post's landing stands: its cancel is not sent again beside the question; at the safe block nothing is asked", async () => {
+  const { p } = await behindACancel();
+  const asked = cancelsAsked(p.chain);
+  const q = spentNonces(p.chain, () => true);
+  await p.engine.tick();
+  assert.deepEqual([asked, q.asked], [[], 1], "sent, it could take the nonce a reorg frees just after the answer");
+  p.chain.makeSafe();
+  await p.engine.tick(); // takes the safe block in after its first look
+  const before = q.asked;
+  await p.engine.tick();
+  assert.equal(q.asked, before);
+});
 
 test("a post signed behind a cancelled one that had landed, a reorg then taking that landing while every read fails: cancelled too, before the cancel it would follow into BadSeq", async () => {
   for (const reinject of [false, true]) {

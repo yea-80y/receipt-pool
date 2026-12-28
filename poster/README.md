@@ -8,11 +8,13 @@ npm start -- <config.json>        # node --import tsx src/main.ts <config.json>
 Beside the program, three things are the operator's:
 
 - **A supervisor that restarts it at once.** A tick cut at its deadline that has not ended 2 s later ends the
-  program with exit code 1 and the line `a cut tick did not end within 2000 ms: exiting; ...`. Nothing is sent
-  while it is down; a restart replays the journal and starts with the clock's cancels. Exit code 0 is a stop
+  program with exit code 1 and the line `a cut tick did not end within 2000 ms: exiting; ...`. So does a write to the
+  journal that failed (`the journal could not be written, ...: exiting; ...`): a post's cancel is written before it is
+  sent, so the program could cancel nothing more. Alarm on that line: with the disk full, every restart ends the same
+  way. Nothing is sent while it is down; a restart replays the journal and starts with the clock's cancels. Exit code 0 is a stop
   (SIGINT or SIGTERM). Exit code 2 is a refused start, its line on stderr beginning `refused to start:`: its
   configuration or key files, its journal against the chain (a gas key that has sent what the journal does not
-  hold), an inbox port another program holds, or a send operator that shows its pool. The same start is refused
+  hold), a journal with a record of a kind it does not know (a newer program wrote it), an inbox port another program holds, or a send operator that shows its pool. The same start is refused
   again, so it must not be restarted: a person must look. What the send operator answers at the start never ends
   it (below). Restart on every other exit. With systemd:
   `Restart=on-failure`, `RestartSec=0`, `RestartForceExitStatus=SIGHUP` (one sent in the first moments of a start ends

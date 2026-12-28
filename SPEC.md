@@ -406,8 +406,9 @@ for readers and relayers that follow from the contract:
   BadSeq with the same payload as the batch that landed, which shows nothing more. Outside normal running: a poster
   stopped, or unable to reach its send operator, for longer than the margin while a post is pending, or a reorg of
   the unsafe head puts a landed post back inside its margin or past its deadline, and it is mined before the poster's
-  next tick has replaced it. That post can be mined after its deadline; its payload is then public, and with it
-  which of its entries the other set has also posted.
+  next tick has replaced it (or, with a later post of its key behind it, before the send operator or a read answers:
+  §9). That post can be mined after its deadline, and a later one behind it be refused; their payloads are then
+  public, and with them which of their entries the other set has also posted.
 - A relayer simulates every send and re-send just before it, on the operator it sends to, at the latest block both
   operators show (pinned by its hash): a refused simulation's nonce goes to a transaction that posts nothing, and
   one with no answer sends nothing. It never sends two copies, and sends only while the later of the latest block's
@@ -1369,10 +1370,13 @@ a change here costs one sync. Covered by `test/door-file.test.ts`.
     it: a later post mined behind the replacement would be refused BadSeq. The price is a later post replaced that
     would have landed. Every replacement already in the record goes out again in this step on every tick, whatever its
     batch became since, so a lost request or a pool that dropped it cannot leave a post to be mined past its deadline
-    while the reads fail. One exception: a later post of the key signed since, behind a replaced one that had
-    landed, has no replacement of its own. The send operator is then asked first which nonces are used in a block. The
-    replaced one's still used: nothing goes. Free again (a reorg took the landing): the later post is replaced
-    too, before it. No answer: neither goes until there is one, since a post behind a free nonce is not mined.
+    while the reads fail. One exception: later posts of the key signed since, behind a replaced one that had landed,
+    have no replacement of their own. The send operator is then asked first which nonces are used in a block. At a
+    used nonce nothing goes. Among the free ones (a reorg took a landing), the first such post behind a replaced one
+    is replaced too, with every post after it, before that one. No answer: no replacement goes at or below the
+    last such post, with an alarm, until an answer or a read comes, since a post behind a free nonce is not
+    mined. One case stays open: the reorg puts the landed post back, it passes its deadline with still no answer and
+    no read, and it is mined refused, its payload public before, with the post behind it.
     Replacements go out highest nonce first: none below one the operator did not take, so no
     later post is mined behind the one that dooms it, and none below one it answers as already spent, since nonces are
     spent in order. Once the reads answer, the same tick also replaces a post behind a replaced one that did not land
