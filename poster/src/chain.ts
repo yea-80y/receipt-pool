@@ -212,13 +212,14 @@ export class RpcChain implements ChainPort {
   }
 
   /**
-   * The gas key's nonce. "pending" asks the node we send to (it holds our transactions). At a block, both readers at
-   * its hash, the lower taken: one too high would hide a post still pending from its cancel; one too low costs a
-   * cancel at a spent nonce. Either giving no answer is no nonce.
+   * The gas key's nonce. "pending" asks the node we send to (it holds our transactions), and so does "latest", which
+   * leaves out what is not in a block. At a block, both readers at its hash, the lower taken: one too high would hide
+   * a post still pending from its cancel; one too low costs a cancel at a spent nonce. Either giving no answer is no
+   * nonce.
    */
-  async nonce(key: number, at: "pending" | BlockRef, signal?: AbortSignal): Promise<number> {
+  async nonce(key: number, at: "pending" | "latest" | BlockRef, signal?: AbortSignal): Promise<number> {
     const who = this.gasAddress(key);
-    if (at === "pending") return Number(quantity(await this.one("eth_getTransactionCount", [who, "pending"], signal), "nonce"));
+    if (typeof at === "string") return Number(quantity(await this.one("eth_getTransactionCount", [who, at], signal), "nonce"));
     const asked = this.ops.map(async (op) => {
       const [r] = await batch(op.transport, [{ method: "eth_getTransactionCount", params: [who, { blockHash: toHex(at.hash) }] }], signal);
       return Number(quantity(r, "nonce"));

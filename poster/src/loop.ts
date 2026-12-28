@@ -99,7 +99,10 @@ const CANCELS_AHEAD = 1;
  * The longest the sends one look's walk of a key's cancels needs can take, in s, at worst: the cancels ahead of the
  * due one, the due one, and one of them once more if it got no answer, each to the send time limit. It is not the
  * whole walk: a key that has cancelled before has its walk go on to the next cancel in the journal, of a nonce
- * already spent, whose answer ends the sending. That send is not counted (see `checkTiming`).
+ * already spent, whose answer ends the sending. That send is not counted (see `checkTiming`). Nor is the question which
+ * nonces are spent, asked first when a live post stands behind a cancelled one: no post past its margin by the clock
+ * waits for it, and a walk it makes too long is cut after the cancel that must go first, the next tick starting with
+ * the walk again.
  */
 export function walkBound(t: Pick<Timing, "sendTimeoutMs">): number {
   return ((CANCELS_AHEAD + 2) * t.sendTimeoutMs) / 1000;

@@ -181,6 +181,8 @@ test("a gas key's nonce at a block is asked of both reading operators at that bl
     }
     assert.equal(await chain.nonce(1, "pending"), 9, "pending: the node we send to, which holds our transactions");
     assert.deepEqual(send.calls.at(-1), { method: "eth_getTransactionCount", params: [gas1, "pending"] });
+    assert.equal(await chain.nonce(1, "latest"), 9, "latest: that node too, without what it holds");
+    assert.deepEqual(send.calls.at(-1), { method: "eth_getTransactionCount", params: [gas1, "latest"] });
   } finally {
     for (const op of [a, b, send]) op.close();
   }

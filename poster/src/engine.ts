@@ -65,8 +65,11 @@ export interface ChainPort {
   readonly addresses: readonly Hex[];
   /** The latest block's base fee. */
   baseFee(signal?: AbortSignal): Promise<bigint>;
-  /** Gas key k's next nonce, counting the transactions the send operator holds ("pending"), or as of a block. */
-  nonce(key: number, at: "pending" | BlockRef, signal?: AbortSignal): Promise<number>;
+  /**
+   * Gas key k's next nonce: by the send operator, counting the transactions it holds ("pending") or only those in a
+   * block ("latest"), or as of a block.
+   */
+  nonce(key: number, at: "pending" | "latest" | BlockRef, signal?: AbortSignal): Promise<number>;
   /**
    * The batches of the given poster keys and of no one else, each key's past its point, at the agreed block of `tag`
    * (the library's syncPosters). `fromBlock` is the block the points were read at: a read at a block below it throws
@@ -506,7 +509,18 @@ export class Engine {
     };
     this.net = {
       baseFee: () => ask((s) => chain.baseFee(s)),
-      nonce: (k, at) => ask((s) => chain.nonce(k, at, s)),
+      nonce: async (k, at) => {
+        if (at !== "latest") return ask((s) => chain.nonce(k, at, s));
+        // Asked of the send operator while a cancel waits on it: its silence counts as a send's does.
+        try {
+          const next = await ask((s) => chain.nonce(k, at, s));
+          heard(true);
+          return next;
+        } catch (e) {
+          if (!(e instanceof Stopped)) heard(false);
+          throw e;
+        }
+      },
       posters: (tag, keys, from, fromBlock, opts) => ask((signal) => chain.posters(tag, keys, from, fromBlock, { ...opts, ...(signal ? { signal } : {}) })),
       mined: (hashes) => ask((s) => chain.mined(hashes, s)),
       landedOwn: (hashes) => ask((s) => chain.landedOwn(hashes, s)),
@@ -1045,11 +1059,61 @@ export class Engine {
     await all(walks);
   }
 
-  /** Key k's cancels: one for each post from nonce `lowest` up, and every one the journal holds, by the walk above. */
+  /**
+   * The nonces, first and last, of key k's posts in [from, lowest) that have no cancel and may still be mined, one
+   * before them there having a cancel: signed once that one was seen landed, its cancel already refused as spent. A
+   * reorg that takes the landing back frees its nonce, and the journaled cancel sent again would then doom them.
+   */
+  protected liveBehindCancel(k: number, from: number, lowest: number): { first: number; last: number } | null {
+    let cancelled = false;
+    const live: number[] = [];
+    for (const a of this.store.lane(k)) {
+      if (a.nonce < from || a.nonce >= lowest) continue;
+      if (this.store.batches.get(a.root)!.outcome !== "open" || this.store.spentRoots.has(a.root)) continue;
+      if (a.cancel !== null) cancelled = true;
+      else if (cancelled) live.push(a.nonce);
+    }
+    return live.length ? { first: live[0]!, last: live[live.length - 1]! } : null;
+  }
+
+  /**
+   * Key k's cancels: one for each post from nonce `lowest` up, and every one the journal holds, by the walk above.
+   * With live posts behind a cancelled one, the send operator is asked first which nonces are spent. Below its answer
+   * nothing is sent: those landings stand. Among the nonces still free, the first live post behind a cancelled one is
+   * cancelled with every later one, before the cancel that would doom it.
+   * No answer holds every cancel up to the last of those live posts, says so, and asks again at the next look: behind
+   * a free nonce they are not mined, and taking silence for a free nonce would cancel a good post at every blip. Left
+   * open: the landed post put back in the pool, then past its deadline with still no answer and no read. It is mined
+   * Expired, its bytes public before; the one behind it BadSeq.
+   * No post past its margin by the clock waits for the question: deadlines do not go down along a lane, so it takes
+   * every live post below it along and nothing is asked. A later one due for what another batch carries waits for that
+   * one request at most.
+   */
   private async cancelFrom(k: number, lowest: number, report: TickReport): Promise<void> {
+    // A cancel an earlier look of the tick got no answer for stays said until this walk sends it again or learns its
+    // nonce spent. A later tick that holds it says so as held.
+    let owed = this.silent.get(k);
     this.unsettled.delete(k);
     this.silent.delete(k);
     try {
+      let from = 0;
+      const live = this.liveBehindCancel(k, 0, lowest);
+      if (live !== null) {
+        const next = await this.net.nonce(k, "latest").catch((e: unknown) => {
+          const what = `which nonces of gas key ${k} are spent, its cancels held till known`;
+          if (e instanceof Stopped || !report.failed.some((f) => f.startsWith(what))) return this.unasked(what, e, report);
+          return null;
+        });
+        if (next === null) {
+          this.unsettled.add(k);
+          from = live.last + 1;
+          if (owed && owed.nonce >= from) owed = undefined;
+        } else {
+          from = next;
+          lowest = this.liveBehindCancel(k, next, lowest)?.first ?? lowest;
+          owed = undefined;
+        }
+      } else owed = undefined;
       const go = this.store.lane(k).filter((a) => a.cancel !== null || a.nonce >= lowest);
       let spent = false;
       for (const a of go.sort((x, y) => y.nonce - x.nonce)) {
@@ -1057,7 +1121,7 @@ export class Engine {
           this.journal.cancel(a, await this.chain.signCancel(k, a.nonce, this.cancelFees(a.txs[a.txs.length - 1]!, 0n)));
           report.cancelled.push(a.root);
         }
-        if (spent) continue;
+        if (spent || a.nonce < from) continue;
         let answer = await this.net.broadcast(a.cancel!.raw);
         // A send that got no answer goes once more at once: a lost request must not cost a tick of the margin. What
         // the operator did answer is never asked again. The cancel is said unsent from the first send's silence, so a
@@ -1074,6 +1138,7 @@ export class Engine {
         spent = answer !== null;
       }
     } finally {
+      if (owed && !this.silent.has(k)) this.silent.set(k, owed);
       this.noteSilent(report);
     }
   }

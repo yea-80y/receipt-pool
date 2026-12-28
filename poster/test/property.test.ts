@@ -2,10 +2,10 @@
 // PROP_RUNS (default 20) schedules of PROP_STEPS (default 600) steps, from seed PROP_SEED (default 1); set them higher
 // for a sweep. A failure names its seed: test/property-schedule.ts runs one again with a trace. Each control breaks one
 // rule the design settled and must fail the same oracle within the same schedules (CONTROL_SEEDS, default PROP_RUNS):
-// a control that needs more schedules than the property runs would show the runs too few to guard that rule. Two run
-// in scenes of their own instead, driven by hand on the real Engine, since the schedules reach their harm too seldom:
-// "bare-dropped", and "no-clock-cancel" (about one schedule in ten at every rate-limit scale, so 20 caught it only
-// about 88% of the time). An excuse no schedule has needed is a tripwire (TRIPWIRES): a sweep that reaches one fails.
+// a control that needs more schedules than the property runs would show the runs too few to guard that rule. Three
+// run in scenes of their own instead, driven by hand on the real Engine, since the schedules reach their harm too
+// seldom: "bare-dropped", "never-asks", and "no-clock-cancel" (about one schedule in ten at every rate-limit scale, so
+// 20 caught it only about 88% of the time). An excuse no schedule has needed is a tripwire (TRIPWIRES): a sweep that reaches one fails.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -95,7 +95,7 @@ test(`privacy, turns and no refusal on chain, over ${RUNS} seeded schedules of $
   assert.equal(stats.stuck, 0, "every cut tick ended at once");
   t.diagnostic(s);
   t.diagnostic(`tripwires, none fired: ${TRIPWIRES.join(", ")}; the bare verdict ran only in the boundary table test and its scene`);
-  t.diagnostic("controls in scenes of their own, not in these schedules: bare-dropped, no-clock-cancel");
+  t.diagnostic("controls in scenes of their own, not in these schedules: bare-dropped, no-clock-cancel, never-asks");
 });
 
 test("the boundary between a placed entry and a bare sighting, from the sightings alone", () => {
@@ -499,6 +499,47 @@ test("the clock's cancel: a post held past its margin while no read answers is c
   const none: Spell = { held: false };
   const problems = await runSchedule(1, 0, null, "no-clock-cancel", { scene: scene(none) });
   assert.ok(none.held && problems.some((p) => /posts mined refused \(Expired/.test(p)), problems.join("\n"));
+});
+
+// The clock's step asking which nonces are spent, on the real Engine, driven by hand: a post of the main lands and gets
+// its cancel at its margin, the key's next post goes out behind it, and a reorg takes the landing while no read answers.
+// The step cancels the later post first; one that never asks (the control) sends the first's cancel into the freed nonce,
+// and the later post is mined refused. The seeded schedules reach the state about once in sixty and its harm less often.
+test("the clock's step asks which nonces are spent: a post behind a cancelled one a reorg unlands is cancelled first, never refused", async () => {
+  type Reached = { nonces: [number, number] | null };
+  const scene = (at: Reached) => async (s: Scene) => {
+    const { store } = s.main;
+    let n = 0;
+    for (let i = 0; i < 600 && at.nonces === null; i++) {
+      s.clock.t += 2000;
+      for (let k = 0; k < 4; k++, n++) s.hand(new Uint8Array(160).map((_, j) => (j < 4 ? n >> (8 * j) : j * 13 + n * 7) & 255));
+      // The safe block 50 s behind, so a landed post is still not safe at its margin; the queue raises the level, so a
+      // key's next post goes out before then.
+      if (s.chain.latestBlock > s.chain.safeBlock + 25n) s.chain.makeSafe(s.chain.latestBlock - 25n);
+      if (i % 10 === 0) s.chain.finaliseAt(s.chain.safeBlock);
+      await s.tick(s.main);
+      for (let k = 0; k < s.main.port.keyCount; k++) {
+        const out = store.lane(k).filter((a) => store.batches.get(a.root)!.outcome === "open" && !store.spentRoots.has(a.root));
+        const last = out.at(-1);
+        const cancelled = out.find((a) => a.cancel !== null);
+        if (last && cancelled && last.cancel === null && s.chain.pooled(k, last.nonce)?.kind === "post" && s.chain.pooled(k, cancelled.nonce) === null) at.nonces = [cancelled.nonce, last.nonce];
+      }
+      if (at.nonces === null) s.chain.mine();
+    }
+    s.chain.reorgUnsafe(Number(s.chain.latestBlock - s.chain.safeBlock), false);
+    for (const tag of ["finalized", "safe", "latest"] as const) s.chain.failReads.add(tag);
+    s.clock.t += 2000;
+    await s.tick(s.main);
+    s.chain.mine();
+    s.chain.failReads.clear();
+  };
+  const found = stats.doomedFound;
+  const asks: Reached = { nonces: null };
+  assert.deepEqual(await runSchedule(2, 0, null, "none", { scene: scene(asks) }), []);
+  assert.ok(asks.nonces !== null && stats.doomedFound > found, JSON.stringify(asks));
+  const never: Reached = { nonces: null };
+  const problems = await runSchedule(2, 0, null, "never-asks", { scene: scene(never) });
+  assert.ok(never.nonces !== null && problems.some((p) => /posts mined refused \(BadSeq/.test(p)), problems.join("\n"));
 });
 
 type Tick = (side: SetName, t: number, f?: { dropped?: boolean; lost?: string[]; hung?: [number, number][] }) => void;

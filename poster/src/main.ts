@@ -286,6 +286,12 @@ async function main() {
       // What it found before it ended is alarmed as a whole tick's is: a hung operator can end every tick early.
       if (run.error instanceof TickCut || run.error instanceof TickFailed) for (const line of alarms(run.error.report)) console.log(`${now()} ${line}`);
     }
+    // A cancel is journaled before it is sent, so a store that takes no more writes would leave a post to be mined past
+    // its deadline, its bytes public. The inbox's write can be the one that failed, in a tick that writes nothing.
+    if (store.broken) {
+      console.log(`${now()} ${store.broken.message}: exiting; a restart replays the journal and starts with the clock's cancels`);
+      process.exit(1);
+    }
     if (run.ms > 2 * tickMs) console.log(`${now()} slow: a tick took ${Math.round(run.ms)} ms, over twice the ${tickMs} ms between ticks: every key's upkeep comes at under half its rate`);
     const delay = Math.round(held.max / 1e6);
     held.reset();
