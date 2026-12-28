@@ -801,6 +801,9 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     // carry nothing of the rush, so the level has to.
     const bu = prng((seed * 3266489917 + 5) >>> 0);
     const rushes = seed % 2 === 0;
+    // Lost broadcasts, one draw a send, from a generator of their own: an engine that sends one more or one fewer
+    // meets the same schedule otherwise.
+    const ls = prng((seed * 1597334677 + 7) >>> 0);
     const hangScale = !readsFail ? 0 : (opts.hangs ?? 1);
     let hang: Hang | null = null;
     /**
@@ -1127,7 +1130,7 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
     /** The share of broadcasts lost one at a time: 1%, half during a long spell. */
     let loseRate = 0.01;
     chain.lose = (tx) => {
-      if (!r.chance(loseRate)) return null;
+      if (!ls.chance(loseRate)) return null;
       now.get(tx.key < MAIN_KEYS ? "main" : "standby")!.lost?.add(`${tx.key}:${tx.nonce}`);
       stats.lostBroadcasts++;
       return "connection reset";
@@ -1758,9 +1761,16 @@ export async function runSchedule(seed: number, steps: number, trace: ((line: st
       }
     }
     // A place handed to the standby's inbox alone waits for a window the main leaves empty, which a calm spell never
-    // has; unless a batch of either set carries it final, when it should be gone.
-    const left = (side: Side) =>
-      [...side.store.entries.values()].filter((w) => side.name === "main" || !inboxed.has(w.id) || w.state !== "queued" || finalIds.has(w.id)).length;
+    // has; unless a batch of either set carries it final, when it should be gone. So does one placed in a batch of the
+    // standby's that died, which goes out again only in the standby's turn (a till's entry beside it is held to the
+    // rule above: final in a batch of one of the sets).
+    const waitsForTurn = (side: Side, w: { id: Hex; state: string; root?: Hex | null }): boolean => {
+      if (side.name === "main" || !inboxed.has(w.id) || finalIds.has(w.id)) return false;
+      if (w.state === "queued") return true;
+      const x = w.root ? side.store.batches.get(w.root) : undefined;
+      return x !== undefined && x.outcome === "open" && x.dead === x.attempts.length;
+    };
+    const left = (side: Side) => [...side.store.entries.values()].filter((w) => !waitsForTurn(side, w)).length;
     for (const side of sides) if (left(side) !== 0) problems.push(`seed ${seed}: ${left(side)} entries still waiting at the ${side.name} after the calm spell`);
 
     // Rate levels, from each set's journal as it was written, restarts and deaths and all: no batch past the level
