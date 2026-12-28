@@ -1608,7 +1608,8 @@ Limits, for technical readers:
 - Terms: at most 8,192 bytes a version. A key store note: at most 2,048 bytes.
 - Booking: `ceil(3S / 18)` batches: 50 for 300 tickets.
 - Rate levels: 1, 8, 64 or 512 batches a window. Level 1 clears up to 864 waiting entries in an hour, level 2 up to 6,912,
-  level 3 up to 55,296, if the poster's keys land that many: one key lands at most one batch in about two ticks.
+  level 3 up to 55,296, if the poster's keys land that many: twelve keys did on a test network, eight fell short in one
+  window of six.
 - A poster's list keeps five batch numbers to a storage word, so one batch in five of a poster writes a new word.
 - Gas is not specified here. The contracts' tests measure it (`npm run contracts:gas` for the seat book);
   the figures are to be re-measured on a test network before anything freezes.

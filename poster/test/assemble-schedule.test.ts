@@ -79,10 +79,26 @@ test("assemble: a lone entry's place is uniform over 1-24", () => {
   for (let p = 1; p <= 24; p++) assert.ok(counts[p] > 130 && counts[p] < 270, `place ${p}: ${counts[p]}`);
 });
 
-const cfg = DEFAULT_SCHEDULE;
+/** A pace of the tests' own: they count what one call gives. */
+const cfg = { ...DEFAULT_SCHEDULE, perSecond: 1.2 };
 const W = cfg.windowSeconds;
 const under = 10_000_000n;
 const over = 60_000_000n;
+
+test("the default pace sends the top level's 512 batches in what a late turn leaves of the window", () => {
+  // The latest seen on Base Sepolia: a turn begun 222 s in, stopped for 39 s at the half, ending 30 s before the window.
+  const w = 5_000;
+  const sent = (perSecond: number) => {
+    const placed = new Set<string>();
+    for (let s = 225; s < 570; s += 5) {
+      if (s >= 300 && s < 340) continue;
+      for (const slot of due(w * W + s, under, { ...DEFAULT_SCHEDULE, perSecond }, { lastBaseWindow: w, placed }, [], 5, 512)) placed.add(slotId(slot));
+    }
+    return placed.size;
+  };
+  assert.equal(sent(DEFAULT_SCHEDULE.perSecond), 511, "all but the window's own");
+  assert.ok(sent(1.2) < 511, "the pace before was too slow for it");
+});
 
 test("schedule: one base batch per window; above the ceiling only every 6 windows; never by the queue", () => {
   const t = 1_000 * W + 5;
