@@ -1,6 +1,6 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, appendFileSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, appendFileSync, closeSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -890,6 +890,80 @@ test("a journal longer than the piece it is read in: every record is kept, a tor
   lines[14_000] = lines[14_000]!.slice(1);
   writeFileSync(file, lines.join("\n") + "\n");
   assert.throws(() => Store.open(d), /journal line 14001 does not parse/);
+});
+
+test("records written together are one line: all of them after a restart, or, torn anywhere, none", () => {
+  const d = mkdtempSync(join(tmpdir(), "rp-group-"));
+  dirs.push(d);
+  const file = join(d, "journal");
+  let s = Store.open(d);
+  s.add(entry(), TILL, 1);
+  const before = readFileSync(file);
+  const id = () => toHex(randomBytes(32)) as `0x${string}`;
+  const poster = posterAddress(9);
+  // Longer than the piece the journal is read in (4 MB).
+  const fins = Array.from({ length: 2600 }, (_, k): FinalBatch => ({ poster: toHex(poster) as `0x${string}`, index: k, root: id(), ids: Array.from({ length: 25 }, id), count: k + 1, fingerprint: `0x${"22".repeat(26)}`, block: 5n, time: BigInt(k), at: 9n }));
+  s.together(() => {
+    for (const f of fins) s.final(f);
+    assert.equal(s.finalIds.has(fins[0]!.ids[0]!), true, "each counts for the next at once");
+    assert.equal(readFileSync(file).length, before.length, "nothing down yet");
+  });
+  const state = () => [s.entries.size, s.finalIds.size, s.finalAt, [...s.finals]];
+  const after = state();
+  const whole = readFileSync(file);
+  assert.ok(whole.length - before.length > 1 << 22);
+  assert.equal(whole.subarray(before.length).filter((b) => b === 0x0a).length, 1, "one line");
+  assert.equal(s.journalBytes, whole.length);
+  s.close();
+  s = Store.open(d);
+  assert.deepEqual(state(), after, "a restart holds them all");
+  s.close();
+  for (const cut of [before.length + 1, before.length + (1 << 22), whole.length - 1]) {
+    writeFileSync(file, whole.subarray(0, cut));
+    s = Store.open(d);
+    assert.deepEqual([s.entries.size, s.finalIds.size, s.finals.size, statSync(file).size], [1, 0, 0, before.length], "none of them");
+    s.close();
+  }
+  // An error in the middle: what was made before it stands, on disk too.
+  s = Store.open(d);
+  assert.throws(() => s.together(() => (s.final(fins[0]!), s.final(fins[0]!))), /out of order/);
+  s.close();
+  s = Store.open(d);
+  assert.equal(s.finalIds.size, 25);
+  s.close();
+});
+
+test("a write that failed is the store's last: nothing is appended behind what it may have left", () => {
+  const d = mkdtempSync(join(tmpdir(), "rp-failed-"));
+  dirs.push(d);
+  let s = Store.open(d);
+  s.add(entry(), TILL, 1);
+  const inside = s as unknown as { fd: number };
+  const good = inside.fd;
+  inside.fd = openSync(join(d, "journal"), "r"); // cannot be written
+  assert.throws(() => s.add(entry(), TILL, 2), /could not be written/);
+  assert.equal(s.entries.size, 1, "it took no effect");
+  closeSync(inside.fd);
+  inside.fd = good;
+  assert.throws(() => s.add(entry(), TILL, 3), /could not be written/, "nor does a later one, though the disk is back");
+  assert.throws(() => s.together(() => s.add(entry(), TILL, 4)), /could not be written/);
+  assert.equal(s.entries.size, 1);
+  s.close();
+  s = Store.open(d);
+  assert.equal(s.add(entry(), TILL, 5), "stored", "a restart takes it up again");
+  s.close();
+});
+
+test("batches gone final together are taken in with one write", async () => {
+  const { dir, chain, store, engine } = await setup(1, SIDES);
+  chain.autoSafe = true;
+  for (let i = 0; i < 40; i++) chain.external(buildBatch(Array.from({ length: 25 }, () => new Uint8Array(randomBytes(160)))), OTHER_SET);
+  chain.finalise();
+  const lines = () => readFileSync(join(dir, "journal"), "utf8").split("\n").filter((l) => l.includes('"t":"fin"'));
+  const report = await engine.tick();
+  assert.equal(report.finalised, 40);
+  assert.equal(lines().length, 1);
+  assert.equal(store.finalIds.size, 1000);
 });
 
 test("a crash after signing: the journal holds the transaction, and a restart sends it", async () => {

@@ -1122,11 +1122,14 @@ export class Engine {
         next.push({ poster, index: b.index, root: toHex(b.root) as Hex, ids: this.idsOf(toHex(b.root) as Hex, () => b.payload!), count, fingerprint: toHex(fingerprint) as Hex, block: b.blockNumber, time: b.time, at: fin.block.number });
       }
     }
-    for (const f of next.sort((a, b) => a.index - b.index)) {
-      this.noteElsewhere(f.root, f.ids, carried);
-      this.journal.final(f);
-      report.finalised++;
-    }
+    // Hundreds go final at once in a rush: an fsync each would hold the program's one thread for seconds.
+    this.store.together(() => {
+      for (const f of next.sort((a, b) => a.index - b.index)) {
+        this.noteElsewhere(f.root, f.ids, carried);
+        this.journal.final(f);
+        report.finalised++;
+      }
+    });
     return left;
   }
 
