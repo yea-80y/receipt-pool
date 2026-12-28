@@ -361,6 +361,20 @@ test("a cut tick that does not end within the 2 s a cut tick is given ends the p
   assert.match(p.io.out, / a cut tick did not end within 2000 ms: exiting; a restart replays the journal and starts with the clock's cancels\n$/);
 });
 
+test("a write to the journal that failed ends the program, exit code 1, with its line, though the ticks themselves write nothing: a supervisor restarts it", async () => {
+  const op = await operator();
+  const port = await freePort();
+  const p = start(op.url, { tickSeconds: 0.2, inbox: { host: "127.0.0.1", port, openPerMinute: 10 }, rpc: { callsPerSecond: 1000 } }, { preload: new URL("./failed-disk.ts", import.meta.url).href });
+  await until(() => /poster: 1 poster keys/.test(p.io.out), p, "the start");
+  await new Promise((r) => setTimeout(r, 600));
+  assert.doesNotMatch(p.io.out, /exiting/, "nothing written, nothing failed");
+  assert.equal((await fetch(`http://127.0.0.1:${port}/v1/open`, { method: "POST", body: randomBytes(160) })).status, 204);
+  const ended = await Promise.race([p.exit, new Promise<null>((r) => setTimeout(() => r(null), 5_000).unref())]);
+  if (ended === null) assert.fail(`still running 5 s after the write:\n${p.io.out}\n${p.io.err}`);
+  assert.deepEqual([ended.code, ended.signal, ended.afterStopMs], [1, null, null], p.io.out + p.io.err);
+  assert.match(p.io.out, / the journal could not be written, nothing more is until a restart: .*: exiting; a restart replays the journal and starts with the clock's cancels\n$/);
+});
+
 test("a program whose one thread was held past a second says for how long, at the end of the tick that found it", async () => {
   const op = await operator();
   const p = start(op.url, { tickSeconds: 0.2, rpc: { callsPerSecond: 1000 } });

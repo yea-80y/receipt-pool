@@ -254,6 +254,11 @@ export class Store {
     return this.bytes;
   }
 
+  /** The write that failed, after which the store takes none; null while it takes them. */
+  get broken(): Error | null {
+    return this.failed;
+  }
+
   static open(dir: string): Store {
     return new Store(dir);
   }
@@ -455,6 +460,9 @@ export class Store {
       case "unread":
         this.unread.add(r.root);
         return;
+      default:
+        // Skipped, what it records would be lost without a word: a newer program wrote this journal.
+        throw new Error(`the journal holds a record of a kind this program does not know: ${String((r as { t: unknown }).t).slice(0, 40)}`);
     }
   }
 

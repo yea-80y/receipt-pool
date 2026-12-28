@@ -933,6 +933,15 @@ test("records written together are one line: all of them after a restart, or, to
   s.close();
 });
 
+test("a journal with a record of an unknown kind is refused, alone or in a group: skipped, what it says would be lost unsaid", () => {
+  for (const rec of [{ t: "later-kind" }, { t: "group", of: [{ t: "later-kind" }] }]) {
+    const d = mkdtempSync(join(tmpdir(), "rp-kind-"));
+    dirs.push(d);
+    writeFileSync(join(d, "journal"), JSON.stringify(rec) + "\n");
+    assert.throws(() => Store.open(d), /a kind this program does not know: later-kind/);
+  }
+});
+
 test("a write that failed is the store's last: nothing is appended behind what it may have left", () => {
   const d = mkdtempSync(join(tmpdir(), "rp-failed-"));
   dirs.push(d);
@@ -943,6 +952,7 @@ test("a write that failed is the store's last: nothing is appended behind what i
   inside.fd = openSync(join(d, "journal"), "r"); // cannot be written
   assert.throws(() => s.add(entry(), TILL, 2), /could not be written/);
   assert.equal(s.entries.size, 1, "it took no effect");
+  assert.match(s.broken!.message, /could not be written/);
   closeSync(inside.fd);
   inside.fd = good;
   assert.throws(() => s.add(entry(), TILL, 3), /could not be written/, "nor does a later one, though the disk is back");
