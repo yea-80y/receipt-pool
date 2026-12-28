@@ -1369,7 +1369,11 @@ a change here costs one sync. Covered by `test/door-file.test.ts`.
     it: a later post mined behind the replacement would be refused BadSeq. The price is a later post replaced that
     would have landed. Every replacement already in the record goes out again in this step on every tick, whatever its
     batch became since, so a lost request or a pool that dropped it cannot leave a post to be mined past its deadline
-    while the reads fail. Replacements go out highest nonce first: none below one the operator did not take, so no
+    while the reads fail. One exception: a later post of the key signed since, behind a replaced one that had
+    landed, has no replacement of its own. The send operator is then asked first which nonces are used in a block. The
+    replaced one's still used: nothing goes. Free again (a reorg took the landing): the later post is replaced
+    too, before it. No answer: neither goes until there is one, since a post behind a free nonce is not mined.
+    Replacements go out highest nonce first: none below one the operator did not take, so no
     later post is mined behind the one that dooms it, and none below one it answers as already spent, since nonces are
     spent in order. Once the reads answer, the same tick also replaces a post behind a replaced one that did not land
     (it would be refused BadSeq) and the poster's own copy of a post a third party landed first. A post whose batch
