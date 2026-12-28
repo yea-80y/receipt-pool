@@ -16,12 +16,16 @@ export interface ScheduleConfig {
   perSecond: number;
 }
 
-/** Eight keys land 1.4 to 1.5 batches a second, 0.77 with an operator two blocks behind (test/load/rate.ts). */
+/**
+ * What twelve keys land: 2.0 to 2.35 batches a second on Base Sepolia and on a local chain (test/load/rate.ts), eight 1.3 to
+ * 1.6. The top level needs it: a turn begins only once the safe block is in the window, up to four minutes late, and
+ * the batches that fell due meanwhile are caught up at this pace.
+ */
 export const DEFAULT_SCHEDULE: ScheduleConfig = {
   windowSeconds: 600,
   hourlyWindows: 6,
   feeCeilingWei: 50_000_000n,
-  perSecond: 1.2,
+  perSecond: 2,
 };
 
 /** Till places booked a ticket. */

@@ -39,15 +39,22 @@ Beside the program, three things are the operator's:
   answers 200: the same ref with the same start and supply is the same booking, however late it is sent again. An entry
   too goes to both sets until each has it: one that reached a single set can hold that set's level up alone.
 - **`highestLevel`** (default 2) is the most the poster speeds up by itself: 1, 8, 64 or 512 batches a window for 0 to 3.
-  Level 3 has not run on a real chain. It is read again from the configuration on SIGHUP, and is the only setting that
-  is: lowered, the level comes down with the next tick. Change it on both sets.
-- **Keys.** Eight keys a set land about 1.5 batches a second at best and 0.75 with an operator two blocks behind
-  (measured on a local chain given Base's block times and lags, not on Base); level 3 needs 0.95 (512 batches in nine tenths of a window), so it falls short with such an operator. `schedule.perSecond` (default 1.2) is the
-  pace of booked and level batches together: never above what the keys land. A key can't be added for an event that is
-  already running, so list the keys you may want in the event's terms from the start.
+  Level 3 has run for an hour on Base Sepolia with one set, not yet with a main and a standby. The setting is read
+  again from the configuration on SIGHUP, and is the only one that is: lowered, the level comes down with the next tick.
+  Change it on both sets.
+- **Keys: twelve a set for level 3.** Twelve land 2.0 to 2.35 batches a second, eight 1.3 to 1.6 (Base Sepolia, and a local
+  chain given Base's block times). A turn begins only once the safe block is in the window, 1 to 4 minutes late, so 512
+  batches must fit in what is left: twelve keys sent all 512 in each of six windows in a row, eight missed one window in
+  six. With an operator two blocks behind twelve landed 2.15 a second and all 512, eight half as many as without.
+  `schedule.perSecond` (default 2) is the pace of booked and level batches together; above what the keys land, batches
+  only wait for a key. Those runs of twelve keys had it at 4, so that the keys set the pace: at 2, a turn that begins
+  4 minutes late has reckoned room for all 512 with half a minute to spare, not yet measured. A key can't be added for an event that is already running, so list the keys you may want in the
+  event's terms from the start.
+- **A machine to itself at level 3.** Short of memory or beside heavy work the same twelve keys fell to 1.2 a second.
 - **Money.** Every batch costs, full or not, and a level is held for six hours. Once a minute the program reads what the
   gas keys hold and prints `gas key low: ...` (`alarms.gasKeyLowWei`, default 200 posts at the fee ceiling) and
-  `spend: ...` for the last 24 hours (`alarms.daySpendWei`, default 0.005 ETH). It never stops by itself.
+  `spend: ...` for the last 24 hours (`alarms.daySpendWei`, default 0.005 ETH). It never stops by itself. It reads
+  balances at the safe block, so a key topped up in the last few minutes still shows what it held before.
 - **A restart in a rush** loses no entry. Posts landed but not yet at the safe block when it starts get a cancel once
   their margin has passed, and so do later posts of the same keys: at most a few posts a key go out again.
 - **Other lines to alarm on:** `level: from ... to ...`, `level short: ...` (a window whose batches did not all go out),
